@@ -31,6 +31,19 @@ def _insufficient():
     return {"status": "insufficient_evidence", "value": None, "evidence_ids": []}
 
 
+class EmptyWorkspaceTests(unittest.TestCase):
+    def test_empty_workspace_and_navigation_prompt_for_papers(self) -> None:
+        with patch.dict("os.environ", {"SCHOLARLENS_LLM_PROVIDER": "ollama"}), patch(
+            "scholarlens.app.st.file_uploader", return_value=[],
+        ):
+            app = AppTest.from_function(app_script).run()
+            self.assertFalse(app.exception)
+            self.assertTrue(any("Upload research PDFs" in item.value for item in app.info))
+            app.radio(key="workspace-section").set_value("Comparison").run()
+            self.assertFalse(app.exception)
+            self.assertTrue(any("Start with your research papers" in item.value for item in app.subheader))
+
+
 class GenerationAppTests(unittest.TestCase):
     def setUp(self) -> None:
         provider_patch = patch.dict("os.environ", {"SCHOLARLENS_LLM_PROVIDER": "ollama"})
@@ -41,7 +54,7 @@ class GenerationAppTests(unittest.TestCase):
         self.upload.name = "paper.pdf"
         self.upload.getvalue.return_value = b"fake pdf"
         self.uploader = self.start_patch("scholarlens.app.st.file_uploader", return_value=[self.upload])
-        self.start_patch(
+        self.extractor = self.start_patch(
             "scholarlens.app.extract_pdf_pages",
             return_value=[PageText("paper", "paper.pdf", 1, "Evidence")],
         )
@@ -65,7 +78,6 @@ class GenerationAppTests(unittest.TestCase):
             },
         )
         self.app = AppTest.from_function(app_script).run()
-        self.click("Process and index PDFs")
         self.retrieve("Original question")
 
     def start_patch(self, target, **kwargs):
@@ -75,11 +87,30 @@ class GenerationAppTests(unittest.TestCase):
         return value
 
     def click(self, label: str) -> None:
+        destination = {
+            "Analyze selected paper": "Paper analysis",
+            "Analyze selected papers": "Comparison",
+            "Build / show comparison matrix": "Comparison",
+            "Ask across selected papers": "Ask papers",
+            "Analyze consensus & disagreement": "Consensus & disagreement",
+            "Retrieve evidence": "Ask papers",
+            "Ask question": "Ask papers",
+            "Generate answer": "Ask papers",
+            "Clear workspace": "Overview",
+        }.get(label)
+        if destination:
+            self.navigate(destination)
         next(button for button in self.app.button if button.label == label).click().run()
         self.assertFalse(self.app.exception)
 
+    def navigate(self, section: str) -> None:
+        if self.app.session_state["workspace-section"] != section:
+            self.app.radio(key="workspace-section").set_value(section).run()
+            self.assertFalse(self.app.exception)
+
     def retrieve(self, question: str) -> None:
-        self.app.text_input[0].set_value(question)
+        self.navigate("Ask papers")
+        self.app.text_input(key="single-query").set_value(question)
         self.click("Retrieve evidence")
 
     def test_top_k_defaults_to_five_and_is_capped_by_five_or_chunk_count(self) -> None:
@@ -111,7 +142,7 @@ class GenerationAppTests(unittest.TestCase):
 
     def test_generation_uses_displayed_snapshot_without_retrieving_or_reindexing(self) -> None:
         self.http.assert_not_called()
-        self.app.text_input[0].set_value("Unsubmitted new question")
+        self.app.text_input(key="single-query").set_value("Unsubmitted new question")
         self.click("Generate answer")
         payload = json.loads(self.http.call_args.args[0].data)
         self.assertIn('"Original question"', payload["messages"][1]["content"])
@@ -128,6 +159,44 @@ class GenerationAppTests(unittest.TestCase):
         self.retriever.index.assert_called_once()
         self.retriever_class.assert_called_once()
         self.embedder.assert_called_once()
+
+    def test_workspace_summary_overview_and_navigation_keep_index(self) -> None:
+        self.navigate("Overview")
+        self.assertTrue(any(item.value == "paper.pdf" for item in self.app.text))
+        self.assertTrue(any(item.label == "Evidence passages indexed" for item in self.app.metric))
+        self.assertTrue(any(item.label == "Papers loaded" for item in self.app.metric))
+        self.assertIn("Open Comparison", [button.label for button in self.app.button])
+        self.navigate("Paper analysis")
+        self.assertEqual(self.app.session_state["retriever"], self.retriever)
+        self.retriever.index.assert_called_once()
+
+    def test_overview_shortcut_opens_comparison(self) -> None:
+        self.navigate("Overview")
+        self.app.button(key="open-Comparison").click().run()
+        self.assertFalse(self.app.exception)
+        self.assertEqual(self.app.session_state["workspace-section"], "Comparison")
+        self.assertTrue(any(item.value == "Comparison matrix" for item in self.app.subheader))
+
+    def test_clear_workspace_removes_index_and_uploads(self) -> None:
+        self.uploader.return_value = []
+        self.navigate("Overview")
+        self.click("Clear workspace")
+        self.assertEqual(self.app.session_state["workspace_uploads"], [])
+        self.assertIsNone(self.app.session_state["retriever"])
+        self.assertTrue(any("Upload research PDFs" in item.value for item in self.app.info))
+
+    def test_failed_pdf_remains_visible_with_processing_state(self) -> None:
+        self.navigate("Overview")
+        self.extractor.side_effect = ValueError("internal PDF parser details")
+        self.app.session_state["index_signature"] = None
+        self.app.run()
+        self.assertTrue(any("Could not extract text from paper.pdf" in item.value for item in self.app.error))
+        self.assertTrue(any(item.value == "paper.pdf" for item in self.app.text))
+        self.assertTrue(any("Extraction failed" in item.value for item in self.app.markdown))
+        self.assertFalse(any("internal PDF parser details" in item.value for item in self.app.error))
+        self.app.run()
+        self.assertTrue(any("Extraction failed" in item.value for item in self.app.markdown))
+
 
     def test_new_retrieval_clears_answer_and_failure_clears_old_evidence(self) -> None:
         self.click("Generate answer")
@@ -168,6 +237,19 @@ class GenerationAppTests(unittest.TestCase):
         self.click("Generate answer")
         self.assertTrue(any(item.value == INSUFFICIENT_EVIDENCE for item in self.app.markdown))
         self.http.assert_not_called()
+
+    def test_ask_question_generates_answer_immediately_and_renders_before_evidence(self) -> None:
+        self.navigate("Ask papers")
+        self.app.text_input(key="single-query").set_value("Direct ask question")
+        self.click("Ask question")
+        self.assertIsNotNone(self.app.session_state["generation_result"])
+        self.assertEqual(self.app.session_state["generation_result"].question, "Direct ask question")
+        self.assertEqual(self.app.session_state["generation_result"].answer, "Grounded answer [E1]")
+
+        markdown_values = [item.value for item in self.app.markdown]
+        answer_idx = next(i for i, val in enumerate(markdown_values) if "Grounded answer [E1]" in val)
+        evidence_idx = next(i for i, val in enumerate(markdown_values) if "[E1] · Rank 1" in val)
+        self.assertLess(answer_idx, evidence_idx)
 
     def prepare_analysis(self) -> None:
         self.retriever.query_paper.return_value = self.results
@@ -269,7 +351,7 @@ class GenerationAppTests(unittest.TestCase):
         )
         self.click("Analyze selected paper")
         self.assertIsNone(self.app.session_state["analysis_result"])
-        self.assertIn("Invalid grouped analysis response", self.app.error[0].value)
+        self.assertIn("failed evidence validation", self.app.error[0].value)
         self.assertEqual(self.app.session_state["retrieval_results"], self.results)
         self.assertFalse(any(item.value == "Established finding." for item in self.app.text))
 
@@ -292,9 +374,6 @@ class GenerationAppTests(unittest.TestCase):
 
     def test_rebuilt_or_changed_index_clears_analysis(self) -> None:
         self.prepare_analysis()
-        self.click("Analyze selected paper")
-        self.click("Process and index PDFs")
-        self.assertIsNone(self.app.session_state["analysis_result"])
         self.click("Analyze selected paper")
         self.upload.getvalue.return_value = b"changed document"
         self.app.run()
@@ -333,6 +412,7 @@ class GenerationAppTests(unittest.TestCase):
         self.prepare_two_papers()
         self.click("Analyze selected paper")
         self.assertEqual(self.http.call_count, 3)
+        self.navigate("Comparison")
         self.app.multiselect(key="comparison-paper-selection").set_value(["paper", "other"]).run()
         self.assertFalse(self.app.exception)
 
@@ -352,6 +432,7 @@ class GenerationAppTests(unittest.TestCase):
         self.assertEqual([paper.paper_id for paper in matrix.papers], ["paper", "other"])
         self.assertEqual(len(matrix.cells), 22)
         self.assertEqual(matrix.get_cell("other", "key_results").status.name, "INSUFFICIENT_EVIDENCE")
+        self.app.selectbox(key="comparison-field").select("key_results").run()
         self.assertTrue(
             any("Insufficient evidence" in item.value for item in self.app.info),
             {"info": [item.value for item in self.app.info], "markdown": [item.value for item in self.app.markdown]},
@@ -383,10 +464,11 @@ class GenerationAppTests(unittest.TestCase):
 
     def test_comparison_cache_is_cleared_on_reindex(self) -> None:
         self.prepare_two_papers()
+        self.navigate("Comparison")
         self.app.multiselect(key="comparison-paper-selection").set_value(["paper", "other"]).run()
         self.click("Analyze selected papers")
-        self.assertTrue(self.app.session_state["comparison_analysis_cache"])
-        self.click("Process and index PDFs")
+        self.upload.getvalue.return_value = b"reindexed document"
+        self.app.run()
         self.assertEqual(self.app.session_state["comparison_analysis_cache"], {})
         self.assertIsNone(self.app.session_state["comparison_analysis_run"])
         self.assertIsNone(self.app.session_state["comparison_matrix"])
@@ -425,13 +507,14 @@ class GenerationAppTests(unittest.TestCase):
             return self.grouped_comparison_response(*args, **kwargs)
 
         self.http.side_effect = fail_second_paper
+        self.navigate("Comparison")
         self.app.multiselect(key="comparison-paper-selection").set_value(["paper", "other", "third"]).run()
         self.click("Analyze selected papers")
         run = self.app.session_state["comparison_analysis_run"]
         self.assertEqual(run.analyzed_paper_ids, ("paper", "third"))
         self.assertEqual([failure.paper_id for failure in run.failures], ["other"])
         self.assertEqual(len(run.analyses), 2)
-        self.assertTrue(any("other.pdf" in item.value and "synthetic provider failure" in item.value for item in self.app.error))
+        self.assertTrue(any("other.pdf" in item.value and "Analysis failed" in item.value for item in self.app.error))
         calls_before_build = self.http.call_count
         retrieval_calls_before_build = self.retriever.query_paper.call_count
         self.click("Build / show comparison matrix")
@@ -447,6 +530,7 @@ class GenerationAppTests(unittest.TestCase):
 
     def test_synthesis_section_uses_existing_evidence_viewer(self):
         self.prepare_two_papers()
+        self.navigate("Consensus & disagreement")
         self.app.multiselect(key="synthesis-paper-selection").set_value(["other", "paper"]).run()
         self.app.text_input(key="synthesis-topic").set_value("Reported method").run()
         response = json.dumps({"findings": [{
@@ -470,6 +554,54 @@ class GenerationAppTests(unittest.TestCase):
         self.assertIn("Chunk ID: other-chunk-1", texts)
         self.assertIn("Evidence ID: E1", texts)
         self.assertIn("Status: SUPPORTED", texts)
+
+    def test_potential_disagreement_keeps_context_and_source_trail(self):
+        self.prepare_two_papers()
+        self.navigate("Consensus & disagreement")
+        self.app.multiselect(key="synthesis-paper-selection").set_value(["other", "paper"]).run()
+        self.app.text_input(key="synthesis-topic").set_value("Method comparison").run()
+        response = json.dumps({"findings": [{
+            "aspect": "Method", "classification": "POTENTIAL_DISAGREEMENT",
+            "context_differences": ["dataset"],
+            "sides": [
+                {"paper_id": "P1", "claim": "Method A", "evidence": [{"evidence_id": "E1", "anchor": None}]},
+                {"paper_id": "P2", "claim": "Method B", "evidence": [{"evidence_id": "E2", "anchor": None}]},
+            ],
+        }]})
+        with patch("scholarlens.synthesis.generate_chat", return_value=response), patch(
+            "scholarlens.synthesis.verify_claims", side_effect=lambda claims, config, **kw: {
+                claim.claim_key: VerificationDecision(
+                    claim_key=claim.claim_key, status=VerificationStatus.SUPPORTED,
+                    reason="Reviewed.") for claim in claims
+            },
+        ):
+            self.click("Analyze consensus & disagreement")
+        texts = [item.value for item in self.app.text]
+        self.assertIn("Potential disagreement · Method", texts)
+        self.assertIn("Method A", texts)
+        self.assertIn("Method B", texts)
+        self.assertEqual(sum(item.label == "View evidence" for item in self.app.expander), 2)
+        self.assertTrue(any("dataset" in item.value for item in self.app.caption))
+
+    def test_insufficient_synthesis_shows_unverified_paper_positions(self):
+        self.prepare_two_papers()
+        self.navigate("Consensus & disagreement")
+        self.app.multiselect(key="synthesis-paper-selection").set_value(["other", "paper"]).run()
+        self.app.text_input(key="synthesis-topic").set_value("Unreported outcome").run()
+        response = json.dumps({"findings": [{
+            "aspect": "Outcome", "classification": "INSUFFICIENT_EVIDENCE",
+            "context_differences": [],
+            "sides": [
+                {"paper_id": "P1", "claim": None, "evidence": []},
+                {"paper_id": "P2", "claim": None, "evidence": []},
+            ],
+        }]})
+        with patch("scholarlens.synthesis.generate_chat", return_value=response):
+            self.click("Analyze consensus & disagreement")
+        texts = [item.value for item in self.app.text]
+        self.assertIn("Insufficient evidence · Outcome", texts)
+        self.assertEqual(texts.count("Status: INSUFFICIENT_EVIDENCE"), 2)
+        self.assertFalse(any(item.value == "Method A" for item in self.app.text))
 
     def test_cross_paper_invalid_json_never_displays_raw_output_or_repairs(self):
         self.prepare_cross_paper()
@@ -593,8 +725,8 @@ class GenerationAppTests(unittest.TestCase):
 
     def test_cross_paper_reindex_clears_answer(self):
         self.prepare_cross_paper()
-        self.click("Ask across selected papers")
-        self.click("Process and index PDFs")
+        self.upload.getvalue.return_value = b"reindexed document"
+        self.app.run()
         self.assertIsNone(self.app.session_state["cross_paper_result"])
         self.assertIsNone(self.app.session_state["cross_paper_pool"])
 
@@ -668,6 +800,18 @@ class GenerationAppTests(unittest.TestCase):
         self.assertTrue(payload["response_format"]["json_schema"]["strict"])
         self.assertEqual(self.app.session_state["cross_paper_result"].provider, "groq")
         self.http.assert_called_once()
+
+    def test_comparison_matrix_displays_table_and_enlarge_dialog(self) -> None:
+        self.prepare_two_papers()
+        self.navigate("Comparison")
+        self.app.multiselect(key="comparison-paper-selection").set_value(["paper", "other"]).run()
+        self.click("Analyze selected papers")
+        self.click("Build / show comparison matrix")
+        self.assertTrue(len(self.app.table) >= 1)
+        self.assertIn("Enlarge table", [b.label for b in self.app.button])
+        self.app.button(key="enlarge-comparison-matrix").click().run()
+        self.assertFalse(self.app.exception)
+        self.assertIn("Close full screen", [b.label for b in self.app.button])
 
 
 if __name__ == "__main__":

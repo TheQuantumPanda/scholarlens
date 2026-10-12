@@ -40,6 +40,18 @@ from scholarlens.models import PageText, PaperAnalysis, RetrievalResult, TextChu
 from scholarlens.pdf import default_paper_id, extract_pdf_pages
 from scholarlens.retrieval import SemanticRetriever
 from scholarlens.synthesis import Classification, SynthesisResult, synthesize
+import scholarlens.styles as styles
+from scholarlens.ui import (
+    SECTIONS,
+    paper_inventory,
+    render_empty_state,
+    render_landing_hero,
+    render_overview_metrics,
+    render_paper_card,
+    render_sidebar_brand,
+    render_workflow_hint,
+    render_workspace_summary,
+)
 
 
 def _paper_id_for_upload(filename: str, index: int) -> str:
@@ -52,6 +64,9 @@ def _load_embedder() -> SentenceTransformerEmbedder:
 
 
 def _initialize_state() -> None:
+    st.session_state.setdefault("workspace_uploads", [])
+    st.session_state.setdefault("upload_generation", 0)
+    st.session_state.setdefault("processing_failures", set())
     st.session_state.setdefault("pages", [])
     st.session_state.setdefault("chunks", [])
     st.session_state.setdefault("retriever", None)
@@ -71,6 +86,22 @@ def _initialize_state() -> None:
     st.session_state.setdefault("cross_paper_context", None)
     st.session_state.setdefault("synthesis_context", None)
     st.session_state.setdefault("synthesis_result", None)
+    st.session_state.setdefault("should_index", False)
+    st.session_state.setdefault("index_invalidated", False)
+
+
+def _go_to(section: str) -> None:
+    st.session_state["workspace-section"] = section
+
+
+def _clear_workspace() -> None:
+    _store_index([], [], None, None)
+    st.session_state.workspace_uploads = []
+    st.session_state.processing_failures = set()
+    st.session_state.upload_generation += 1
+    st.session_state.should_index = False
+    st.session_state.index_invalidated = False
+
 
 
 def _store_index(
@@ -140,11 +171,22 @@ def _render_claim_evidence(
     view: ClaimEvidenceView, *, insufficient_message: str = "Insufficient evidence",
 ) -> None:
     """Show claim status and exact cited passages without interpreting paper text."""
+    status_labels = {
+        "SUPPORTED": ("Supported", "green"),
+        "UNSUPPORTED": ("Withheld · unsupported", "orange"),
+        "INVALID_REFERENCE": ("Missing reference", "orange"),
+        "UNVERIFIED": ("Unverified", "orange"),
+        "INSUFFICIENT_EVIDENCE": ("Insufficient evidence", "gray"),
+    }
+    label, color = status_labels.get(view.status, (view.status, "gray"))
+    st.badge(label, color=color)
     st.text(f"Status: {view.status}")
     if view.status == "UNSUPPORTED":
         st.warning("Withheld: the verifier did not find support for this claim.")
-    elif view.status in ("INVALID_REFERENCE", "UNVERIFIED"):
-        st.warning("This claim is not verified as supported.")
+    elif view.status == "INVALID_REFERENCE":
+        st.warning("Withheld: a cited passage is missing or belongs to another paper.")
+    elif view.status == "UNVERIFIED":
+        st.warning("Withheld: this claim has no verifier decision.")
     elif view.status == "INSUFFICIENT_EVIDENCE":
         st.info(insufficient_message)
     if view.claim is not None:
@@ -171,13 +213,15 @@ def _render_claim_evidence(
                 st.text(result.text)
 
 
+
 def _render_cross_paper_qa(
     retriever: SemanticRetriever,
     chunks: list[TextChunk],
     config: LLMConfig,
     index_signature: tuple[Any, ...],
 ) -> None:
-    st.subheader("Cross-paper Q&A")
+    st.subheader("Ask across your papers")
+    st.caption("Select papers and ask a focused research question. Claims and source passages stay together.")
     papers = {chunk.paper_id: chunk.source_filename for chunk in chunks}
     selected_ids = st.multiselect(
         "Select 2–5 papers for cross-paper Q&A",
@@ -186,7 +230,8 @@ def _render_cross_paper_qa(
         max_selections=5,
         key="cross-paper-selection",
     )
-    question = st.text_input("Cross-paper question", key="cross-paper-question")
+    question = st.text_input("Research question", key="cross-paper-question",
+                             placeholder="How do the selected papers evaluate their methods?")
     st.caption(
         f"Provider/model: {config.provider} · {config.model}. Up to three candidate "
         "passages per selected paper; the final evidence pool is bounded. "
@@ -212,7 +257,7 @@ def _render_cross_paper_qa(
     if not valid_selection:
         st.caption("Choose two to five distinct indexed papers.")
     if st.button(
-        "Ask across selected papers", key="ask-cross-paper",
+        "Ask across selected papers", key="ask-cross-paper", type="primary",
         disabled=not valid_selection or not question.strip(),
     ):
         st.session_state.cross_paper_pool = None
@@ -222,17 +267,19 @@ def _render_cross_paper_qa(
             st.error("Choose two to five distinct indexed papers.")
             return
         try:
-            with st.spinner("Retrieving selected papers and answering from bounded evidence..."):
+            with st.status("Reviewing evidence and verifying paper positions…", expanded=True) as progress:
                 pool = retrieve_cross_paper_evidence(
                     question, selected_ids, retriever, model=config.model, budget=budget,
                 )
                 st.session_state.cross_paper_pool = pool
+                progress.update(label="Generating and verifying the synthesis…")
                 st.session_state.cross_paper_result = generate_cross_paper_answer(
                     pool, config, budget=budget,
                     on_rate_limit=lambda delay: st.toast(
                         f"Groq rate limit reached. Retrying in {delay:.0f} s…", icon="⏳",
                     ),
                 )
+                progress.update(label="Synthesis ready", state="complete", expanded=False)
         except GenerationError as exc:
             st.error(str(exc))
         except ValueError:
@@ -240,18 +287,21 @@ def _render_cross_paper_qa(
 
     generated = st.session_state.cross_paper_result
     if generated is not None:
+        st.subheader("Evidence-backed synthesis")
         st.text(f"Cross-paper answer for: {generated.question}")
         st.caption(
             f"Generated by: {generated.provider or 'No provider call'} · "
             f"{generated.model or 'No model call (insufficient comparison evidence)'}"
         )
-        st.markdown(generated.answer)
+        with st.container(border=True):
+            st.markdown(generated.answer)
         if isinstance(generated, CrossPaperGenerationResult):
             claim_views = prepare_cross_paper_claims(
                 generated, st.session_state.cross_paper_pool,
             )
             if claim_views:
-                st.caption("Generated paper claims and their cited passages")
+                st.markdown("#### Paper positions and verification")
+                st.caption("Open each position to inspect its exact cited passages.")
                 for view in claim_views:
                     with st.container(border=True):
                         st.text(f"{view.aspect} · Paper {view.paper_id}")
@@ -277,12 +327,27 @@ def _render_cross_paper_qa(
             "E# IDs apply only to this cross-paper answer. Missing evidence does not "
             "establish that a paper never discusses the topic. Check citations below."
         )
-        _render_retrieval_results(list(pool.evidence), key_prefix="cross-paper-evidence")
+        with st.expander("All retained source passages"):
+            _render_retrieval_results(list(pool.evidence), key_prefix="cross-paper-evidence")
+
 
 
 def _field_display_name(field_name: str) -> str:
     """Convert snake_case field name to readable display name."""
     return field_name.replace("_", " ").capitalize()
+
+
+def _analysis_error_message(reason: str) -> str:
+    """Show a useful failure category without surfacing provider or document internals."""
+    lower = reason.lower()
+    if ("invalid" in lower or "unknown evidence id" in lower
+            or "belongs to another paper" in lower):
+        return "The provider response failed evidence validation. No analysis was saved."
+    if lower.startswith("retrieval:"):
+        return "Could not retrieve paper evidence. Check the index and retry."
+    if "rate limit" in lower:
+        return "The provider is rate limited. Retry after the limit resets."
+    return "Could not analyze this paper. Check the provider connection and retry."
 
 
 def _render_consensus_disagreement(
@@ -291,7 +356,7 @@ def _render_consensus_disagreement(
     config: LLMConfig,
     index_signature: tuple[Any, ...],
 ) -> None:
-    st.subheader("Consensus & Disagreement")
+    st.subheader("Consensus & potential disagreement")
     papers = {chunk.paper_id: chunk.source_filename for chunk in chunks}
     selected = st.multiselect(
         "Select 2–5 papers for synthesis", list(papers),
@@ -310,19 +375,21 @@ def _render_consensus_disagreement(
         st.session_state.synthesis_result = None
         st.session_state.synthesis_context = context
     valid = 2 <= len(selected) <= 5 and len(set(selected)) == len(selected) and all(p in papers for p in selected)
-    if st.button("Analyze consensus & disagreement", key="analyze-synthesis",
+    if st.button("Analyze consensus & disagreement", key="analyze-synthesis", type="primary",
                  disabled=not valid or not topic.strip()):
         st.session_state.synthesis_result = None
         try:
-            with st.spinner("Reviewing bounded evidence across selected papers..."):
+            with st.status("Comparing retained evidence…", expanded=True) as progress:
                 pool = retrieve_cross_paper_evidence(topic, selected, retriever,
                                                      model=config.model, budget=budget)
+                progress.update(label="Classifying and verifying findings…")
                 st.session_state.synthesis_result = synthesize(
                     pool, config, budget=budget,
                     on_rate_limit=lambda delay: st.toast(
                         f"Groq rate limit reached. Retrying in {delay:.0f} s…", icon="⏳",
                     ),
                 )
+                progress.update(label="Findings ready", state="complete", expanded=False)
         except GenerationError as exc:
             st.error(str(exc))
     result: SynthesisResult | None = st.session_state.synthesis_result
@@ -334,15 +401,26 @@ def _render_consensus_disagreement(
         Classification.INSUFFICIENT_EVIDENCE: "Insufficient evidence",
     }
     st.caption(f"Generated by: {result.provider or 'No provider call'} · {result.model or 'No model call'}")
+    if not result.findings:
+        st.info("The retained evidence did not support a cross-paper finding for this topic.")
     for finding in result.findings:
         with st.container(border=True):
+            color = {
+                Classification.CONSENSUS: "green",
+                Classification.POTENTIAL_DISAGREEMENT: "orange",
+                Classification.INSUFFICIENT_EVIDENCE: "gray",
+            }[finding.classification]
+            st.badge(labels[finding.classification], color=color)
             st.text(f"{labels[finding.classification]} · {finding.aspect}")
             st.text(finding.summary)
             if finding.context_note:
-                st.caption(finding.context_note)
+                st.caption(f"Context: {finding.context_note}")
+            st.markdown("**Paper positions and verification**")
             for position, view in zip(finding.positions, prepare_synthesis_claims(finding, result), strict=True):
                 st.text(f"{position.source_filename or position.paper_id} ({position.paper_id})")
                 _render_claim_evidence(view)
+
+
 
 
 def _analysis_cache_context(index_signature: tuple[Any, ...], config: LLMConfig) -> tuple[Any, ...]:
@@ -364,7 +442,7 @@ def _render_paper_analysis(
     config: LLMConfig,
     index_signature: tuple[Any, ...],
 ) -> None:
-    st.subheader("Individual-paper analysis (Phase 4D)")
+    st.subheader("Paper analysis")
     papers = {chunk.paper_id: chunk.source_filename for chunk in chunks}
     selected_paper = st.selectbox(
         "Paper to analyze",
@@ -377,6 +455,8 @@ def _render_paper_analysis(
         st.session_state.analysis_result_key = None
         st.error("Select an indexed paper.")
         return
+    st.text(papers[selected_paper])
+    st.caption(f"Paper ID: {selected_paper} · 11 structured fields")
     analysis_config = AnalysisConfig.from_env()
     cache_key = _analysis_key(selected_paper, index_signature, config, analysis_config)
     analysis = st.session_state.analysis_result
@@ -387,26 +467,24 @@ def _render_paper_analysis(
         st.session_state.analysis_result = None
         st.session_state.analysis_result_key = None
 
-    st.caption(
-        "Extract 11 structured fields from the selected paper using three semantic "
-        "extraction groups. Check each extracted claim against its supporting passages."
-    )
-    if st.button("Analyze selected paper", key="analyze-paper"):
+    st.caption("Review each extracted value, verification state, and source passage.")
+    if st.button("Analyze selected paper", key="analyze-paper", type="primary"):
         st.session_state.analysis_result = None
         st.session_state.analysis_result_key = None
         try:
-            with st.spinner("Retrieving evidence and extracting 11 fields (3 groups)..."):
+            with st.status("Analyzing the selected paper…", expanded=True) as progress:
                 result = analyze_paper(
                     selected_paper,
                     retriever,
                     config=config,
                     analysis_config=analysis_config,
                 )
+                progress.update(label="Analysis ready", state="complete", expanded=False)
             st.session_state.analysis_result = result
             st.session_state.analysis_result_key = cache_key
             st.session_state.comparison_analysis_cache[cache_key] = result
         except Exception as exc:
-            st.error(f"Could not analyze paper: {exc}")
+            st.error(_analysis_error_message(str(exc)))
 
     analysis = st.session_state.analysis_result
     if analysis is None:
@@ -440,6 +518,8 @@ def _render_paper_analysis(
     for group in EXTRACTION_GROUPS:
         st.markdown(f"#### {group.display_name}")
         for definition in group.fields:
+            if definition.name in ("limitations", "future_work"):
+                continue
             field = getattr(analysis, definition.name)
             with st.container(border=True):
                 st.markdown(f"**{_field_display_name(definition.name)}**")
@@ -447,6 +527,40 @@ def _render_paper_analysis(
                     prepare_analysis_claim(field),
                     insufficient_message="The retrieved passages do not establish this field.",
                 )
+    st.markdown("#### Limitations and future work")
+    for field_name in ("limitations", "future_work"):
+        with st.container(border=True):
+            st.markdown(f"**{_field_display_name(field_name)}**")
+            _render_claim_evidence(
+                prepare_analysis_claim(getattr(analysis, field_name)),
+                insufficient_message="The retrieved passages do not establish this field.",
+            )
+
+def _render_matrix_table(matrix: ComparisonMatrix) -> None:
+    rows: list[dict[str, str]] = []
+    for field_name in matrix.fields:
+        row: dict[str, str] = {"Field": _field_display_name(field_name)}
+        for paper in matrix.papers:
+            cell = matrix.get_cell(paper.paper_id, field_name)
+            value = " ".join((cell.value or "").split()).replace("$", r"\$")
+            row[f"{paper.source_filename} ({paper.paper_id})"] = (
+                value if cell.status.name == "SUPPORTED" else "Insufficient evidence"
+            )
+        rows.append(row)
+    st.table(rows, hide_index=True)
+
+
+@st.dialog("Comparative synthesis matrix", width="large")
+def _render_enlarged_matrix_dialog(matrix: ComparisonMatrix) -> None:
+    col_d1, col_d2 = st.columns([4, 1], vertical_alignment="center")
+    with col_d1:
+        st.caption(
+            "Enlarged side-by-side comparison across all selected papers with full sentence wrapping."
+        )
+    with col_d2:
+        if st.button("Close full screen", key="close-enlarged-matrix", icon=":material/close:", width="stretch"):
+            st.rerun()
+    _render_matrix_table(matrix)
 
 
 def _render_comparison_matrix(
@@ -455,7 +569,8 @@ def _render_comparison_matrix(
     config: LLMConfig,
     index_signature: tuple[Any, ...],
 ) -> None:
-    st.subheader("Comparative synthesis matrix")
+    st.subheader("Comparison matrix")
+    st.caption("Compare structured findings side by side, then inspect complete values and passages by field.")
     paper_names: dict[str, str] = {}
     for chunk in chunks:
         paper_names.setdefault(chunk.paper_id, chunk.source_filename)
@@ -489,6 +604,7 @@ def _render_comparison_matrix(
         analyze_clicked = st.button(
             "Analyze selected papers",
             key="analyze-comparison-papers",
+            type="primary",
             disabled=not valid_selection,
         )
         build_clicked = st.button(
@@ -530,7 +646,10 @@ def _render_comparison_matrix(
                 f"{paper_names[paper_id]} ({paper_id})" for paper_id in run.analyzed_paper_ids
             ))
         for failure in run.failures:
-            st.error(f"Analysis failed for {paper_names[failure.paper_id]} ({failure.paper_id}): {failure.reason}")
+            st.error(
+                f"Analysis failed for {paper_names[failure.paper_id]} "
+                f"({failure.paper_id}): {_analysis_error_message(failure.reason)}"
+            )
         if len(run.analyses) < 2:
             st.info("At least two selected papers must analyze successfully before building a matrix.")
 
@@ -547,23 +666,259 @@ def _render_comparison_matrix(
     if matrix is None or st.session_state.comparison_matrix_paper_ids != tuple(selected_ids):
         return
 
-    st.caption(
-        "Descriptive comparison of extracted claims. Building this matrix makes no additional LLM call; "
-        "inspect each cell’s original passages before relying on its value."
+    col_cap, col_enlarge = st.columns([4, 1], vertical_alignment="center")
+    with col_cap:
+        st.caption(
+            "Descriptive comparison of extracted claims. Sentences wrap within each field; "
+            "inspect each cell’s original passages below before relying on its value."
+        )
+    with col_enlarge:
+        if st.button(
+            "Enlarge table",
+            icon=":material/fullscreen:",
+            key="enlarge-comparison-matrix",
+            help="Open the comparison matrix in full screen / enlarged modal view",
+            width="stretch",
+        ):
+            _render_enlarged_matrix_dialog(matrix)
+
+    _render_matrix_table(matrix)
+    field_name = st.selectbox(
+        "Inspect a comparison field", matrix.fields,
+        format_func=_field_display_name, key="comparison-field",
     )
-    for field_name in matrix.fields:
-        st.markdown(f"#### {_field_display_name(field_name)}")
-        for paper in matrix.papers:
-            cell = matrix.get_cell(paper.paper_id, field_name)
-            with st.container(border=True):
-                st.markdown(f"**{paper.source_filename} ({paper.paper_id})**")
-                _render_claim_evidence(prepare_analysis_claim(cell))
+    for paper in matrix.papers:
+        cell = matrix.get_cell(paper.paper_id, field_name)
+        with st.container(border=True):
+            st.text(f"{paper.source_filename} ({paper.paper_id})")
+            _render_claim_evidence(prepare_analysis_claim(cell))
+
+
+
+
+
+def _render_single_retrieval(
+    retriever: SemanticRetriever, chunks: list[TextChunk], config: LLMConfig,
+) -> None:
+    st.caption("Ask questions across your research papers with verified evidence citations.")
+    with st.form("semantic-query", border=False):
+        query_text = st.text_input(
+            "Query",
+            placeholder="Ask a question across your research papers…",
+            key="single-query",
+        )
+        col_k, col_b1, col_b2 = st.columns([2, 1, 1], vertical_alignment="bottom")
+        with col_k:
+            top_k = st.number_input(
+                "Top-K results",
+                min_value=1,
+                max_value=min(5, len(chunks)),
+                value=min(5, len(chunks)),
+            )
+        with col_b1:
+            ask_submitted = st.form_submit_button(
+                "Ask question", type="primary", icon=":material/send:", width="stretch",
+            )
+        with col_b2:
+            query_submitted = st.form_submit_button(
+                "Retrieve evidence", icon=":material/search:", width="stretch",
+            )
+
+    if ask_submitted:
+        st.session_state.retrieval_results = []
+        st.session_state.retrieval_question = None
+        st.session_state.generation_result = None
+        if not query_text.strip():
+            st.warning("Enter a query before asking.")
+        else:
+            try:
+                results = retriever.query(query_text, top_k=int(top_k))
+                st.session_state.retrieval_results = results
+                st.session_state.retrieval_question = query_text
+            except Exception:
+                st.error("Could not retrieve evidence. Check the index and try again.")
+            else:
+                try:
+                    with st.spinner("Generating answer from retrieved evidence…"):
+                        st.session_state.generation_result = generate_answer(
+                            query_text,
+                            results,
+                            config=config,
+                            on_rate_limit=lambda delay: st.toast(
+                                f"Groq rate limit reached. Retrying in {delay:.0f} s…",
+                                icon="⏳",
+                            ),
+                        )
+                except GenerationError as exc:
+                    st.error(str(exc))
+    elif query_submitted:
+        st.session_state.retrieval_results = []
+        st.session_state.retrieval_question = None
+        st.session_state.generation_result = None
+        if not query_text.strip():
+            st.warning("Enter a query before retrieving evidence.")
+        else:
+            try:
+                st.session_state.retrieval_results = retriever.query(
+                    query_text, top_k=int(top_k),
+                )
+                st.session_state.retrieval_question = query_text
+            except Exception:
+                st.error("Could not retrieve evidence. Check the index and try again.")
+
+    if st.session_state.retrieval_question is None:
+        return
+
+    results = st.session_state.retrieval_results
+
+    # Answer comes first before retrieved evidence
+    st.subheader("Answer from retrieved evidence")
+    st.caption(
+        f"Provider/model: {config.provider} · {config.model}. Grounded in retrieved passages below. "
+        "Check each citation against its source."
+    )
+    if st.button("Generate answer", key="generate-answer"):
+        st.session_state.generation_result = None
+        try:
+            with st.spinner("Generating an answer from retrieved evidence…"):
+                st.session_state.generation_result = generate_answer(
+                    st.session_state.retrieval_question,
+                    results,
+                    config=config,
+                    on_rate_limit=lambda delay: st.toast(
+                        f"Groq rate limit reached. Retrying in {delay:.0f} s…",
+                        icon="⏳",
+                    ),
+                )
+        except GenerationError as exc:
+            st.error(str(exc))
+
+    generated = st.session_state.generation_result
+    if generated is not None:
+        st.text(f"Answer for: {generated.question}")
+        st.caption(
+            f"Generated by: {generated.provider or 'No provider call'} · "
+            f"{generated.model or 'No model call (no evidence)'}"
+        )
+        with st.container(border=True):
+            st.markdown(generated.answer)
+
+    # Retrieved evidence comes below the answer
+    st.divider()
+    st.text(f"Retrieved for: {st.session_state.retrieval_question}")
+    if results:
+        _render_retrieval_results(results)
+    else:
+        st.info("No evidence was retrieved for this question.")
+
+
+def _render_indexed_chunks(chunks: list[TextChunk]) -> None:
+    with st.expander("Inspect indexed passages"):
+        for chunk in chunks:
+            with st.expander(
+                f"{chunk.chunk_id} · {chunk.source_filename} · page {chunk.page_number}"
+            ):
+                st.caption(f"Paper ID: {chunk.paper_id} · Chunk ID: {chunk.chunk_id}")
+                st.text(chunk.text)
+
+
+def _render_overview(
+    pages: list[PageText], chunks: list[TextChunk], config: LLMConfig,
+) -> None:
+    col_t1, col_t2 = st.columns([4, 1])
+    with col_t1:
+        st.title("Research overview")
+    with col_t2:
+        st.button("Clear workspace", on_click=_clear_workspace, key="clear-workspace")
+
+    with st.expander("Manage or add research papers", expanded=False):
+        new_uploads = st.file_uploader(
+            "Upload research PDFs", type="pdf", accept_multiple_files=True,
+            key=f"workspace-uploader-manage-{st.session_state.upload_generation}",
+            help="Select up to five papers. Two or more enable cross-paper views.",
+        )
+        if new_uploads and list(new_uploads) != st.session_state.workspace_uploads:
+            st.session_state.workspace_uploads = list(new_uploads)
+            st.session_state.should_index = True
+            st.rerun()
+
+    cache = st.session_state.comparison_analysis_cache
+    completed = len({key.paper_id for key in cache})
+    render_overview_metrics(
+        pages, chunks, completed, config.provider, config.model,
+        len(st.session_state.workspace_uploads),
+    )
+    st.markdown("#### Continue your research")
+    shortcuts = (
+        ("Paper analysis", "Extract 11 structured fields with source passages.",
+         ":material/article:"),
+        ("Comparison", "Compare 2–5 papers field by field.",
+         ":material/table_chart:"),
+        ("Ask papers", "Synthesize positions across selected papers.",
+         ":material/search:"),
+        ("Consensus & disagreement", "Examine agreement and potential differences.",
+         ":material/compare_arrows:"),
+    )
+    for left, right in ((shortcuts[0], shortcuts[1]), (shortcuts[2], shortcuts[3])):
+        for column, (section, description, icon) in zip(st.columns(2), (left, right)):
+            with column:
+                with st.container(border=True):
+                    st.markdown(f"**{icon} {section}**")
+                    st.caption(description)
+                    st.button(
+                        f"Open {section}", key=f"open-{section}",
+                        on_click=_go_to, args=(section,),
+                    )
+    st.markdown("#### Indexed papers")
+    inv = paper_inventory(pages, chunks)
+    failures = st.session_state.get("processing_failures", set())
+    if st.session_state.workspace_uploads:
+        for index, uploaded_file in enumerate(st.session_state.workspace_uploads, start=1):
+            paper_id = _paper_id_for_upload(uploaded_file.name, index)
+            if paper_id in failures:
+                render_paper_card(
+                    paper_id, uploaded_file.name, 0, 0,
+                    "Extraction failed",
+                )
+            elif paper_id in inv:
+                name, page_count, chunk_count = inv[paper_id]
+                render_paper_card(
+                    paper_id, name, page_count, chunk_count,
+                    "Indexed" if chunk_count else "No extractable passages",
+                )
+            else:
+                render_paper_card(
+                    paper_id, uploaded_file.name, 0, 0,
+                    "Indexed" if chunks else "No extractable passages",
+                )
+    else:
+        for paper_id, (name, page_count, chunk_count) in inv.items():
+            render_paper_card(
+                paper_id, name, page_count, chunk_count,
+                "Indexed" if chunk_count else "No extractable passages",
+            )
+    pages_without_text = [page for page in pages if not page.text.split()]
+    if pages_without_text:
+        with st.expander("Pages without extractable text"):
+            for page in pages_without_text:
+                st.text(
+                    f"{page.source_filename} · {page.paper_id} · page {page.page_number}"
+                )
+    if pages and not chunks:
+        st.warning("No extractable text was found in the uploaded PDFs.")
+    if chunks:
+        _render_indexed_chunks(chunks)
+
+
 
 
 def main() -> None:
-    st.set_page_config(page_title="ScholarLens Evidence Retriever", layout="wide")
-    st.title("ScholarLens Evidence Retriever")
-    st.caption("Inspect evidence, generate answers, or analyze one paper's 11 structured fields.")
+    st.set_page_config(
+        page_title="ScholarLens · Research workspace",
+        page_icon=":material/auto_stories:", layout="wide",
+        initial_sidebar_state="expanded",
+    )
+    styles.apply()
     _initialize_state()
 
     try:
@@ -572,226 +927,156 @@ def main() -> None:
         st.error(str(exc))
         default_provider = DEFAULT_LLM_PROVIDER
 
-    uploaded_files = st.file_uploader(
-        "Upload PDFs",
-        type="pdf",
-        accept_multiple_files=True,
-    )
-
     with st.sidebar:
-        provider_names = ("groq", "ollama")
-        selected_provider = st.selectbox(
-            "LLM provider",
-            provider_names,
-            index=provider_names.index(default_provider),
-            format_func=str.title,
-            key="llm-provider",
-        )
-        config = get_llm_config(selected_provider)
-        st.caption(f"Active model: {config.model}")
-        st.header("Chunking")
-        max_words = st.number_input(
-            "Words per chunk",
-            min_value=25,
-            max_value=1000,
-            value=DEFAULT_CHUNK_WORDS,
-        )
-        overlap_words = st.number_input(
-            "Overlapping words",
-            min_value=0,
-            max_value=max_words - 1,
-            value=min(DEFAULT_OVERLAP_WORDS, max_words - 1),
+        render_sidebar_brand()
+        st.caption("Evidence-grounded research synthesis")
+        section = st.radio(
+            "Research workspace", SECTIONS, key="workspace-section",
+            label_visibility="collapsed",
         )
         st.caption(
-            "Chunking is provisional. BGE has a finite input length and may truncate "
-            "long embedding inputs."
+            f"{len(paper_inventory(st.session_state.pages, st.session_state.chunks))} "
+            "indexed papers"
         )
+        with st.expander("Provider and indexing settings"):
+            provider_names = ("groq", "ollama")
+            selected_provider = st.selectbox(
+                "LLM provider",
+                provider_names,
+                index=provider_names.index(default_provider),
+                format_func=str.title,
+                key="llm-provider",
+            )
+            config = get_llm_config(selected_provider)
+            st.caption(f"Active model: {config.model}")
+            max_words = st.number_input(
+                "Words per chunk",
+                min_value=25, max_value=1000, value=DEFAULT_CHUNK_WORDS,
+            )
+            overlap_words = st.number_input(
+                "Overlapping words",
+                min_value=0, max_value=max_words - 1,
+                value=min(DEFAULT_OVERLAP_WORDS, max_words - 1),
+            )
 
-    process_clicked = st.button(
-        "Process and index PDFs",
-        type="primary",
-        icon=":material/database_upload:",
-        disabled=not uploaded_files,
-    )
-
+    uploaded_files = st.session_state.workspace_uploads
     if not uploaded_files:
-        _store_index([], [], None, None)
-        st.info("Upload one or more PDFs to extract, index, and inspect retrieved evidence.")
-        return
+        if section == "Overview":
+            render_landing_hero()
+            col_l, col_m, col_r = st.columns([1, 4, 1])
+            with col_m:
+                selected_uploads = st.file_uploader(
+                    "Upload research PDFs", type="pdf", accept_multiple_files=True,
+                    key=f"workspace-uploader-{st.session_state.upload_generation}",
+                    help="Select up to five papers. Two or more enable cross-paper views.",
+                )
+                st.info("Upload research PDFs to extract pages and index source passages.")
+            if selected_uploads:
+                uploaded_files = list(selected_uploads)
+                st.session_state.workspace_uploads = uploaded_files
+                st.session_state.should_index = True
+            else:
+                _store_index([], [], None, None)
+                return
+        else:
+            _store_index([], [], None, None)
+            render_empty_state(section)
+            return
+
+    if len(uploaded_files) > 5:
+        st.warning("Select up to five PDFs for this workspace.")
 
     current_signature = _index_signature(
-        uploaded_files,
-        int(max_words),
-        int(overlap_words),
+        uploaded_files, int(max_words), int(overlap_words),
     )
+    should_index = st.session_state.pop("should_index", False)
+    signature_invalidated = False
     if st.session_state.index_signature not in (None, current_signature):
         _store_index([], [], None, None)
+        st.session_state.processing_failures = set()
+        signature_invalidated = True
 
-    if process_clicked:
+    # Automatically index directly when new papers are uploaded or index is requested
+    if (should_index or not signature_invalidated) and st.session_state.index_signature != current_signature:
         all_pages: list[PageText] = []
-        for index, uploaded_file in enumerate(uploaded_files, start=1):
-            paper_id = _paper_id_for_upload(uploaded_file.name, index)
-            try:
-                pages = extract_pdf_pages(
-                    uploaded_file.getvalue(),
-                    source_filename=uploaded_file.name,
-                    paper_id=paper_id,
-                )
-            except Exception as exc:
-                st.error(f"Could not process {uploaded_file.name}: {exc}")
-                continue
-
-            all_pages.extend(pages)
-
-        chunks = chunk_pages(
-            all_pages,
-            max_words=int(max_words),
-            overlap_words=int(overlap_words),
-        )
-        if chunks:
-            try:
-                with st.spinner("Loading the embedding model and indexing chunks..."):
+        failures: set[str] = set()
+        with st.status("Processing research papers…", expanded=True) as progress:
+            for index, uploaded_file in enumerate(uploaded_files, start=1):
+                paper_id = _paper_id_for_upload(uploaded_file.name, index)
+                progress.update(label=f"Extracting {uploaded_file.name}…")
+                try:
+                    pages = extract_pdf_pages(
+                        uploaded_file.getvalue(),
+                        source_filename=uploaded_file.name,
+                        paper_id=paper_id,
+                    )
+                except Exception:
+                    failures.add(paper_id)
+                    st.error(f"Could not extract text from {uploaded_file.name}. Check the PDF and retry.")
+                    continue
+                all_pages.extend(pages)
+            progress.update(label="Chunking and indexing passages…")
+            chunks = chunk_pages(
+                all_pages, max_words=int(max_words), overlap_words=int(overlap_words),
+            )
+            if chunks:
+                try:
                     retriever = SemanticRetriever(_load_embedder())
                     retriever.index(chunks)
-            except Exception as exc:
-                _store_index(all_pages, chunks, None, current_signature)
-                st.error(f"Could not build the semantic index: {exc}")
+                except Exception:
+                    _store_index(all_pages, chunks, None, current_signature)
+                    st.error("Could not build the semantic index. Check the embedding model and retry.")
+                    progress.update(label="Indexing failed", state="error")
+                else:
+                    _store_index(all_pages, chunks, retriever, current_signature)
+                    progress.update(label="Research workspace ready", state="complete", expanded=False)
+                    st.success(f"Indexed {len(chunks)} source passages.")
             else:
-                _store_index(all_pages, chunks, retriever, current_signature)
-                st.success(f"Indexed {len(chunks)} chunks for semantic retrieval.")
-        else:
-            _store_index(all_pages, chunks, None, current_signature)
+                _store_index(all_pages, chunks, None, current_signature)
+                progress.update(label="No extractable passages", state="error")
+        st.session_state.processing_failures = failures
 
-    all_pages = st.session_state.pages
+    pages = st.session_state.pages
     chunks = st.session_state.chunks
     retriever = st.session_state.retriever
-    if not all_pages and not chunks:
-        st.info("Select the PDFs and click Process and index PDFs.")
+
+    context = _analysis_cache_context(st.session_state.index_signature, config)
+    if st.session_state.comparison_cache_context != context:
+        st.session_state.comparison_analysis_cache = {}
+        st.session_state.comparison_analysis_run = None
+        st.session_state.comparison_matrix = None
+        st.session_state.comparison_matrix_paper_ids = None
+        st.session_state.comparison_cache_context = context
+
+    if section == "Overview":
+        _render_overview(pages, chunks, config)
         return
 
-    pages_without_text = [page for page in all_pages if not page.text.split()]
-
-    st.subheader("Summary")
-    col_pages, col_empty, col_chunks = st.columns(3)
-    col_pages.metric("Pages extracted", len(all_pages))
-    col_empty.metric("Pages without text", len(pages_without_text))
-    col_chunks.metric("Chunks", len(chunks))
-
-    if pages_without_text:
-        with st.expander("Pages without extractable text"):
-            for page in pages_without_text:
-                st.write(
-                    {
-                        "paper_id": page.paper_id,
-                        "source_filename": page.source_filename,
-                        "page_number": page.page_number,
-                    }
-                )
-
-    if not chunks:
-        st.warning("No extractable text was found in the uploaded PDFs.")
+    if not pages and not chunks:
+        render_empty_state(section)
         return
 
-    if retriever is not None:
-        st.subheader("Semantic retrieval")
-        with st.form("semantic-query", border=False):
-            query_text = st.text_input(
-                "Query",
-                placeholder="Enter a question or concept to retrieve relevant evidence",
-            )
-            # Conservative Phase 3 guard for local qwen3:4b's limited context;
-            # proper context budgeting will be evaluated later.
-            top_k = st.number_input(
-                "Top-K results",
-                min_value=1,
-                max_value=min(5, len(chunks)),
-                value=min(5, len(chunks)),
-            )
-            query_submitted = st.form_submit_button(
-                "Retrieve evidence",
-                icon=":material/search:",
-            )
+    if retriever is None:
+        st.error("The index is unavailable. Return to Overview and upload the PDFs again.")
+        return
 
-        if query_submitted:
-            st.session_state.retrieval_results = []
-            st.session_state.retrieval_question = None
-            st.session_state.generation_result = None
-            if not query_text.strip():
-                st.warning("Enter a query before retrieving evidence.")
-            else:
-                try:
-                    st.session_state.retrieval_results = retriever.query(
-                        query_text,
-                        top_k=int(top_k),
-                    )
-                    st.session_state.retrieval_question = query_text
-                except Exception as exc:
-                    st.error(f"Could not retrieve evidence: {exc}")
+    index_signature = st.session_state.index_signature
+    if section == "Paper analysis":
+        _render_paper_analysis(retriever, chunks, config, index_signature)
+    elif section == "Comparison":
+        _render_comparison_matrix(retriever, chunks, config, index_signature)
+    elif section == "Ask papers":
+        st.title("Ask papers")
+        _render_single_retrieval(retriever, chunks, config)
+        with st.expander("Ask across selected papers (structured multi-paper synthesis)", expanded=False):
+            _render_cross_paper_qa(retriever, chunks, config, index_signature)
+    elif section == "Consensus & disagreement":
+        st.title("Consensus & potential disagreement")
+        _render_consensus_disagreement(retriever, chunks, config, index_signature)
 
-        if st.session_state.retrieval_question is not None:
-            st.text(f"Retrieved for: {st.session_state.retrieval_question}")
-            results = st.session_state.retrieval_results
-            if results:
-                _render_retrieval_results(results)
-            else:
-                st.info("No evidence was retrieved for this question.")
 
-            st.subheader("Generated answer")
-            st.caption(
-                f"Provider/model: {config.provider} · {config.model}. Generate using exactly the evidence above and its "
-                "submitted question. Submit Retrieve evidence again to use a different question "
-                "or Top-K. Check the answer's citations against the evidence."
-            )
-            if st.button("Generate answer", key="generate-answer"):
-                st.session_state.generation_result = None
-                try:
-                    with st.spinner("Generating an answer from retrieved evidence..."):
-                        st.session_state.generation_result = generate_answer(
-                            st.session_state.retrieval_question, results, config=config,
-                            on_rate_limit=lambda delay: st.toast(
-                                f"Groq rate limit reached. Retrying in {delay:.0f} s…",
-                                icon="⏳",
-                            ),
-                        )
-                except GenerationError as exc:
-                    st.error(str(exc))
 
-            generated = st.session_state.generation_result
-            if generated is not None:
-                st.text(f"Answer for: {generated.question}")
-                st.caption(
-                    f"Generated by: {generated.provider or 'No provider call'} · "
-                    f"{generated.model or 'No model call (no evidence)'}"
-                )
-                st.markdown(generated.answer)
 
-    if retriever is not None:
-        analysis_index_signature = st.session_state.index_signature
-        if analysis_index_signature is not None:
-            _render_cross_paper_qa(retriever, chunks, config, analysis_index_signature)
-            context = _analysis_cache_context(analysis_index_signature, config)
-            if st.session_state.comparison_cache_context != context:
-                st.session_state.comparison_analysis_cache = {}
-                st.session_state.comparison_analysis_run = None
-                st.session_state.comparison_matrix = None
-                st.session_state.comparison_matrix_paper_ids = None
-                st.session_state.comparison_cache_context = context
-            _render_paper_analysis(retriever, chunks, config, analysis_index_signature)
-            _render_comparison_matrix(retriever, chunks, config, analysis_index_signature)
-            _render_consensus_disagreement(retriever, chunks, config, analysis_index_signature)
-
-    st.subheader("Indexed chunks")
-    for chunk in chunks:
-        with st.expander(f"{chunk.chunk_id} - {chunk.source_filename}, page {chunk.page_number}"):
-            st.write(
-                {
-                    "paper_id": chunk.paper_id,
-                    "source_filename": chunk.source_filename,
-                    "page_number": chunk.page_number,
-                    "chunk_id": chunk.chunk_id,
-                }
-            )
-            st.text_area("Chunk text", chunk.text, height=180, disabled=True, key=chunk.chunk_id)
 
 
 if __name__ == "__main__":
