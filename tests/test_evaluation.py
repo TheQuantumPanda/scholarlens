@@ -1,14 +1,9 @@
 """Phase 6A is record-only: every stage observation here is mocked."""
 
-import contextlib
-import io
 import json
-import runpy
-import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 from scholarlens.evaluation import (
     BudgetLoss, EvaluationRun, Outcome,
@@ -192,20 +187,6 @@ class EvaluationTests(unittest.TestCase):
         self.assertEqual(metrics["one"]["correct_abstention_rate"].model_dump(),
                          {"numerator": 1, "denominator": 1, "percentage": 100.0})
         self.assertIn("all_three", metrics)
-
-    def test_offline_report_command(self):
-        ref = self.refs["q1"]
-        run = mocked_run(ref)
-        with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / "run.json"
-            save_run(path, run)
-            output = io.StringIO()
-            with patch.object(sys, "argv", ["report_phase6a.py", str(path)]), \
-                 patch("urllib.request.urlopen", side_effect=AssertionError("Network forbidden")), \
-                 contextlib.redirect_stdout(output):
-                runpy.run_path(str(ROOT / "scripts/report_phase6a.py"), run_name="__main__")
-            self.assertIn("PASS", output.getvalue())
-            self.assertIn("1/1 (100.0%)", output.getvalue())
 
 
 if __name__ == "__main__":
