@@ -1,0 +1,123 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 260" width="100%" height="100%">
+  <defs>
+    <!-- Background gradients -->
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B1119" />
+      <stop offset="50%" stop-color="#0E1520" />
+      <stop offset="100%" stop-color="#141E2C" />
+    </linearGradient>
+
+    <!-- Accent glow gradient -->
+    <radialGradient id="accentGlow" cx="50%" cy="30%" r="60%">
+      <stop offset="0%" stop-color="#5B9BD5" stop-opacity="0.18" />
+      <stop offset="60%" stop-color="#5B9BD5" stop-opacity="0.03" />
+      <stop offset="100%" stop-color="#5B9BD5" stop-opacity="0" />
+    </radialGradient>
+
+    <!-- Top highlight border gradient -->
+    <linearGradient id="topBorderGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#253349" stop-opacity="0.2" />
+      <stop offset="35%" stop-color="#5B9BD5" stop-opacity="0.7" />
+      <stop offset="65%" stop-color="#5B9BD5" stop-opacity="0.7" />
+      <stop offset="100%" stop-color="#253349" stop-opacity="0.2" />
+    </linearGradient>
+
+    <!-- Icon container gradient -->
+    <linearGradient id="iconContainerGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1C2A3D" />
+      <stop offset="100%" stop-color="#141E2C" />
+    </linearGradient>
+
+    <!-- Pill gradient -->
+    <linearGradient id="pillGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#182536" />
+      <stop offset="100%" stop-color="#121B27" />
+    </linearGradient>
+  </defs>
+
+  <!-- Card background -->
+  <rect x="1" y="1" width="898" height="258" rx="14" fill="url(#bgGrad)" stroke="#253349" stroke-width="1.5" />
+  <rect x="1" y="1" width="898" height="258" rx="14" fill="url(#accentGlow)" />
+
+  <!-- Top accent highlight line -->
+  <path d="M 20 1 L 880 1" stroke="url(#topBorderGrad)" stroke-width="2" stroke-linecap="round" />
+
+  <!-- Brand Section (Centered) -->
+  <g transform="translate(450, 42)">
+    <!-- Icon container box -->
+    <g transform="translate(-25, 0)">
+      <rect x="0" y="0" width="50" height="50" rx="13" fill="url(#iconContainerGrad)" stroke="#2D425E" stroke-width="1.2" />
+      <!-- Telescope vector icon -->
+      <g transform="translate(13, 13)">
+        <!-- Tripod -->
+        <path d="M 12 15 L 7 24 M 12 15 L 17 24 M 12 15 L 12 24" stroke="#687D94" stroke-width="1.6" stroke-linecap="round" />
+        <!-- Mount -->
+        <circle cx="12" cy="14" r="2" fill="#5B9BD5" />
+        <!-- Main telescope tube -->
+        <path d="M 5 18 L 19 8" stroke="#E4EBF2" stroke-width="3" stroke-linecap="round" />
+        <!-- Objective lens ring (front) -->
+        <line x1="17.5" y1="6.5" x2="20.5" y2="9.5" stroke="#5B9BD5" stroke-width="3.5" stroke-linecap="round" />
+        <!-- Eyepiece (rear) -->
+        <line x1="3.5" y1="16.5" x2="6.5" y2="19.5" stroke="#9EB0C2" stroke-width="2.2" stroke-linecap="round" />
+      </g>
+    </g>
+
+    <!-- Product Title -->
+    <text x="0" y="78" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="28" font-weight="700" fill="#E4EBF2" letter-spacing="-0.03em">ScholarLens</text>
+
+    <!-- Subtitle -->
+    <text x="0" y="100" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="400" fill="#9EB0C2" letter-spacing="-0.01em">Evidence-Grounded Multi-Paper Research Synthesis</text>
+  </g>
+
+  <!-- Workflow Pipeline Strip -->
+  <g transform="translate(450, 164)">
+    <!-- Step 1: Ingest -->
+    <g transform="translate(-350, 0)">
+      <rect x="0" y="0" width="112" height="34" rx="8" fill="url(#pillGrad)" stroke="#253549" stroke-width="1" />
+      <text x="56" y="21" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#C5D3E0">PDF Ingestion</text>
+    </g>
+
+    <!-- Arrow 1 -->
+    <text x="-224" y="22" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#4B6382">→</text>
+
+    <!-- Step 2: BGE Retrieval -->
+    <g transform="translate(-210, 0)">
+      <rect x="0" y="0" width="112" height="34" rx="8" fill="url(#pillGrad)" stroke="#253549" stroke-width="1" />
+      <text x="56" y="21" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#C5D3E0">BGE Retrieval</text>
+    </g>
+
+    <!-- Arrow 2 -->
+    <text x="-84" y="22" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#4B6382">→</text>
+
+    <!-- Step 3: Analysis Matrix -->
+    <g transform="translate(-70, 0)">
+      <rect x="0" y="0" width="140" height="34" rx="8" fill="url(#pillGrad)" stroke="#2D425E" stroke-width="1.2" />
+      <text x="70" y="21" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#5B9BD5">11-Field Analysis</text>
+    </g>
+
+    <!-- Arrow 3 -->
+    <text x="84" y="22" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#4B6382">→</text>
+
+    <!-- Step 4: Cross-Paper Q&A -->
+    <g transform="translate(98, 0)">
+      <rect x="0" y="0" width="122" height="34" rx="8" fill="url(#pillGrad)" stroke="#253549" stroke-width="1" />
+      <text x="61" y="21" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#C5D3E0">Cross-Paper Q&amp;A</text>
+    </g>
+
+    <!-- Arrow 4 -->
+    <text x="234" y="22" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#4B6382">→</text>
+
+    <!-- Step 5: Verification -->
+    <g transform="translate(248, 0)">
+      <rect x="0" y="0" width="124" height="34" rx="8" fill="url(#pillGrad)" stroke="#253549" stroke-width="1" />
+      <text x="62" y="21" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#C5D3E0">Claim Verification</text>
+    </g>
+  </g>
+
+  <!-- Technical Guarantee Footer Badges -->
+  <g transform="translate(450, 228)">
+    <text x="0" y="0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#687D94" letter-spacing="0.02em">
+      <tspan fill="#5B9BD5">•</tspan> In-Memory ChromaDB <tspan dx="10" fill="#5B9BD5">•</tspan> Deterministic Provenance <tspan dx="10" fill="#5B9BD5">•</tspan> Inspectable Evidence Viewer <tspan dx="10" fill="#5B9BD5">•</tspan> Groq &amp; Ollama Transports
+    </text>
+  </g>
+</svg>
