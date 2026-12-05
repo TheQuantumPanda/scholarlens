@@ -1,0 +1,27 @@
+# Decisions and open questions
+
+## Agreed for V2
+
+1. Fresh independent monorepo with selective V1 migration and one installable Python backend package.
+2. React/TypeScript/Vite/Tailwind/shadcn frontend; Python 3.11/FastAPI/Pydantic/HTTPX/uv backend.
+3. Supabase PostgreSQL, pgvector, authentication, private storage; Vercel frontend and Render backend.
+4. Jina API embeddings and Groq API initial inference through framework-independent provider protocols and adapters.
+5. PostgreSQL-backed jobs with frontend polling; exact cosine-distance retrieval first.
+6. Persistent workspaces, incremental documents, research history, owner isolation, provenance-preserving exports, and interactive comparison.
+7. Functional parity before topic relevance ranking; evaluation before hybrid retrieval or verification changes.
+8. Target zero-cost infrastructure within free-tier limits, subject to current service terms and capacity.
+
+## Phase 1 implementation choices
+
+- FastAPI and Uvicorn are the direct production Python dependencies needed to define and serve the health endpoint. Pydantic is installed transitively by FastAPI. HTTPX and pytest support the health smoke test as development dependencies.
+- React, React DOM, TypeScript, Vite, and the React plugin form a bare shell. Tailwind and shadcn/ui wait for the frontend implementation phase to avoid unused setup.
+- No schema, auth, provider adapter, queue, or cloud resource is created. Environment variables are blank templates.
+
+## To decide before implementation
+
+- Reconcile the missing Phase 0 audit report and map V1 tests to V2 slices.
+- Define upload limits, retention/deletion behavior, storage layout, and transactional document/index updates.
+- Define auth token verification and owner predicates; decide database role and row-level security responsibilities.
+- Define job claim, retry, timeout, cancellation, and idempotency semantics within free-tier constraints.
+- Select a Jina embedding model and dimension after evaluating quality, price/quota, and migration impact. No model name is hardcoded now.
+- Verify current hosting/free-tier limits and deployment behavior when deployment is in scope.
