@@ -1,8 +1,16 @@
 # Architecture
 
-## Current implementation (through Phase 2D)
+## Current implementation (through Phase 2E)
 
 V2 is a standalone monorepo. `backend/src/scholarlens/` is a single installable Python package exposing a FastAPI `/health` endpoint. Its `core/` subpackage has V1-preserving domain and ingestion logic, deterministic filtering and budgeting, grounded prompt helpers, async provider Protocols, structured paper analysis, deterministic comparison, cross-paper Q&A, claim verification, synthesis, and evidence resolution. These workflows run with injected providers but are not exposed through the API. `frontend/` remains a minimal React, TypeScript, and Vite shell. No cloud provider or database is connected.
+
+### Phase 2E offline evaluation and question answering
+
+`scholarlens.evaluation` holds V1's strict reference/run schemas, hashed fixture loading, observation diagnosis, and numerator/denominator metric aggregation. `scholarlens.retrieval_evaluation` holds the pure Phase 5B judged-window scoring function. Neither is imported by the API or research core. Original reference fixtures live in `evaluation/fixtures/`, and `evaluation/scripts/report_phase6a.py` reports recorded runs. A reference fixture does not itself contain a measured V2 model run.
+
+`core.qa` adapts V1's plain grounded question flow to async ports. Retrieval uses an explicit workspace and optional paper scope, a query-mode embedding, Top-K, and an immutable source snapshot. Generation skips the provider when no evidence exists. V1 returned unverified raw answer text; this path therefore makes no verification or academic-support claim. The V1 form's default query covered the indexed workspace despite its single-query presentation.
+
+The original Phase 5B live retrieval script depended on local BGE, Chroma, a cross encoder, and private PDF access. Its pure judged scoring was recovered, while running that historical strategy comparison requires a future separately approved evaluation environment. Phase 2E adds no production dependency.
 
 ### Phase 2D workflow boundary
 

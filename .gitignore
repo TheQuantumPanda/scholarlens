@@ -22,4 +22,4 @@ private/
 *.key
 *.pem
 .DS_Store
-*.md
+!docs/*.md

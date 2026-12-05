@@ -30,6 +30,13 @@
 - Retain the standalone Markdown renderer only for compatibility regression checks. User-facing surfaces should consume the structured response, verification decisions, and application-resolved evidence.
 - Reuse one query vector across selected paper retrieval calls; no global embedding cache or database layer is introduced.
 
+## Phase 2E implementation choices
+
+- Keep offline evaluation schemas and scoring in the existing installable backend package, outside FastAPI imports. Restore original JSON labels byte-for-byte.
+- Recover the historical Phase 6A record reporter and pure Phase 5B scoring. Do not restore the Phase 5B executable's local ML, Chroma, or private-PDF requirements.
+- Retain V1's unverified raw-answer semantics for the ordinary question flow. Explicit workspace/paper scope and secret-safe async boundaries are V2 adaptations; verification is not implied.
+- Keep the Phase 2D provider-independent prompt and its exact three-token Q1/Q2 size-fixture difference. Do not edit reference expectations or reintroduce a model-specific directive to force numeric parity.
+
 ## To decide before implementation
 
 - Map remaining Phase 0 audit findings and V1 behavioral tests to later migration slices.

@@ -76,6 +76,23 @@ V1's `/no_think` directive was removed from the three core prompts because it is
 
 Remaining parity gates: real owner/workspace and pre-Top-K database enforcement, provider-schema and budget framing against actual adapters, tenant-safe evidence export, UI presentation of verified/withheld claims, complete historical size-fixture checks, and broader-domain academic evaluation. The V1 renderer can display structurally valid claims without semantic verification when called standalone; it must not be used as a user-facing verified answer path. The async workflow path always verifies before returning a supported comparison.
 
+## Phase 2E completed: evaluation and regression reconciliation
+
+| V1 source and commit | V2 destination | Disposition |
+| --- | --- | --- |
+| `src/scholarlens/evaluation.py` at `e4548664` | `backend/src/scholarlens/evaluation.py` | Copied without research logic changes; record-only schemas, file/hash I/O, diagnosis, metrics. All 13 original tests retain their assertions with a fixture-path update. |
+| Three `tests/fixtures/*.json` files at `e4548664` | `evaluation/fixtures/` | Byte-identical copies; SHA-256 hashes match V1. No private PDFs, keys, email addresses, or full paper passages were found. These are manually judged labels and synthetic sizes, not V2 measurements. |
+| `scripts/report_phase6a.py` at `a93efa25405d301235de0a1be6ae09659577e970` | `evaluation/scripts/report_phase6a.py` | Original report logic retained; default fixture path adapted. Accepts recorded JSON runs only. |
+| `_load_fixture`, `_calculate_metrics` and `Candidate` from historical `scripts/evaluate_phase5b_retrieval.py` at the same commit | `backend/src/scholarlens/retrieval_evaluation.py` | Pure fixture schema gate, judged Top-3, recall, MRR, pool and coverage scoring preserved; fixture and synthetic scoring tests added. |
+| Historical `scripts/evaluate_phase5b_retrieval.py` executable | Not restored as a runnable script | It requires private PDFs, cached local BGE/cross-encoder weights and Chroma. Those inputs and dependencies are outside Phase 2; candidate generation, selection-strategy comparison, and live retrieval metrics remain unrun. |
+| V1 `generation.generate_answer` and `app._render_single_retrieval` | `backend/src/scholarlens/core/qa.py` | Async Top-K retrieval plus grounded raw-text answer; no-evidence abstention, original snapshot, source JSON, and generic failure boundary. V1's form queried the whole indexed corpus; V2 adds explicit workspace scope and optional paper scope. No V1 verifier was part of this path. Four offline tests added. |
+
+The original 356-test reconciliation is [here](v1-regression-inventory.md) for 215 methods and [in the Phase 2D inventory](phase2d-test-inventory.md) for 141. Across both inventories, 195 methods retain equivalent assertions, 26 are adapted, 42 are replaced by offline tests, and 93 remain deferred. The historical size-fixture test now runs with the original Q1/Q2 labels and selection expectations: the selected per-paper counts match, while each token estimate is exactly three below V1's original expectation because the model-specific `/no_think` prompt line was removed. The original fixture was not edited. Exact live adapter payload accounting remains a Phase 3 gate.
+
+Reproducible offline checks from `backend/`: `uv run --locked pytest` and `uv run --locked pytest tests/test_evaluation.py tests/test_retrieval_evaluation.py tests/test_historical_budget.py`. The historical reporter's usage is `uv run --locked python ../evaluation/scripts/report_phase6a.py --help`; pass actual recorded run JSON to score observations. Reference labels and fake-provider runs must not be reported as model accuracy.
+
+Phase 2 closes the framework-independent migration, not production parity. Remaining gates are real provider/schema/retry/error tests; exact cosine, pre-Top-K workspace/paper filtering and owner isolation in PostgreSQL; durable document/job state; API and React presentation of verified and withheld claims; and provenance-preserving exports. The RAG-specific verifier rules need broader-domain human-labeled evaluation before revision. See [the Phase 3 handoff](phase3-handoff.md).
+
 ## Sequence (planned)
 
 1. Inventory V1 modules and behavioral tests against the Phase 0 audit. Record contracts and known limitations without rewriting them.
