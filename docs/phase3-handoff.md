@@ -1,10 +1,10 @@
 # Phase 3 handoff: adapter and persistence gates
 
-Phase 2 is an offline core baseline. This handoff defines interfaces and tests for later slices; no service or schema is implemented here.
+Phase 2 is an offline core baseline. Phase 3A implemented the Jina embedding adapter with mocked HTTP; this handoff tracks the remaining live, generation, and persistence gates. No service or schema is connected to the API.
 
 ## Jina embedding adapter
 
-Implement `core.ports.Embedder`: async `embed_documents(texts)`, `embed_queries(texts)`, `embed_query(text)`, and stable `model_id`. Preserve the provider's passage/query task distinction, batch order and count, finite fixed-dimensional vectors, bounded requests, and secret-safe errors. Store model identity and vector dimension with future indexed passages. A query vector reused by `analysis` or `cross_paper` must match the retriever's embedding model and stored dimension. Adapter tests must use mocked HTTP plus an explicitly labeled optional live smoke test.
+Implemented at `adapters/jina.py`: async `embed_documents(texts)`, `embed_queries(texts)`, `embed_query(text)`, and compatibility `model_id`. Mocked HTTP tests cover task distinction, batch order and count, fixed-dimensional vectors, retries, cancellation, and safe errors. The remaining gates are the explicitly opt-in live smoke test, realistic retrieval evaluation, and storing/enforcing model identity plus dimensions with future indexed passages. Query-vector reuse in `analysis` and `cross_paper` requires exact identity agreement with the retriever. See [adapter notes](jina-embedding-adapter.md).
 
 ## Groq generation adapter
 

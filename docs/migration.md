@@ -5,7 +5,7 @@
 - Original repository: `git@github.com:TheQuantumPanda/scholarlens.git`
 - Exact inspected source commit: `e454866449f76ab5b5cba6726efc519fda12242c`
 - V1 working tree at Phase 1 inspection: clean.
-- V1 is a read-only reference. It is not configured as a V2 remote and no V1 files or secrets were copied in Phase 1.
+- V1 is a read-only reference, and no V1 files or secrets were copied in Phase 1. V1 and V2 retain separate local directories and unrelated Git histories. They now intentionally share `https://github.com/TheQuantumPanda/scholarlens.git`: remote `main` is V1, remote `v2` is the stable V2 branch, and the existing repository is authorized as V2's `origin`.
 - The supplied Phase 0 audit is available as `scholarlens-v2-phase0-audit.pdf` in the V2 workspace. It was read for Phase 2A and is ignored by the existing `*.pdf` Git rule.
 
 ## Phase 2A completed: domain and ingestion
@@ -93,13 +93,23 @@ Reproducible offline checks from `backend/`: `uv run --locked pytest` and `uv ru
 
 Phase 2 closes the framework-independent migration, not production parity. Remaining gates are real provider/schema/retry/error tests; exact cosine, pre-Top-K workspace/paper filtering and owner isolation in PostgreSQL; durable document/job state; API and React presentation of verified and withheld claims; and provenance-preserving exports. The RAG-specific verifier rules need broader-domain human-labeled evaluation before revision. See [the Phase 3 handoff](phase3-handoff.md).
 
+## Phase 3A completed: Jina embedding adapter, mocked transport
+
+`backend/src/scholarlens/adapters/jina.py` is a new V2 adapter, not a copy of V1's local SentenceTransformer code. It implements the existing async `Embedder` Protocol with Jina's documented v3 query/passage task modes and provisional 512-dimensional float vectors. `model_id` now carries provider/model/dimensions/format/normalization/truncation/late-chunking identity; core Protocol signatures and research thresholds are unchanged. `HTTPX` moved from development-only to a direct production dependency, and `backend/uv.lock` was regenerated. The application health endpoint remains independent of credentials.
+
+MockTransport tests cover endpoint/auth, config, task modes, sequential batching, index reordering, all-or-error response validation, empty input, bounded 429/5xx/network retries, cancellation, usage, client lifecycle, and configuration identity. A two-paper structured-analysis test uses the concrete adapter against mocked HTTP: 11 static field queries in one query-mode request, 22 paper-scoped fake retrievals, six fake LLM calls, and no extra LLM call for the matrix. These checks do not validate live Jina responses, retrieval quality, provider token balance, or database isolation. The opt-in synthetic smoke script is prepared but was not run. Official contract findings, privacy implications, configuration, and remaining gates are in [Jina adapter notes](jina-embedding-adapter.md).
+
+The V1 regression inventory's counts remain unchanged. The Jina adapter contract and offline analysis integration are now covered, while all eight V1 Chroma retrieval tests still need real pgvector replacements and Groq-specific generation tests remain deferred. No PostgreSQL, Supabase, Groq, frontend, or research API work was introduced.
+
+During Phase 3A, V2's `origin` pointer was removed under the now-obsolete separate-GitHub-repository assumption. The later repository decision authorizes V2's `origin` to point to the shared ScholarLens GitHub repository. This historical note does not authorize agents to change Git configuration; remote configuration is user-managed. All future V2 branches originate from `v2`, and V2 pull requests target `v2`, never `main`.
+
 ## Sequence (planned)
 
 1. Inventory V1 modules and behavioral tests against the Phase 0 audit. Record contracts and known limitations without rewriting them.
 2. Migrate relevant behavioral tests and safe fixtures before moving core extraction, chunking, evidence mapping, structured validation, and comparison logic.
 3. Move framework-independent research logic into the single V2 package. Preserve provenance and abstention contracts; use protocols for embeddings, inference, and persistence.
-4. Add owner-scoped PostgreSQL/pgvector persistence, private document lifecycle, auth, and durable jobs in staged, separately tested slices.
-5. Add Jina and Groq adapters, then frontend workflows, exports, and interactive matrix. Validate end-to-end isolation and provenance.
+4. Add the Jina adapter (Phase 3A), then Groq with provider-mocked transport tests and separately approved live checks.
+5. Add owner-scoped PostgreSQL/pgvector persistence, private document lifecycle, auth, and durable jobs in staged, separately tested slices; then frontend workflows, exports, and the interactive matrix. Validate end-to-end isolation and provenance.
 6. Establish functional parity and evaluation baseline before topic ranking, hybrid retrieval, or verification improvements.
 
 ## Migration acceptance criteria

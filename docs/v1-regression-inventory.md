@@ -6,6 +6,8 @@ Status counts here: 96 migrated with equivalent assertions; 25 adapted to async 
 
 The 19 adapted analysis methods retain their research guarantees in fake-provider workflows; tests that also asserted blocking HTTP details still need concrete adapter coverage. The 43 Streamlit implementation checks are not copied as widget tests. Their visible semantics remain future API/React acceptance requirements. Fake tests cannot establish owner isolation, provider behavior, or academic accuracy.
 
+Phase 3A adds HTTP-mocked Jina adapter tests for query/passage task separation, batching, response validation, and error handling. This resolves the *adapter-contract implementation* obligation identified in Phase 2B. It does not change the disposition of V1's eight Chroma retrieval tests: real pre-Top-K pgvector filtering, tenant isolation, and cosine ordering still require database integration. V1's generation transport tests remain deferred to the Groq phase. Live Jina compatibility and retrieval quality are separate evaluation gates, not original-test passes.
+
 | V1 file | Test method | Disposition | Evidence or outstanding requirement |
 | --- | --- | --- | --- |
 | `test_analysis.py` | `FieldCoverageTests.test_exactly_11_fields_exist` | Migrated with equivalent assertions | Original test method runs in V2 with migrated imports/fixture path. |
