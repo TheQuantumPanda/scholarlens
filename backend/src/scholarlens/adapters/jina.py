@@ -176,18 +176,17 @@ class JinaEmbedder:
         if not items:
             return []
         vectors: list[list[float]] = []
-        usages: list[EmbeddingUsage] = []
+        usages: list[EmbeddingUsage | None] = []
         for start in range(0, len(items), self.config.batch_size):
             batch_vectors, usage = await self._request(items[start:start + self.config.batch_size], task)
             vectors.extend(batch_vectors)
-            if usage is not None:
-                usages.append(usage)
-        if usages:
+            usages.append(usage)
+        if any(usage is not None for usage in usages):
             self.last_usage = EmbeddingUsage(
-                sum(item.prompt_tokens for item in usages if item.prompt_tokens is not None)
-                if all(item.prompt_tokens is not None for item in usages) else None,
-                sum(item.total_tokens for item in usages if item.total_tokens is not None)
-                if all(item.total_tokens is not None for item in usages) else None,
+                sum(usage.prompt_tokens for usage in usages if usage is not None and usage.prompt_tokens is not None)
+                if all(usage is not None and usage.prompt_tokens is not None for usage in usages) else None,
+                sum(usage.total_tokens for usage in usages if usage is not None and usage.total_tokens is not None)
+                if all(usage is not None and usage.total_tokens is not None for usage in usages) else None,
             )
         return vectors
 
@@ -226,7 +225,10 @@ class JinaEmbedder:
                         delay = 0.25 * 2**attempt
                 elif 500 <= response.status_code <= 599:
                     category = "server_error"
-                    delay = 0.25 * 2**attempt
+                    delay = (_retry_after_seconds(response.headers.get("Retry-After"))
+                             if response.status_code == 503 else None)
+                    if delay is None:
+                        delay = 0.25 * 2**attempt
                 else:
                     raise JinaEmbeddingError("request_rejected")
             if (attempt >= self.config.max_retries or delay > self.config.max_retry_delay_seconds
@@ -248,8 +250,11 @@ class JinaEmbedder:
         allowed_models = {self.config.model}
         if not self.config.model.startswith("jina-ai/"):
             allowed_models.add(f"jina-ai/{self.config.model}")
-        if returned_model is not None and returned_model not in allowed_models:
-            raise JinaEmbeddingError("model_mismatch")
+        if returned_model is not None:
+            if not isinstance(returned_model, str):
+                raise JinaEmbeddingError("invalid_response")
+            if returned_model not in allowed_models:
+                raise JinaEmbeddingError("model_mismatch")
         data = payload["data"]
         if len(data) != count:
             raise JinaEmbeddingError("invalid_response")

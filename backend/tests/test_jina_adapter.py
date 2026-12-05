@@ -87,6 +87,57 @@ def test_sequential_batches_reordered_indices_and_all_or_error_usage():
     assert calls == [["a", "b"], ["c", "d"], ["e"]]
 
 
+@pytest.mark.parametrize("missing_batch", [1, 2])
+def test_usage_is_unknown_when_either_batch_omits_metadata(missing_batch):
+    calls = 0
+
+    def handle(request):
+        nonlocal calls
+        calls += 1
+        return response_for(request, usage=calls != missing_batch)
+
+    async def run():
+        async with client(handle) as http:
+            embedder = JinaEmbedder(config(batch_size=1), client=http)
+            assert await embedder.embed_documents(["first", "second"]) == [[1.0, 1.0], [1.0, 1.0]]
+            assert embedder.last_usage == EmbeddingUsage(None, None)
+    asyncio.run(run())
+    assert calls == 2
+
+
+@pytest.mark.parametrize("missing_metric,expected", [
+    ("prompt_tokens", EmbeddingUsage(None, 2)),
+    ("total_tokens", EmbeddingUsage(2, None)),
+])
+def test_usage_metrics_are_aggregated_independently(missing_metric, expected):
+    calls = 0
+
+    def handle(request):
+        nonlocal calls
+        calls += 1
+        payload = response_for(request).json()
+        if calls == 2:
+            del payload["usage"][missing_metric]
+        return httpx.Response(200, json=payload)
+
+    async def run():
+        async with client(handle) as http:
+            embedder = JinaEmbedder(config(batch_size=1), client=http)
+            assert await embedder.embed_queries(["first", "second"]) == [[1.0, 1.0], [1.0, 1.0]]
+            assert embedder.last_usage == expected
+    asyncio.run(run())
+    assert calls == 2
+
+
+def test_no_usage_metadata_preserves_none():
+    async def run():
+        async with client(lambda request: response_for(request, usage=False)) as http:
+            embedder = JinaEmbedder(config(batch_size=1), client=http)
+            assert await embedder.embed_documents(["first", "second"]) == [[1.0, 1.0], [1.0, 1.0]]
+            assert embedder.last_usage is None
+    asyncio.run(run())
+
+
 def test_shared_adapter_serializes_simultaneous_operations():
     active = 0
     peak = 0
@@ -143,6 +194,49 @@ def test_malformed_response_fails_explicitly_without_partial_vectors(mutate):
                 await embedder.embed_queries(["a", "b"])
             assert error.value.category in {"invalid_response", "model_mismatch"}
             assert embedder.last_usage is None
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("returned_model", [[], {}, 123, True])
+def test_non_string_returned_model_is_sanitized_invalid_response(returned_model):
+    def handle(request):
+        payload = response_for(request).json()
+        payload["model"] = returned_model
+        return httpx.Response(200, json=payload)
+
+    async def run():
+        async with client(handle) as http:
+            embedder = JinaEmbedder(config(), client=http)
+            with pytest.raises(JinaEmbeddingError) as error:
+                await embedder.embed_query("private query")
+            assert error.value.category == "invalid_response"
+            assert "private query" not in str(error.value)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("returned_model,expected_category", [
+    (None, None),
+    ("jina-ai/jina-embeddings-v3", None),
+    ("different-model", "model_mismatch"),
+])
+def test_returned_model_absence_alias_and_mismatch(returned_model, expected_category):
+    def handle(request):
+        payload = response_for(request).json()
+        if returned_model is None:
+            del payload["model"]
+        else:
+            payload["model"] = returned_model
+        return httpx.Response(200, json=payload)
+
+    async def run():
+        async with client(handle) as http:
+            embedder = JinaEmbedder(config(), client=http)
+            if expected_category is None:
+                assert await embedder.embed_query("text") == [1.0, 1.0]
+            else:
+                with pytest.raises(JinaEmbeddingError) as error:
+                    await embedder.embed_query("text")
+                assert error.value.category == expected_category
     asyncio.run(run())
 
 
@@ -254,6 +348,48 @@ def test_long_retry_after_and_exhaustion_never_spin():
         async with client(handle) as http:
             with pytest.raises(JinaEmbeddingError, match="rate_limited"):
                 await JinaEmbedder(config(), client=http, sleep=no_sleep).embed_query("text")
+    asyncio.run(run())
+    assert calls == 1
+
+
+@pytest.mark.parametrize("retry_after,expected_delay", [("0.75", 0.75), ("invalid", 0.25)])
+def test_server_unavailable_retry_after_or_exponential_fallback(retry_after, expected_delay):
+    calls = 0
+    delays = []
+
+    def handle(request):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(503, headers={"Retry-After": retry_after})
+        return response_for(request)
+
+    async def fake_sleep(seconds):
+        delays.append(seconds)
+
+    async def run():
+        async with client(handle) as http:
+            assert await JinaEmbedder(config(), client=http, sleep=fake_sleep).embed_query("text") == [1.0, 1.0]
+    asyncio.run(run())
+    assert calls == 2 and delays == [expected_delay]
+
+
+def test_server_unavailable_excessive_retry_after_fails_without_early_retry():
+    calls = 0
+
+    def handle(request):
+        nonlocal calls
+        calls += 1
+        return httpx.Response(503, headers={"Retry-After": "60"})
+
+    async def no_sleep(seconds):
+        raise AssertionError("Excessive Retry-After must not be shortened")
+
+    async def run():
+        async with client(handle) as http:
+            with pytest.raises(JinaEmbeddingError) as error:
+                await JinaEmbedder(config(), client=http, sleep=no_sleep).embed_query("text")
+            assert error.value.category == "server_error"
     asyncio.run(run())
     assert calls == 1
 

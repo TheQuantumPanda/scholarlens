@@ -17,7 +17,7 @@
 | `JINA_EMBEDDING_MODEL` | `jina-embeddings-v3` | Exact requested model. Other models require their own compatibility check. |
 | `JINA_EMBEDDING_DIMENSIONS` | `512` | Requested and validated vector length. |
 | `JINA_EMBEDDING_BATCH_SIZE` | `32` | Sequential request batch size. |
-| `JINA_EMBEDDING_TIMEOUT_SECONDS` | `30` | Per-request timeout. |
+| `JINA_EMBEDDING_TIMEOUT_SECONDS` | `30` | HTTPX per-request timeout; not a strict end-to-end operation deadline. |
 | `JINA_EMBEDDING_MAX_RETRIES` | `2` | Additional transient attempts. |
 | `JINA_EMBEDDING_MAX_RETRY_DELAY_SECONDS` | `2` | Largest permitted single delay. |
 | `JINA_EMBEDDING_MAX_TOTAL_RETRY_DELAY_SECONDS` | `4` | Largest total delay for one request. |
@@ -28,7 +28,7 @@
 
 The adapter serializes operations on a shared instance and sends their batches sequentially to bound connection and memory use. It maps response `index` values back to input order, checks one vector per input, exact dimensions, finite numeric components, and nonzero norm. Any failed batch raises a safe category and returns no partial vector list. Empty input returns `[]` without a request. Invalid text is rejected locally.
 
-It retries bounded HTTP 429, 5xx, timeout, and transport failures. `Retry-After` seconds or HTTP dates are respected only when they fit the configured delay budget; an unaffordable wait fails as `rate_limited` rather than retrying early. HTTP 400/401/402/403/422 are not retried. No error includes request text, authorization, or raw response bodies; redirects are not followed. `last_usage` holds aggregate prompt/total token counts for a completed operation when reported, and is cleared before a new operation or on failure. It is informational, not an account balance.
+It retries bounded HTTP 429, 5xx, timeout, and transport failures. For HTTP 429 and 503, valid `Retry-After` seconds or HTTP dates are respected only when they fit the configured delay budget; an unaffordable wait fails as `rate_limited` or `server_error`, respectively, rather than retrying early. Missing or invalid values use bounded exponential backoff. HTTP 400/401/402/403/422 are not retried. Multiple batches, retries, and waits can extend an operation beyond the configured HTTPX timeout; overall job deadlines belong to a later backend workflow phase. No error includes request text, authorization, or raw response bodies; redirects are not followed. `last_usage` holds aggregate prompt/total token counts for a completed operation only when every batch reports the respective metric. A metric is unknown (`None`) if any batch omits it, and `last_usage` is `None` when no batch reports usage. It is informational, not suitable for authoritative account or concurrent per-user quota tracking, and is cleared before a new operation or on failure.
 
 The adapter sends passage and query text to an external service over HTTPS. Future product flows must inform users of this data flow, honor document ownership and deletion requirements, and avoid logging texts. The adapter does not upload PDFs; it receives already extracted passages.
 
