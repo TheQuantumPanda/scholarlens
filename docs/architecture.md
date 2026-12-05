@@ -1,8 +1,16 @@
 # Architecture
 
-## Current implementation (through Phase 2C)
+## Current implementation (through Phase 2D)
 
-V2 is a standalone monorepo. `backend/src/scholarlens/` is a single installable Python package exposing a FastAPI `/health` endpoint. Its `core/` subpackage has V1-preserving domain and ingestion logic, deterministic filtering and budgeting, grounded prompt helpers, async provider Protocols, structured single-paper analysis, and deterministic comparison. Analysis and comparison can run with injected providers but are not exposed through the API. `frontend/` remains a minimal React, TypeScript, and Vite shell. No cloud provider or database is connected.
+V2 is a standalone monorepo. `backend/src/scholarlens/` is a single installable Python package exposing a FastAPI `/health` endpoint. Its `core/` subpackage has V1-preserving domain and ingestion logic, deterministic filtering and budgeting, grounded prompt helpers, async provider Protocols, structured paper analysis, deterministic comparison, cross-paper Q&A, claim verification, synthesis, and evidence resolution. These workflows run with injected providers but are not exposed through the API. `frontend/` remains a minimal React, TypeScript, and Vite shell. No cloud provider or database is connected.
+
+### Phase 2D workflow boundary
+
+Cross-paper retrieval embeds a question once, reuses that query vector across selected papers, and calls the async retriever with explicit workspace/paper scope and Top-3. It retains V1 candidate deduplication, junk filtering, rank/distance ordering, intact-chunk budgeting, and two-paper pair fallback. Generation and verification use the async `LLMClient`; pure prompt construction, schema validation, alias/evidence mapping, heuristic checks, and evidence resolution stay synchronous. No Protocol signature changed.
+
+Cross-paper results retain structured response and verification decisions beside V1-compatible Markdown text. The Markdown renderer is a compatibility and regression helper, not an API or frontend surface; the future UI must render from validated structured results and application-owned evidence. A malformed or incomplete verifier response raises a generic error, and no verified answer is returned. Unsupported Q&A claims are withheld from the answer yet remain inspectable with status and original passages in evidence views. Synthesis retains V1's conservative post-verification downgrades. The RAG-specific local scope heuristics remain in `verification.py` for benchmark regression compatibility; broader-domain evaluation is required before changing them.
+
+The V1 cross-paper and synthesis budget envelope remains distinct from grouped paper analysis: both serialize the two historical provider payload shapes, charge the larger whole payload at 6 UTF-8 bytes/token with 1.60 headroom, and keep their separate response schemas and validation rules. The deterministic payload shapes are isolated in `scholarlens/compat_payload.py`; this module contains no transport or credentials. Revalidate accounting against real adapters before replacing it.
 
 ### Phase 2C workflow boundary
 
@@ -14,7 +22,7 @@ Pure evidence selection, prompt assembly, Pydantic parsing, citation resolution,
 
 `Embedder` distinguishes batched passage (`embed_documents`) and query (`embed_queries`) tasks plus a single `embed_query`; it exposes `model_id` for future indexing metadata. `Retriever` requires explicit `workspace_id` for global or paper-scoped queries, ascending cosine distance, pre-Top-K filtering, provenance, and an optional precomputed query vector. `LLMClient.generate` accepts messages and an optional structured-response schema asynchronously, returning raw content. Workflow-owned Pydantic schemas must validate that content and resolve all evidence references before display. These are interfaces, not provider implementations; fake-provider tests cannot certify storage isolation or provider behavior.
 
-`assign_evidence_ids`, `format_evidence`, and `build_messages` are synchronous and preserve V1 evidence ordering and JSON separation of untrusted text. The model-specific `/no_think` directive was removed from core system instructions. The V1 `GenerationResult` and `GenerationError` shapes are retained for later workflow migration; no generation orchestration is implemented yet.
+`assign_evidence_ids`, `format_evidence`, and `build_messages` are synchronous and preserve V1 evidence ordering and JSON separation of untrusted text. The model-specific `/no_think` directive was removed from core system instructions. The V1 `GenerationResult` and `GenerationError` shapes remain available; Phase 2C and 2D added workflow orchestration above these contracts.
 
 ## Agreed target architecture (planned)
 
