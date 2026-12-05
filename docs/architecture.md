@@ -1,8 +1,8 @@
 # Architecture
 
-## Phase 1 implementation
+## Current implementation (through Phase 2A)
 
-V2 is a standalone monorepo. `backend/src/scholarlens/` is a single installable Python package exposing a FastAPI `/health` endpoint. `frontend/` is a minimal React, TypeScript, and Vite application. Neither surface performs research or uses cloud services yet. The `supabase/` and `evaluation/` directories are placeholders with explanatory READMEs.
+V2 is a standalone monorepo. `backend/src/scholarlens/` is a single installable Python package exposing a FastAPI `/health` endpoint. Its `core/` subpackage now has V1-preserving domain records, in-memory PDF page extraction, page-bounded word chunking, and deterministic candidate filtering. These primitives are not wired to an API research workflow. `frontend/` is a minimal React, TypeScript, and Vite application. Neither surface uses cloud services yet. The `supabase/` and `evaluation/` directories are placeholders with explanatory READMEs.
 
 ## Agreed target architecture (planned)
 
@@ -19,6 +19,7 @@ Application-owned paper ID, filename, page, chunk ID, and verbatim source passag
 
 ## Boundaries and risks
 
+- Phase 2A retains the V1 string `paper_id` and deterministic `chunk_id` format. Future persistence needs separately scoped document/workspace keys and collision-safe database primary keys; the source labels and provenance must remain inspectable. No section field is inferred.
 - V1 currently uses local PDF extraction, local embeddings, transient Chroma, Streamlit session state, and provider calls. Its core should be selectively migrated behind new storage/provider boundaries, not copied wholesale.
 - Exact vector search may be costly at scale; benchmark on realistic document counts before changing retrieval. Embedding model and vector dimensions must be chosen together, then recorded in migrations.
 - The small V1 diagnostic showed retrieval misses and imperfect model verification; citations alone do not prove factual support. Preserve raw passage inspection and measure V2 quality before claiming improvement.

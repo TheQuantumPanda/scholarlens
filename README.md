@@ -1,6 +1,6 @@
 # ScholarLens V2
 
-Independent cloud-first successor to the ScholarLens V1 research prototype. Phase 1 contains only a minimal FastAPI health endpoint and a React/TypeScript/Vite shell. Research workflows, persistence, authentication, and provider connections are planned, not implemented.
+Independent cloud-first successor to the ScholarLens V1 research prototype. Phase 2A adds framework-independent domain, PDF ingestion, page-bounded chunking, and candidate filtering to the FastAPI health endpoint and React/TypeScript/Vite shell. Research workflows, persistence, authentication, and provider connections are planned, not implemented.
 
 ## Prerequisites
 
@@ -32,7 +32,7 @@ Local `.env` files may be created from `.env.example` when later phases need pro
 
 ## Project layout
 
-- `backend/`: one installable Python package, `src/scholarlens/`.
+- `backend/`: one installable Python package, `src/scholarlens/`; migrated research primitives live in `core/`.
 - `frontend/`: minimal browser shell; dedicated UI implementation follows later.
 - `supabase/`: future migrations and service configuration.
 - `evaluation/`: future migrated behavior tests and diagnostic fixtures.
