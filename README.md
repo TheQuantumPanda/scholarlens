@@ -1,6 +1,6 @@
 # ScholarLens V2
 
-Independent cloud-first successor to the ScholarLens V1 research prototype. Phase 2A adds framework-independent domain, PDF ingestion, page-bounded chunking, and candidate filtering to the FastAPI health endpoint and React/TypeScript/Vite shell. Research workflows, persistence, authentication, and provider connections are planned, not implemented.
+Independent cloud-first successor to the ScholarLens V1 research prototype. Phase 2B adds provider-independent contracts, grounded prompt helpers, and deterministic budgeting to the migrated domain and ingestion foundation. Research workflows, persistence, authentication, and provider connections are planned, not implemented.
 
 ## Prerequisites
 

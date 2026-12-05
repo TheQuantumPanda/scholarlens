@@ -25,6 +25,24 @@ Known limitations remain: PDF text extraction has no OCR or upload limits; white
 
 Deliberately excluded: V1's Streamlit UI, local embeddings, Chroma retrieval, cross-paper selection, generation, verification, and other research workflows. They require later provider, storage, and application boundaries and are not dependencies of these four modules. No V1 private PDFs or secrets were copied.
 
+## Phase 2B completed: provider-independent contracts
+
+| V1 source | V2 destination | Treatment |
+| --- | --- | --- |
+| `src/scholarlens/embeddings.py:Embedder` | `backend/src/scholarlens/core/ports.py:Embedder` | Async protocol; adds batched queries and model identity. Local SentenceTransformer implementation excluded. |
+| `src/scholarlens/retrieval.py:SemanticRetriever` | `backend/src/scholarlens/core/ports.py:Retriever` | Contract only: explicit workspace/paper scope, pre-Top-K filtering, cosine distance, optional precomputed query embedding. Chroma implementation excluded. |
+| `src/scholarlens/generation.py` evidence helpers and result/error types | `backend/src/scholarlens/core/generation.py` | Preserves evidence IDs, JSON fields, grounded messages, result shape; omits model-specific `/no_think`, environment loading, transport, payload adaptation, and retries. |
+| `src/scholarlens/generation.py:generate_chat` | `backend/src/scholarlens/core/ports.py:LLMClient` | Async structured-output contract; callers must validate raw output with strict schemas and resolve references. |
+| `src/scholarlens/budget.py` | `backend/src/scholarlens/core/budget.py` | Copied unchanged, including 6 bytes/token for messages, 32 for schema, and 1.25 safety factor. |
+
+Tests: V1 `tests/test_generation.py:EvidencePromptTests` (4 deterministic tests) moved to `backend/tests/test_generation_core.py` with their assertions preserved. Two new budget tests lock the V1 formula, and three fake-provider tests exercise async embedding task distinction, retrieval shape/scope/distance expectations, and caller-side Pydantic validation. All 18 prior V2 tests remain. These tests require no network, database, or credentials; the retrieval fake demonstrates the intended contract but does not verify a production adapter.
+
+The V1 grouped-analysis estimator serializes `{model, messages, stream: false}`, charges message bytes at 6 bytes/token and schema bytes at 32 bytes/token, each with 1.25 headroom. V1 cross-paper and synthesis instead serialize **both** provider-specific transport payloads with their structured schemas, charge each whole payload at 6 bytes/token with 1.60 headroom, and take the maximum. Those functions depend on provider payload adaptation; they are not consolidated or migrated here. Their existing workflow regression tests must accompany any later change.
+
+Deferred tests and functionality: V1 `test_generation.py` transport/configuration/schema-adaptation/429/error-sanitization tests belong with Phase 3 provider adapters. V1 `test_retrieval.py` Chroma tests require replacement by pgvector adapter and database tests. Analysis, cross-paper, synthesis, and verification suites remain with their workflows; their schema, citation, insufficiency, and fail-closed assertions must survive. Restore the original cross-paper candidate-filter integration assertion when that workflow migrates. No new package dependencies were required in Phase 2B.
+
+Risks for subsequent slices: a Protocol cannot enforce tenant isolation or rank ordering by itself; adapter tests must prove filtering before Top-K and reject foreign paper results. Query/passage embeddings must use the chosen provider's distinct tasks and a recorded model/dimension. Provider raw output remains untrusted even when a schema is requested. Async workflow migration must preserve fail-closed verification and avoid silently changing either budget formula.
+
 ## Sequence (planned)
 
 1. Inventory V1 modules and behavioral tests against the Phase 0 audit. Record contracts and known limitations without rewriting them.

@@ -1,8 +1,14 @@
 # Architecture
 
-## Current implementation (through Phase 2A)
+## Current implementation (through Phase 2B)
 
-V2 is a standalone monorepo. `backend/src/scholarlens/` is a single installable Python package exposing a FastAPI `/health` endpoint. Its `core/` subpackage now has V1-preserving domain records, in-memory PDF page extraction, page-bounded word chunking, and deterministic candidate filtering. These primitives are not wired to an API research workflow. `frontend/` is a minimal React, TypeScript, and Vite application. Neither surface uses cloud services yet. The `supabase/` and `evaluation/` directories are placeholders with explanatory READMEs.
+V2 is a standalone monorepo. `backend/src/scholarlens/` is a single installable Python package exposing a FastAPI `/health` endpoint. Its `core/` subpackage has V1-preserving domain records, in-memory PDF page extraction, page-bounded word chunking, deterministic candidate filtering and prompt budgeting, grounded prompt helpers, and async provider Protocols. These primitives are not wired to an API research workflow. `frontend/` is a minimal React, TypeScript, and Vite application. Neither surface uses cloud services yet. The `supabase/` and `evaluation/` directories are placeholders with explanatory READMEs.
+
+### Phase 2B contracts
+
+`Embedder` distinguishes batched passage (`embed_documents`) and query (`embed_queries`) tasks plus a single `embed_query`; it exposes `model_id` for future indexing metadata. `Retriever` requires explicit `workspace_id` for global or paper-scoped queries, ascending cosine distance, pre-Top-K filtering, provenance, and an optional precomputed query vector. `LLMClient.generate` accepts messages and an optional structured-response schema asynchronously, returning raw content. Workflow-owned Pydantic schemas must validate that content and resolve all evidence references before display. These are interfaces, not provider implementations; fake-provider tests cannot certify storage isolation or provider behavior.
+
+`assign_evidence_ids`, `format_evidence`, and `build_messages` are synchronous and preserve V1 evidence ordering and JSON separation of untrusted text. The model-specific `/no_think` directive was removed from core system instructions. The V1 `GenerationResult` and `GenerationError` shapes are retained for later workflow migration; no generation orchestration is implemented yet.
 
 ## Agreed target architecture (planned)
 

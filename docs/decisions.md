@@ -19,7 +19,7 @@
 
 ## To decide before implementation
 
-- Reconcile the missing Phase 0 audit report and map V1 tests to V2 slices.
+- Continue mapping the available Phase 0 audit and V1 behavioral tests to V2 migration slices.
 - Define upload limits, retention/deletion behavior, storage layout, and transactional document/index updates.
 - Define auth token verification and owner predicates; decide database role and row-level security responsibilities.
 - Define job claim, retry, timeout, cancellation, and idempotency semantics within free-tier constraints.
