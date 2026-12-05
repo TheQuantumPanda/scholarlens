@@ -1,8 +1,12 @@
 # Architecture
 
-## Current implementation (through Phase 2E)
+## Current implementation (through Phase 3A)
 
-V2 is a standalone monorepo. `backend/src/scholarlens/` is a single installable Python package exposing a FastAPI `/health` endpoint. Its `core/` subpackage has V1-preserving domain and ingestion logic, deterministic filtering and budgeting, grounded prompt helpers, async provider Protocols, structured paper analysis, deterministic comparison, cross-paper Q&A, claim verification, synthesis, and evidence resolution. These workflows run with injected providers but are not exposed through the API. `frontend/` remains a minimal React, TypeScript, and Vite shell. No cloud provider or database is connected.
+V2 is a standalone monorepo. `backend/src/scholarlens/` is a single installable Python package exposing a FastAPI `/health` endpoint. Its `core/` subpackage has V1-preserving domain and ingestion logic, deterministic filtering and budgeting, grounded prompt helpers, async provider Protocols, structured paper analysis, deterministic comparison, cross-paper Q&A, claim verification, synthesis, and evidence resolution. These workflows run with injected providers but are not exposed through the API. `frontend/` remains a minimal React, TypeScript, and Vite shell. The Jina adapter exists, but no provider or database is connected to the API.
+
+### Phase 3A embedding boundary
+
+`adapters/jina.py` implements the existing `Embedder` Protocol with async HTTPX. Passage and query tasks are separate; sequential batches preserve input order through response indices. Its compatibility `model_id` encodes Jina, exact model, dimensions, float format, normalization, and no truncation/late chunking. The current core compares this identity with a retriever's `embedding_model_id` before reusing query vectors. A real retriever and persistence layer must store and enforce the same identity and dimension before cosine search. Mocked adapter tests and an offline two-paper analysis exercise this boundary; no live provider, pgvector, or authentication exists. See [adapter details](jina-embedding-adapter.md).
 
 ### Phase 2E offline evaluation and question answering
 
@@ -28,7 +32,7 @@ Pure evidence selection, prompt assembly, Pydantic parsing, citation resolution,
 
 ### Phase 2B contracts
 
-`Embedder` distinguishes batched passage (`embed_documents`) and query (`embed_queries`) tasks plus a single `embed_query`; it exposes `model_id` for future indexing metadata. `Retriever` requires explicit `workspace_id` for global or paper-scoped queries, ascending cosine distance, pre-Top-K filtering, provenance, and an optional precomputed query vector. `LLMClient.generate` accepts messages and an optional structured-response schema asynchronously, returning raw content. Workflow-owned Pydantic schemas must validate that content and resolve all evidence references before display. These are interfaces, not provider implementations; fake-provider tests cannot certify storage isolation or provider behavior.
+`Embedder` distinguishes batched passage (`embed_documents`) and query (`embed_queries`) tasks plus a single `embed_query`; it exposes `model_id` for indexing metadata. `Retriever` requires explicit `workspace_id` for global or paper-scoped queries, ascending cosine distance, pre-Top-K filtering, provenance, and an optional precomputed query vector. `LLMClient.generate` accepts messages and an optional structured-response schema asynchronously, returning raw content. Workflow-owned Pydantic schemas must validate that content and resolve all evidence references before display. Jina now implements only the embedding side; fake-provider and mocked-HTTP tests cannot certify storage isolation or live provider behavior.
 
 `assign_evidence_ids`, `format_evidence`, and `build_messages` are synchronous and preserve V1 evidence ordering and JSON separation of untrusted text. The model-specific `/no_think` directive was removed from core system instructions. The V1 `GenerationResult` and `GenerationError` shapes remain available; Phase 2C and 2D added workflow orchestration above these contracts.
 
@@ -55,4 +59,4 @@ Application-owned paper ID, filename, page, chunk ID, and verbatim source passag
 
 ## Phase 1 acceptance
 
-Independent Git metadata with no remote; recorded V1 commit; Python 3.11 lock and passing health smoke test; frontend lock and build; safe ignore rules; no cloud provisioning or heavyweight ML runtime dependencies. Later-phase features above are excluded from this acceptance gate.
+Phase 1 established independent local Git history with no remote at that time, recorded the V1 commit, locked Python 3.11 dependencies, passed the health smoke test and frontend build, and excluded credentials and heavyweight ML runtimes. The later repository decision intentionally shares one GitHub repository: remote `main` is V1 and remote `v2` is the stable V2 branch. The local histories remain unrelated. Later-phase features above are excluded from the Phase 1 acceptance gate.

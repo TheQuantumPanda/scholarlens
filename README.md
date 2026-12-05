@@ -1,6 +1,6 @@
 # ScholarLens V2
 
-Independent cloud-first successor to the ScholarLens V1 research prototype. Phase 2 core migration is complete through the offline evaluation foundation. The core supports grounded question answering, structured paper analysis, comparison, cross-paper Q&A, verification, synthesis, and evidence resolution with injected fake providers. API research routes, persistence, authentication, and real provider connections are planned, not implemented.
+Independent cloud-first successor to the ScholarLens V1 research prototype. Phase 2 core migration is complete through the offline evaluation foundation. Phase 3A adds the first production adapter, Jina text embeddings. The core supports grounded question answering, structured paper analysis, comparison, cross-paper Q&A, verification, synthesis, and evidence resolution. The Jina adapter has been exercised with mocked HTTP; live Jina compatibility, Groq generation, research API routes, persistence, and authentication are not yet implemented or verified.
 
 ## Prerequisites
 
@@ -40,6 +40,15 @@ npm run dev
 
 Local `.env` files may be created from `.env.example` when later phases need provider services. No credentials are needed now. Vite build output and local environments are ignored by Git.
 
+Jina adapter configuration uses `JINA_API_KEY` only when the concrete adapter is constructed. Defaults and retry settings are documented in [Jina adapter notes](docs/jina-embedding-adapter.md). The ordinary backend suite remains offline and credential-independent. An optional live compatibility probe is prepared but was **not run**:
+
+```sh
+cd backend
+uv run --locked python scripts/smoke_jina_embeddings.py --help
+# After separate authorization and with JINA_API_KEY set in the process environment:
+uv run --locked python scripts/smoke_jina_embeddings.py --live
+```
+
 ## Project layout
 
 - `backend/`: one installable Python package, `src/scholarlens/`; migrated research primitives live in `core/`.
@@ -48,4 +57,4 @@ Local `.env` files may be created from `.env.example` when later phases need pro
 - `evaluation/`: future migrated behavior tests and diagnostic fixtures.
 - `docs/`: architecture, migration plan, and decisions.
 
-Evaluation fixtures live in `evaluation/fixtures/`; scoring code is in the same backend package, outside the API path. See [architecture](docs/architecture.md), [migration](docs/migration.md), [test reconciliation](docs/v1-regression-inventory.md), [Phase 3 handoff](docs/phase3-handoff.md), and [decisions](docs/decisions.md). The V1 source repository is recorded for traceability, but is not a V2 Git remote.
+Evaluation fixtures live in `evaluation/fixtures/`; scoring code is in the same backend package, outside the API path. See [architecture](docs/architecture.md), [migration](docs/migration.md), [test reconciliation](docs/v1-regression-inventory.md), [Phase 3 handoff](docs/phase3-handoff.md), [Jina adapter notes](docs/jina-embedding-adapter.md), and [decisions](docs/decisions.md). V1 and V2 use separate local histories and intentionally share the [ScholarLens GitHub repository](https://github.com/TheQuantumPanda/scholarlens.git): `main` stays V1, while V2 feature work starts from `v2` and targets `v2` in pull requests.

@@ -11,4 +11,6 @@
 - Never commit credentials, API keys, private PDFs, uploaded content, generated local artifacts, or local environment files. Use templates with empty values.
 - Keep dependencies intentional and reproducible with uv and npm lockfiles. Do not add infrastructure or heavy local ML runtimes without an approved need.
 - Update architecture and decision documents when decisions change. Avoid scope creep and premature abstractions.
-- Do not push, configure a remote, or provision services unless asked. V1's remote is a traceability reference only.
+- Repository strategy: V1 and V2 keep separate local directories and unrelated Git histories but intentionally share `https://github.com/TheQuantumPanda/scholarlens.git`. Configuring this existing repository as V2's `origin` is intentional and authorized. Remote `main` is V1 and must remain untouched; remote `v2` is the stable V2 development branch.
+- Start future V2 feature branches from `v2` and target every V2 pull request at `v2`, never `main`.
+- Do not remove or modify Git remotes, rename branches, reset history, commit, push, merge, or otherwise change Git metadata without explicit user authorization. Do not provision services unless asked. This repository strategy supersedes earlier separate-GitHub-repository and no-V1-origin guidance.
