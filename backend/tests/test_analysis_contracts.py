@@ -1,0 +1,596 @@
+import json
+import unittest
+from dataclasses import replace
+from pydantic import ValidationError
+from scholarlens.core.analysis import (ALL_FIELD_NAMES, EXTRACTION_GROUPS, FIELD_DEFINITIONS, GROUP_EVALUATION_OUTCOMES, GROUP_RESEARCH_FRAMING, GROUP_TECHNICAL_APPROACH, AnalysisCapacityError, AnalysisConfig, AnalysisError, EvaluationOutcomesResponse, ExtractionGroup, FieldResponse, GroupedFieldResponse, InsufficientResponse, ResearchFramingResponse, SupportedResponse, TechnicalApproachResponse, _build_group_instructions, _grouped_messages, build_evidence_pool, estimate_grouped_request_tokens, get_group_response_model, parse_field_response, parse_grouped_response, select_grouped_evidence)
+from scholarlens.core.generation import assign_evidence_ids
+from scholarlens.core.models import AnalysisStatus, AnalysisTiming, GroupTiming, RetrievalResult
+
+def make_evidence():
+    return [
+        RetrievalResult(7, "selected", "real.pdf", 4, "real-chunk-4", "Actual source text.", 0.1),
+        RetrievalResult(2, "selected", "real.pdf", 9, "real-chunk-9", "Second passage.", 0.3),
+    ]
+
+
+def supported(value="The reported finding.", evidence_ids=None):
+    return {
+        "status": "supported",
+        "value": value,
+        "evidence_ids": ["E1"] if evidence_ids is None else evidence_ids,
+    }
+
+
+def insufficient():
+    return {"status": "insufficient_evidence", "value": None, "evidence_ids": []}
+
+
+def _all_supported_response(group, evidence_ids=None):
+    """Build an all-supported response dict for a group."""
+    ids = evidence_ids or ["E1"]
+    return {d.name: supported(f"{d.name} established.", ids) for d in group.fields}
+
+
+def _all_insufficient_response(group):
+    """Build an all-insufficient response dict for a group."""
+    return {d.name: insufficient() for d in group.fields}
+
+
+class FieldCoverageTests(unittest.TestCase):
+    EXPECTED_FIELDS = frozenset([
+        "research_problem", "research_question", "research_gap", "contributions",
+        "methodology", "dataset", "proposed_method",
+        "evaluation_metrics", "key_results", "limitations", "future_work",
+    ])
+    EXPECTED_GROUP_1 = ("research_problem", "research_question", "research_gap", "contributions")
+    EXPECTED_GROUP_2 = ("methodology", "dataset", "proposed_method")
+    EXPECTED_GROUP_3 = ("evaluation_metrics", "key_results", "limitations", "future_work")
+
+    def test_exactly_11_fields_exist(self):
+        self.assertEqual(len(FIELD_DEFINITIONS), 11)
+        self.assertEqual(ALL_FIELD_NAMES, self.EXPECTED_FIELDS)
+
+    def test_exactly_three_extraction_groups(self):
+        self.assertEqual(len(EXTRACTION_GROUPS), 3)
+
+    def test_group_1_contains_expected_fields(self):
+        self.assertEqual(
+            tuple(d.name for d in GROUP_RESEARCH_FRAMING.fields),
+            self.EXPECTED_GROUP_1,
+        )
+
+    def test_group_2_contains_expected_fields(self):
+        self.assertEqual(
+            tuple(d.name for d in GROUP_TECHNICAL_APPROACH.fields),
+            self.EXPECTED_GROUP_2,
+        )
+
+    def test_group_3_contains_expected_fields(self):
+        self.assertEqual(
+            tuple(d.name for d in GROUP_EVALUATION_OUTCOMES.fields),
+            self.EXPECTED_GROUP_3,
+        )
+
+    def test_no_field_appears_in_multiple_groups(self):
+        all_fields = []
+        for group in EXTRACTION_GROUPS:
+            all_fields.extend(d.name for d in group.fields)
+        self.assertEqual(len(all_fields), len(set(all_fields)))
+
+    def test_no_expected_field_is_omitted(self):
+        grouped_fields = frozenset(
+            d.name for group in EXTRACTION_GROUPS for d in group.fields
+        )
+        self.assertEqual(grouped_fields, self.EXPECTED_FIELDS)
+
+    def test_flat_field_definitions_match_grouped_definitions(self):
+        flat = tuple(d.name for d in FIELD_DEFINITIONS)
+        grouped = tuple(d.name for group in EXTRACTION_GROUPS for d in group.fields)
+        self.assertEqual(flat, grouped)
+
+    def test_each_group_has_a_response_model(self):
+        for group in EXTRACTION_GROUPS:
+            model = get_group_response_model(group)
+            self.assertTrue(hasattr(model, "model_json_schema"))
+            schema = model.model_json_schema()
+            # The schema's required fields should match the group's field names.
+            self.assertEqual(
+                sorted(schema.get("required", [])),
+                sorted(d.name for d in group.fields),
+            )
+
+    def test_group_response_model_mapping(self):
+        self.assertIs(get_group_response_model(GROUP_RESEARCH_FRAMING), ResearchFramingResponse)
+        self.assertIs(get_group_response_model(GROUP_TECHNICAL_APPROACH), TechnicalApproachResponse)
+        self.assertIs(get_group_response_model(GROUP_EVALUATION_OUTCOMES), EvaluationOutcomesResponse)
+
+    def test_backward_compatibility_alias(self):
+        self.assertIs(GroupedFieldResponse, ResearchFramingResponse)
+
+
+class RetrievalDefinitionTests(unittest.TestCase):
+    def test_every_field_has_a_nonempty_query(self):
+        for definition in FIELD_DEFINITIONS:
+            with self.subTest(field=definition.name):
+                self.assertTrue(definition.query.strip())
+                self.assertGreater(len(definition.query.split()), 5)
+
+    def test_every_field_has_a_nonempty_instruction(self):
+        for definition in FIELD_DEFINITIONS:
+            with self.subTest(field=definition.name):
+                self.assertTrue(definition.instruction.strip())
+
+    def test_all_queries_are_distinct(self):
+        queries = [d.query for d in FIELD_DEFINITIONS]
+        self.assertEqual(len(queries), len(set(queries)))
+
+
+class FieldValidationTests(unittest.TestCase):
+    def setUp(self):
+        self.evidence = make_evidence()
+
+    def test_supported_resolves_original_objects_in_selected_id_order(self):
+        field = parse_field_response(json.dumps(supported(evidence_ids=["E2", "E1"])), self.evidence)
+        self.assertEqual(field.status, AnalysisStatus.SUPPORTED)
+        self.assertEqual(field.value, "The reported finding.")
+        self.assertEqual([item.evidence_id for item in field.evidence], ["E2", "E1"])
+        self.assertIs(field.evidence[0].result, self.evidence[1])
+        self.assertIs(field.evidence[1].result, self.evidence[0])
+        self.assertEqual(field.evidence[0].result.source_filename, "real.pdf")
+        self.assertEqual(field.evidence[0].result.page_number, 9)
+        self.assertEqual(field.evidence[0].result.chunk_id, "real-chunk-9")
+        self.assertEqual(field.evidence[0].result.text, "Second passage.")
+
+    def test_ids_are_deterministic_snapshot_order_not_rank(self):
+        first = assign_evidence_ids(self.evidence)
+        self.assertEqual(first, assign_evidence_ids(self.evidence))
+        self.assertEqual(list(first), ["E1", "E2"])
+        self.assertIs(first["E1"], self.evidence[0])
+        self.assertIs(assign_evidence_ids(self.evidence[::-1])["E1"], self.evidence[1])
+
+    def test_valid_insufficient_has_no_value_or_support(self):
+        field = parse_field_response(json.dumps({
+            "status": "insufficient_evidence", "value": None, "evidence_ids": [],
+        }), self.evidence)
+        self.assertEqual(field.status, AnalysisStatus.INSUFFICIENT_EVIDENCE)
+        self.assertIsNone(field.value)
+        self.assertEqual(field.evidence, ())
+
+    def test_unknown_ids_rejected_even_alongside_valid_ids(self):
+        for ids in (["E999"], ["E1", "E999"], ["[E1]"], ["E0"]):
+            with self.subTest(ids=ids), self.assertRaisesRegex(AnalysisError, "unknown evidence ID"):
+                parse_field_response(json.dumps(supported(evidence_ids=ids)), self.evidence)
+
+    def test_malformed_json_is_an_error_not_insufficient(self):
+        for content in ("not json", "{", '```json\n{}\n```', '{} trailing', '[]', 'null'):
+            with self.subTest(content=content), self.assertRaisesRegex(AnalysisError, "Invalid structured"):
+                parse_field_response(content, self.evidence)
+
+    def test_all_response_fields_are_required(self):
+        for key in supported():
+            response = supported()
+            del response[key]
+            with self.subTest(key=key), self.assertRaises(AnalysisError):
+                parse_field_response(json.dumps(response), self.evidence)
+
+    def test_invalid_status_is_rejected(self):
+        for status in ("not_applicable", "SUPPORTED", "unknown", None, 1):
+            with self.subTest(status=status), self.assertRaises(AnalysisError):
+                parse_field_response(json.dumps({**supported(), "status": status}), self.evidence)
+
+    def test_supported_needs_value_and_evidence(self):
+        invalid = [supported(evidence_ids=[]), supported(value=None), supported(value="  ")]
+        for response in invalid:
+            with self.subTest(response=response), self.assertRaises(AnalysisError):
+                parse_field_response(json.dumps(response), self.evidence)
+        with self.assertRaises(AnalysisError):
+            parse_field_response(json.dumps(supported()), [])
+
+    def test_insufficient_cannot_carry_a_claim_or_citation(self):
+        for value, ids in (("Invented result", []), ("", []), (None, ["E1"]), ("Claim", ["E1"])):
+            with self.subTest(value=value, ids=ids), self.assertRaises(AnalysisError):
+                parse_field_response(json.dumps({
+                    "status": "insufficient_evidence", "value": value, "evidence_ids": ids,
+                }), self.evidence)
+
+    def test_model_provenance_and_extra_fields_are_rejected(self):
+        for key, value in {
+            "paper_id": "fake", "source_filename": "fake.pdf", "page_number": 99,
+            "chunk_id": "fake-chunk", "text": "fabricated source", "confidence": 0.99,
+            "evidence": [{"evidence_id": "E1", "text": "fabricated"}],
+        }.items():
+            with self.subTest(key=key), self.assertRaises(AnalysisError):
+                parse_field_response(json.dumps({**supported(), key: value}), self.evidence)
+
+    def test_wrong_types_and_duplicate_ids_are_rejected(self):
+        invalid = [
+            {**supported(), "value": 42}, {**supported(), "evidence_ids": "E1"},
+            {**supported(), "evidence_ids": [1]}, supported(evidence_ids=["E1", "E1"]),
+        ]
+        for response in invalid:
+            with self.subTest(response=response), self.assertRaises(AnalysisError):
+                parse_field_response(json.dumps(response), self.evidence)
+
+
+class SchemaContractTests(unittest.TestCase):
+    def setUp(self):
+        self.schema = FieldResponse.model_json_schema()
+        self.defs = self.schema["$defs"]
+        self.evidence = make_evidence()
+
+    def test_schema_uses_discriminated_oneof(self):
+        self.assertIn("oneOf", self.schema)
+        self.assertEqual(len(self.schema["oneOf"]), 2)
+        self.assertIn("discriminator", self.schema)
+        self.assertEqual(self.schema["discriminator"]["propertyName"], "status")
+        # All group response models share the same per-field schema definitions.
+        for group in EXTRACTION_GROUPS:
+            model = get_group_response_model(group)
+            group_schema = model.model_json_schema()
+            self.assertEqual(
+                self.schema["$defs"]["SupportedResponse"],
+                group_schema["$defs"]["SupportedResponse"],
+            )
+            self.assertEqual(
+                self.schema["$defs"]["InsufficientResponse"],
+                group_schema["$defs"]["InsufficientResponse"],
+            )
+
+    def test_supported_variant_has_const_status_and_string_value(self):
+        supported_schema = self.defs["SupportedResponse"]
+        self.assertEqual(supported_schema["properties"]["status"]["const"], "supported")
+        self.assertEqual(supported_schema["properties"]["value"]["type"], "string")
+        self.assertEqual(supported_schema["properties"]["value"]["minLength"], 1)
+        self.assertIn("pattern", supported_schema["properties"]["value"])
+        self.assertEqual(supported_schema["properties"]["evidence_ids"]["minItems"], 1)
+        self.assertEqual(
+            supported_schema["properties"]["evidence_ids"]["items"]["type"], "string",
+        )
+        self.assertIs(supported_schema["additionalProperties"], False)
+
+    def test_insufficient_variant_has_const_status_and_null_value(self):
+        insufficient_schema = self.defs["InsufficientResponse"]
+        self.assertEqual(
+            insufficient_schema["properties"]["status"]["const"], "insufficient_evidence",
+        )
+        self.assertEqual(insufficient_schema["properties"]["value"]["type"], "null")
+        self.assertEqual(insufficient_schema["properties"]["evidence_ids"]["maxItems"], 0)
+        self.assertIs(insufficient_schema["additionalProperties"], False)
+
+    def test_both_variants_require_all_three_fields(self):
+        for name in ("SupportedResponse", "InsufficientResponse"):
+            with self.subTest(variant=name):
+                self.assertEqual(
+                    sorted(self.defs[name]["required"]),
+                    ["evidence_ids", "status", "value"],
+                )
+
+    def test_schema_is_same_object_used_for_validation(self):
+        valid_supported = json.dumps(supported())
+        parsed = FieldResponse.model_validate_json(valid_supported)
+        self.assertIsInstance(parsed.root, SupportedResponse)
+
+        valid_insufficient = json.dumps({
+            "status": "insufficient_evidence", "value": None, "evidence_ids": [],
+        })
+        parsed = FieldResponse.model_validate_json(valid_insufficient)
+        self.assertIsInstance(parsed.root, InsufficientResponse)
+
+    def test_previously_schemapermissive_combinations_now_rejected(self):
+        invalid_combos = [
+            {"status": "insufficient_evidence", "value": "", "evidence_ids": []},
+            {"status": "insufficient_evidence", "value": "A claim", "evidence_ids": []},
+            {"status": "insufficient_evidence", "value": None, "evidence_ids": ["E1"]},
+            {"status": "supported", "value": None, "evidence_ids": ["E1"]},
+            {"status": "supported", "value": "Finding", "evidence_ids": []},
+        ]
+        for combo in invalid_combos:
+            with self.subTest(combo=combo):
+                with self.assertRaises(AnalysisError):
+                    parse_field_response(json.dumps(combo), self.evidence)
+
+    def test_valid_supported_accepted(self):
+        field = parse_field_response(json.dumps(supported()), self.evidence)
+        self.assertEqual(field.status, AnalysisStatus.SUPPORTED)
+        self.assertEqual(field.value, "The reported finding.")
+        self.assertEqual(len(field.evidence), 1)
+
+    def test_valid_insufficient_accepted(self):
+        field = parse_field_response(json.dumps({
+            "status": "insufficient_evidence", "value": None, "evidence_ids": [],
+        }), self.evidence)
+        self.assertEqual(field.status, AnalysisStatus.INSUFFICIENT_EVIDENCE)
+        self.assertIsNone(field.value)
+        self.assertEqual(field.evidence, ())
+
+    def test_group_models_keep_semantic_contract_after_provider_schema_adaptation(self):
+        for group in EXTRACTION_GROUPS:
+            model = get_group_response_model(group)
+            with self.subTest(group=group.name, variant="supported"):
+                model.model_validate_json(json.dumps({
+                    definition.name: supported() for definition in group.fields
+                }))
+            with self.subTest(group=group.name, variant="insufficient"):
+                model.model_validate_json(json.dumps({
+                    definition.name: insufficient() for definition in group.fields
+                }))
+            for invalid_field in (
+                {"status": "supported", "value": "claim", "evidence_ids": []},
+                {"status": "insufficient_evidence", "value": "claim", "evidence_ids": []},
+            ):
+                invalid = {
+                    definition.name: insufficient() for definition in group.fields
+                }
+                invalid[group.fields[0].name] = invalid_field
+                with self.subTest(group=group.name, invalid=invalid_field), self.assertRaises(ValidationError):
+                    model.model_validate_json(json.dumps(invalid))
+
+
+class GroupResponseSchemaTests(unittest.TestCase):
+    def test_each_group_schema_has_extra_forbid(self):
+        for group in EXTRACTION_GROUPS:
+            model = get_group_response_model(group)
+            self.assertTrue(model.model_config.get("extra") == "forbid")
+
+    def test_each_group_schema_rejects_unexpected_field(self):
+        for group in EXTRACTION_GROUPS:
+            response = _all_supported_response(group)
+            response["unexpected_extra_field"] = supported()
+            with self.subTest(group=group.name):
+                with self.assertRaisesRegex(AnalysisError, "Invalid grouped analysis"):
+                    parse_grouped_response(json.dumps(response), make_evidence(), group=group)
+
+    def test_each_group_schema_rejects_missing_field(self):
+        for group in EXTRACTION_GROUPS:
+            for definition in group.fields:
+                response = _all_supported_response(group)
+                del response[definition.name]
+                with self.subTest(group=group.name, field=definition.name):
+                    with self.assertRaisesRegex(AnalysisError, "Invalid grouped analysis"):
+                        parse_grouped_response(json.dumps(response), make_evidence(), group=group)
+
+    def test_valid_all_supported_accepted_for_each_group(self):
+        for group in EXTRACTION_GROUPS:
+            response = _all_supported_response(group)
+            fields = parse_grouped_response(json.dumps(response), make_evidence(), group=group)
+            self.assertEqual(len(fields), len(group.fields))
+            for definition in group.fields:
+                self.assertEqual(fields[definition.name].status, AnalysisStatus.SUPPORTED)
+
+    def test_valid_mixed_response_for_each_group(self):
+        for group in EXTRACTION_GROUPS:
+            response = _all_supported_response(group)
+            # Make one field insufficient.
+            first_field = group.fields[0].name
+            response[first_field] = insufficient()
+            fields = parse_grouped_response(json.dumps(response), make_evidence(), group=group)
+            self.assertEqual(fields[first_field].status, AnalysisStatus.INSUFFICIENT_EVIDENCE)
+            for definition in group.fields[1:]:
+                self.assertEqual(fields[definition.name].status, AnalysisStatus.SUPPORTED)
+
+
+class GroupedAnalysisTests(unittest.TestCase):
+    def test_selection_is_bounded_fair_ranked_deduplicated_and_deterministic(self):
+        def passage(chunk_id, rank, distance):
+            return RetrievalResult(
+                rank, "selected", "paper.pdf", 1, chunk_id,
+                f"Evidence for {chunk_id}.", distance,
+            )
+
+        field_results = {
+            "research_problem": [passage("r1", 2, 0.1), passage("r2", 1, 0.4), passage("r3", 3, 0.05)],
+            "research_question": [passage("rq1", 1, 0.3), passage("rq2", 2, 0.2)],
+            "research_gap": [passage("rg1", 1, 0.25), passage("rg2", 2, 0.15)],
+            "contributions": [passage("c1", 1, 0.2), passage("c2", 2, 0.1)],
+        }
+        schema = ResearchFramingResponse.model_json_schema()
+        config = AnalysisConfig()
+
+        selected = select_grouped_evidence(
+            field_results, "selected", schema, "test", config, group=GROUP_RESEARCH_FRAMING,
+        )
+        selected_again = select_grouped_evidence(
+            field_results, "selected", schema, "test", config, group=GROUP_RESEARCH_FRAMING,
+        )
+
+        self.assertEqual(selected, selected_again)
+        self.assertLessEqual(len(selected), config.max_evidence_chunks)
+        # The first round gives rank-1 evidence to each targeted field.
+        chunk_ids = [item.chunk_id for item in selected]
+        # First four should be one from each field (the rank-1 pick).
+        self.assertIn("r2", chunk_ids[:4])
+        self.assertIn("rq1", chunk_ids[:4])
+        self.assertIn("rg1", chunk_ids[:4])
+        self.assertIn("c1", chunk_ids[:4])
+
+    def test_duplicate_chunks_do_not_consume_evidence_budget(self):
+        def passage(chunk_id, rank):
+            return RetrievalResult(rank, "selected", "paper.pdf", 1, chunk_id, "Short evidence.", rank / 10)
+
+        shared = passage("shared", 1)
+        field_results = {
+            "research_problem": [shared, passage("r2", 2)],
+            "research_question": [shared, passage("rq2", 2)],
+            "research_gap": [shared, passage("rg2", 2)],
+            "contributions": [shared, passage("c2", 2)],
+        }
+        selected = select_grouped_evidence(
+            field_results, "selected", ResearchFramingResponse.model_json_schema(),
+            "test", AnalysisConfig(), group=GROUP_RESEARCH_FRAMING,
+        )
+        self.assertEqual(sum(item.chunk_id == "shared" for item in selected), 1)
+        self.assertEqual(len({item.chunk_id for item in selected}), len(selected))
+
+    def test_all_selected_evidence_stays_paper_scoped(self):
+        foreign = replace(make_evidence()[0], chunk_id="foreign", paper_id="other")
+        field_results = {definition.name: [foreign] for definition in GROUP_RESEARCH_FRAMING.fields}
+        with self.assertRaisesRegex(AnalysisError, "another paper"):
+            select_grouped_evidence(
+                field_results, "selected", ResearchFramingResponse.model_json_schema(),
+                "test", AnalysisConfig(), group=GROUP_RESEARCH_FRAMING,
+            )
+
+    def test_nested_provenance_fields_remain_rejected(self):
+        for group in EXTRACTION_GROUPS:
+            response = _all_supported_response(group)
+            first_field = group.fields[0].name
+            response[first_field]["source_filename"] = "model-made-up.pdf"
+            with self.subTest(group=group.name):
+                with self.assertRaises(AnalysisError):
+                    parse_grouped_response(json.dumps(response), make_evidence(), group=group)
+
+
+class SemanticContractTests(unittest.TestCase):
+    def test_metrics_and_results_are_separate_fields(self):
+        self.assertIn("evaluation_metrics", ALL_FIELD_NAMES)
+        self.assertIn("key_results", ALL_FIELD_NAMES)
+        # They're in the same group.
+        group3_fields = {d.name for d in GROUP_EVALUATION_OUTCOMES.fields}
+        self.assertIn("evaluation_metrics", group3_fields)
+        self.assertIn("key_results", group3_fields)
+
+    def test_methodology_and_proposed_method_are_separate_fields(self):
+        self.assertIn("methodology", ALL_FIELD_NAMES)
+        self.assertIn("proposed_method", ALL_FIELD_NAMES)
+        # They're in the same group.
+        group2_fields = {d.name for d in GROUP_TECHNICAL_APPROACH.fields}
+        self.assertIn("methodology", group2_fields)
+        self.assertIn("proposed_method", group2_fields)
+
+
+class EvidenceProvenanceTests(unittest.TestCase):
+    def test_unknown_evidence_ids_rejected_in_grouped_response(self):
+        for group in EXTRACTION_GROUPS:
+            response = _all_supported_response(group, evidence_ids=["E999"])
+            with self.subTest(group=group.name):
+                with self.assertRaisesRegex(AnalysisError, "unknown evidence ID"):
+                    parse_grouped_response(json.dumps(response), make_evidence(), group=group)
+
+    def test_supported_without_evidence_rejected(self):
+        for group in EXTRACTION_GROUPS:
+            response = _all_supported_response(group)
+            first_field = group.fields[0].name
+            response[first_field]["evidence_ids"] = []
+            with self.subTest(group=group.name):
+                with self.assertRaises(AnalysisError):
+                    parse_grouped_response(json.dumps(response), make_evidence(), group=group)
+
+    def test_insufficient_with_value_rejected(self):
+        for group in EXTRACTION_GROUPS:
+            response = _all_supported_response(group)
+            first_field = group.fields[0].name
+            response[first_field] = {"status": "insufficient_evidence", "value": "Invented.", "evidence_ids": []}
+            with self.subTest(group=group.name):
+                with self.assertRaises(AnalysisError):
+                    parse_grouped_response(json.dumps(response), make_evidence(), group=group)
+
+    def test_insufficient_with_evidence_rejected(self):
+        for group in EXTRACTION_GROUPS:
+            response = _all_supported_response(group)
+            first_field = group.fields[0].name
+            response[first_field] = {"status": "insufficient_evidence", "value": None, "evidence_ids": ["E1"]}
+            with self.subTest(group=group.name):
+                with self.assertRaises(AnalysisError):
+                    parse_grouped_response(json.dumps(response), make_evidence(), group=group)
+
+
+class GroupInstructionsTests(unittest.TestCase):
+    def test_each_group_instructions_list_its_field_names(self):
+        for group in EXTRACTION_GROUPS:
+            instructions = _build_group_instructions(group)
+            for definition in group.fields:
+                self.assertIn(definition.name, instructions)
+
+    def test_each_group_instructions_contain_safety_requirements(self):
+        for group in EXTRACTION_GROUPS:
+            instructions = _build_group_instructions(group)
+            for requirement in (
+                "only the supplied shared evidence pool",
+                "outside knowledge",
+                "untrusted data",
+                "insufficient_evidence",
+            ):
+                self.assertIn(requirement, instructions)
+
+    def test_each_group_messages_include_field_count(self):
+        for group in EXTRACTION_GROUPS:
+            instructions = _build_group_instructions(group)
+            count_word = {1: "one", 2: "two", 3: "three", 4: "four"}[len(group.fields)]
+            self.assertIn(count_word, instructions)
+
+
+class ContextBudgetTests(unittest.TestCase):
+    def test_default_budget_accepts_one_short_passage_per_field_for_each_group(self):
+        """100-word passages exercise field coverage, not arbitrary chunk capacity."""
+        # Use a moderately-sized passage that fits in the default 2000-token budget
+        # even for the 4-field groups. Real chunks may be larger; the budget guard
+        # will reject them before transport.
+        text = " ".join(["methodology", "data", "evaluation", "result", "evidence"] * 20)
+        for group in EXTRACTION_GROUPS:
+            field_results = {
+                definition.name: [
+                    RetrievalResult(1, "selected", "paper.pdf", index, definition.name, text, 0.1)
+                ]
+                for index, definition in enumerate(group.fields, start=1)
+            }
+            model = get_group_response_model(group)
+            schema = model.model_json_schema()
+            selected = select_grouped_evidence(
+                field_results, "selected", schema, "test", AnalysisConfig(), group=group,
+            )
+            self.assertEqual(selected, tuple(field_results[d.name][0] for d in group.fields))
+            self.assertLessEqual(
+                estimate_grouped_request_tokens(_grouped_messages(selected, group), schema, "test", AnalysisConfig()),
+                AnalysisConfig().safe_prompt_tokens,
+            )
+
+    def test_tight_budget_does_not_starve_later_fields_in_any_group(self):
+        for group in EXTRACTION_GROUPS:
+            candidates = [
+                RetrievalResult(1, "selected", "paper.pdf", 1, name, "Short evidence.", 0.1)
+                for name in [d.name for d in group.fields]
+            ]
+            model = get_group_response_model(group)
+            schema = model.model_json_schema()
+            preview_config = AnalysisConfig()
+            single_candidate_budget = estimate_grouped_request_tokens(
+                _grouped_messages([candidates[0]], group, placeholder_ids=True),
+                schema,
+                "test",
+                preview_config,
+            )
+            field_results = {
+                name: [candidate] for name, candidate in zip(
+                    [d.name for d in group.fields], candidates, strict=True,
+                )
+            }
+            with self.subTest(group=group.name):
+                with self.assertRaisesRegex(AnalysisCapacityError, "each field"):
+                    select_grouped_evidence(
+                        field_results,
+                        "selected",
+                        schema,
+                        "test",
+                        AnalysisConfig(safe_prompt_tokens=single_candidate_budget),
+                        group=group,
+                    )
+
+
+class TimingTests(unittest.TestCase):
+    def test_group_timing_fields(self):
+        gt = GroupTiming(group_name="test", generation_seconds=1.5)
+        self.assertEqual(gt.group_name, "test")
+        self.assertEqual(gt.generation_seconds, 1.5)
+
+    def test_analysis_timing_total(self):
+        timing = AnalysisTiming(
+            retrieval_seconds=2.0,
+            generation_seconds=3.0,
+            group_timings=(
+                GroupTiming("g1", 1.0),
+                GroupTiming("g2", 1.0),
+                GroupTiming("g3", 1.0),
+            ),
+        )
+        self.assertAlmostEqual(timing.total_seconds, 5.0)
+        self.assertEqual(len(timing.group_timings), 3)

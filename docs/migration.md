@@ -43,6 +43,21 @@ Deferred tests and functionality: V1 `test_generation.py` transport/configuratio
 
 Risks for subsequent slices: a Protocol cannot enforce tenant isolation or rank ordering by itself; adapter tests must prove filtering before Top-K and reject foreign paper results. Query/passage embeddings must use the chosen provider's distinct tasks and a recorded model/dimension. Provider raw output remains untrusted even when a schema is requested. Async workflow migration must preserve fail-closed verification and avoid silently changing either budget formula.
 
+## Phase 2C completed: structured analysis and comparison
+
+| V1 source | V2 destination | Migration treatment |
+| --- | --- | --- |
+| `src/scholarlens/analysis.py` | `backend/src/scholarlens/core/analysis.py` | Retained all 11 definitions, three groups, strict Pydantic unions, pure evidence selection and parsing, prompt budgeting, capacity errors, timing, and compatibility helpers. Adapted retrieval and generation to async injected ports. |
+| `src/scholarlens/comparison.py` | `backend/src/scholarlens/core/comparison.py` | Retained pure 2–5-paper matrix transposition, provenance checks, cache semantics, partial failures, and progress callback; adapted analysis callback to async and cache key to explicit workspace/embedding identity. Added a thin provider-wired entry point that batches queries once for uncached papers. |
+| V1 `tests/test_analysis.py` | `backend/tests/test_analysis_contracts.py` and `test_analysis_workflow.py` | 56 original deterministic tests retain their research assertions; seven offline fake-provider tests replace key I/O-dependent scenarios and add batching, scope, mismatch, invalid-response, capacity, and partial-failure checks. |
+| V1 `tests/test_comparison.py` | `backend/tests/test_comparison.py` and `test_comparison_reuse.py` | Six matrix tests ported directly; six cache/orchestration tests adapted to await async analyzers, preserving their success, stale-key, failure, and no-extra-call expectations. |
+
+The V1 11-field text, grouping, strict schemas, selection order, budgets (6/32 bytes per token with 1.25 headroom), citation mapping, no-evidence abstention, and three-call grouping were retained. V1 compatibility alias `GroupedFieldResponse`, first-group defaults in selection/parsing, `parse_field_response`, and `extract_grouped` remain because V1 tests or callers exercise them. `extract_grouped` is now async because it can call an LLM. The model-specific `/no_think` instruction was omitted from the core extraction prompt, consistent with the Phase 2B provider-independent boundary; all other extraction instructions remain. The corresponding V1 prompt test retains its provider-independent safety assertions.
+
+The 21 V1 analysis tests not ported verbatim primarily patch blocking `urlopen`, inspect Ollama/Groq wire payloads, or assert synchronous call signatures. Their contract behavior is partly covered by `test_analysis_workflow.py`; exact provider payload, retry, and error assertions must be adapted with the concrete Phase 3 providers. V1's 11 per-field retrieval calls remain 11 per paper; their query embeddings change from 11 individual calls per paper to one query-mode batch for a compatible multi-paper operation (11 vectors in one request), with ordering and model checks. The provider-wired comparison entry point prepares the batch lazily for uncached papers. The offline two-paper test demonstrates one batch, 22 paper retrievals, six LLM calls, and zero extra LLM calls for matrix construction. This is fake-provider evidence only.
+
+No retrieval threshold, evidence count, or budget formula changed. The Phase 2A cross-paper candidate-filter integration assertion remains scheduled for Phase 2D. Phase 2D also needs its own structured cross-paper schemas, alias/evidence mapping, fail-closed claim verification, and tests before any synthesis or real provider use. Workspace ownership and pre-Top-K scoping still require real adapter and database tests; the current Protocol and fakes only express and exercise the intended boundary.
+
 ## Sequence (planned)
 
 1. Inventory V1 modules and behavioral tests against the Phase 0 audit. Record contracts and known limitations without rewriting them.

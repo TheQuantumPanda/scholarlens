@@ -29,6 +29,8 @@ class FakeEmbedder:
 class FakeRetriever:
     """Test double for the intended scope/order contract, not a database test."""
 
+    embedding_model_id = "fake-embeddings"
+
     def __init__(self) -> None:
         self.seen_embeddings: list[tuple[float, ...] | None] = []
         self.rows = [

@@ -17,6 +17,12 @@
 - React, React DOM, TypeScript, Vite, and the React plugin form a bare shell. Tailwind and shadcn/ui wait for the frontend implementation phase to avoid unused setup.
 - No schema, auth, provider adapter, queue, or cloud resource is created. Environment variables are blank templates.
 
+## Phase 2C implementation choices
+
+- Pydantic is now a direct backend production dependency for the migrated strict structured analysis schemas.
+- Static field query vectors are batched once per compatible operation, then passed explicitly across paper analyses. The in-memory vector snapshot carries its ordered queries and embedding model identity; no persistence or global cache is introduced.
+- The V1 comparison cache key is extended with workspace and embedding model identity while keeping its index signature, inference provider/model, and analysis configuration.
+
 ## To decide before implementation
 
 - Continue mapping the available Phase 0 audit and V1 behavioral tests to V2 migration slices.

@@ -1,8 +1,14 @@
 # Architecture
 
-## Current implementation (through Phase 2B)
+## Current implementation (through Phase 2C)
 
-V2 is a standalone monorepo. `backend/src/scholarlens/` is a single installable Python package exposing a FastAPI `/health` endpoint. Its `core/` subpackage has V1-preserving domain records, in-memory PDF page extraction, page-bounded word chunking, deterministic candidate filtering and prompt budgeting, grounded prompt helpers, and async provider Protocols. These primitives are not wired to an API research workflow. `frontend/` is a minimal React, TypeScript, and Vite application. Neither surface uses cloud services yet. The `supabase/` and `evaluation/` directories are placeholders with explanatory READMEs.
+V2 is a standalone monorepo. `backend/src/scholarlens/` is a single installable Python package exposing a FastAPI `/health` endpoint. Its `core/` subpackage has V1-preserving domain and ingestion logic, deterministic filtering and budgeting, grounded prompt helpers, async provider Protocols, structured single-paper analysis, and deterministic comparison. Analysis and comparison can run with injected providers but are not exposed through the API. `frontend/` remains a minimal React, TypeScript, and Vite shell. No cloud provider or database is connected.
+
+### Phase 2C workflow boundary
+
+`prepare_query_vectors(embedder)` makes one query-mode batch for the 11 ordered field queries. The returned operation-scoped `AnalysisQueryVectors` records the embedding model, ordered query strings, and vectors. `analyze_paper` validates their count, order, shape, finite values, and model identity against the embedder and retriever before making 11 async workspace- and paper-scoped retrieval calls. `analyze_papers_with_providers` lazily prepares the vectors once and reuses them across uncached papers; an all-cached run makes no embedding request. A caller may pass prepared vectors to individual analyses. No persistent cache is created. The retriever adapter must still enforce the requested workspace and paper; fake tests cannot establish database isolation.
+
+Pure evidence selection, prompt assembly, Pydantic parsing, citation resolution, budget estimation, and matrix transposition remain synchronous. `extract_group`, `extract_grouped`, `analyze_paper`, and `analyze_selected_papers` await external I/O. The selected-paper orchestrator preserves completed analyses if another paper fails and reports progress; it builds no matrix until at least two analyses succeed. Cache keys retain the V1 index signature, provider/model, and analysis configuration, and now explicitly include workspace and embedding model to prevent incompatible reuse. These are in-memory keys, not a production database cache.
 
 ### Phase 2B contracts
 

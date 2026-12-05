@@ -5,6 +5,7 @@ description = "ScholarLens V2 API foundation"
 requires-python = ">=3.11,<3.12"
 dependencies = [
     "fastapi>=0.115,<1",
+    "pydantic>=2.13,<3",
     "pymupdf>=1.28,<2",
     "uvicorn>=0.30,<1",
 ]

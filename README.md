@@ -1,6 +1,6 @@
 # ScholarLens V2
 
-Independent cloud-first successor to the ScholarLens V1 research prototype. Phase 2B adds provider-independent contracts, grounded prompt helpers, and deterministic budgeting to the migrated domain and ingestion foundation. Research workflows, persistence, authentication, and provider connections are planned, not implemented.
+Independent cloud-first successor to the ScholarLens V1 research prototype. Phase 2C adds structured paper analysis and deterministic comparison to the migrated core. These workflows run with injected providers in offline tests; API research routes, persistence, authentication, and real provider connections are planned, not implemented.
 
 ## Prerequisites
 

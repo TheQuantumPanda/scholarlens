@@ -30,6 +30,9 @@ class Retriever(Protocol):
     rather than embedding query_text again. The adapter validates its dimensions.
     """
 
+    @property
+    def embedding_model_id(self) -> str: ...
+
     async def query(
         self,
         workspace_id: str,
