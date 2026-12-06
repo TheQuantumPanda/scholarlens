@@ -53,6 +53,7 @@ class PaperAnalysisCacheKey:
     provider: str
     model: str
     analysis_config: AnalysisConfig
+    generation_config_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -89,6 +90,7 @@ def make_analysis_cache_key(
         provider=client.provider_id,
         model=client.model_id,
         analysis_config=analysis_config,
+        generation_config_id=getattr(client, "cache_identity", client.model_id),
     )
 
 
