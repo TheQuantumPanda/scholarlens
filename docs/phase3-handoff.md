@@ -1,6 +1,6 @@
 # Phase 3 handoff: adapter and persistence gates
 
-Phase 2 is an offline core baseline. Phase 3A implemented the Jina embedding adapter with mocked HTTP; this handoff tracks the remaining live, generation, and persistence gates. No service or schema is connected to the API.
+Phase 2 is an offline core baseline. Phase 3A implemented Jina embeddings and Phase 3B implemented Groq generation with mocked HTTP; this handoff tracks the remaining live and persistence gates. No service or schema is connected to the API.
 
 ## Jina embedding adapter
 
@@ -8,7 +8,7 @@ Implemented at `adapters/jina.py`: async `embed_documents(texts)`, `embed_querie
 
 ## Groq generation adapter
 
-Implement `core.ports.LLMClient`: stable `model_id` and `provider_id`, and async `generate(messages, response_schema=None) -> str`. Pass untrusted source text only in the JSON evidence section. Adapt structured Pydantic schemas to the provider's accepted subset at the adapter boundary, but validate returned raw text with the unchanged core schemas. Test plain text and structured calls, retry-after and rate limits, timeouts, malformed responses, missing credentials, and secret-safe errors with mocked HTTP. Reconcile actual wire payload byte counts with `compat_payload.py`; its historical budget envelope is a compatibility calculation, not proof of future Groq wire parity. Keep provider-specific prompt directives outside the core.
+Implemented at `adapters/groq.py`: stable requested-model `model_id`, `provider_id="groq"`, and async `generate(messages, response_schema=None) -> str`. It keeps untrusted source text in the core's JSON evidence section and returns only final assistant content. The adapter performs a narrow copy-based schema adaptation; unchanged core Pydantic schemas validate content. Mocked transport covers text/structured calls, retries, errors, and real core workflow orchestration. Grouped-analysis schemas require explicit compatibility mode because Groq's documented strict subset cannot represent their regex; cross-paper, verification and synthesis schemas are structurally compatible offline. The actual wire byte comparison is in `scripts/reconcile_groq_payload.py`; the historical envelope remains a heuristic, not a tokenizer or live usage measurement. See [adapter details](groq-generation-adapter.md). Phase 3C must validate model availability, strict schema acceptance, token usage, and realistic latency with separately authorized synthetic requests.
 
 ## Retrieval and ownership
 

@@ -1,8 +1,12 @@
 # Architecture
 
-## Current implementation (through Phase 3A)
+## Current implementation (through Phase 3B)
 
-V2 is a standalone monorepo. `backend/src/scholarlens/` is a single installable Python package exposing a FastAPI `/health` endpoint. Its `core/` subpackage has V1-preserving domain and ingestion logic, deterministic filtering and budgeting, grounded prompt helpers, async provider Protocols, structured paper analysis, deterministic comparison, cross-paper Q&A, claim verification, synthesis, and evidence resolution. These workflows run with injected providers but are not exposed through the API. `frontend/` remains a minimal React, TypeScript, and Vite shell. The Jina adapter exists, but no provider or database is connected to the API.
+V2 is a standalone monorepo. `backend/src/scholarlens/` is a single installable Python package exposing a FastAPI `/health` endpoint. Its `core/` subpackage has V1-preserving domain and ingestion logic, deterministic filtering and budgeting, grounded prompt helpers, async provider Protocols, structured paper analysis, deterministic comparison, cross-paper Q&A, claim verification, synthesis, and evidence resolution. These workflows run with injected providers but are not exposed through the API. `frontend/` remains a minimal React, TypeScript, and Vite shell. Jina and Groq adapters exist, but no provider or database is connected to the API.
+
+### Phase 3B generation boundary
+
+`adapters/groq.py` implements `LLMClient` with async HTTPX. It sends the existing ordered core messages, disables tools and streaming, returns only final assistant content, and validates the response envelope before core parsing. The original Pydantic schemas, citation checks and verifier remain authoritative. Strict JSON schema mode is default for the structurally compatible cross-paper, verification and synthesis contracts; grouped analysis needs explicitly selected compatibility mode because its regex is omitted from the provider schema while remaining enforced by core Pydantic. `model_id` remains the actual model name for historical prompt accounting. The in-memory paper-analysis cache key separately includes the adapter's full generation configuration identity. Mocked workflow tests do not establish live Groq acceptance or quality. See [adapter details](groq-generation-adapter.md).
 
 ### Phase 3A embedding boundary
 
@@ -39,7 +43,7 @@ Pure evidence selection, prompt assembly, Pydantic parsing, citation resolution,
 ## Agreed target architecture (planned)
 
 - Browser: React, TypeScript, Vite, Tailwind CSS, and shadcn/ui; interactive side-by-side comparison matrix, document management, research history, and provenance-preserving Markdown/JSON/CSV exports. Tailwind and shadcn/ui are deferred to the dedicated frontend phase.
-- API: Python 3.11, FastAPI, Pydantic, HTTPX, and uv in one modular-monolith package. HTTPX is presently a development test dependency; Pydantic is installed transitively by FastAPI. Research logic will be framework-independent, with small provider protocols and adapters.
+- API: Python 3.11, FastAPI, Pydantic, HTTPX, and uv in one modular-monolith package. HTTPX and Pydantic are direct production dependencies. Research logic remains framework-independent, with small provider protocols and adapters.
 - Data: Supabase PostgreSQL with pgvector, authentication, and private document storage. Every workspace, paper, job, result, and export will be scoped to an authenticated owner. No schema exists yet.
 - Processing: PostgreSQL-backed background jobs with frontend polling initially. Jina AI API supplies embeddings; Groq API supplies initial LLM inference. Provider credentials stay server-side.
 - Retrieval: exact cosine-distance vector retrieval initially. Topic relevance ranking follows functional parity. Hybrid retrieval and verification changes require evaluation evidence.

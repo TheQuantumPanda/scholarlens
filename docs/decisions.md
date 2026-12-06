@@ -15,7 +15,7 @@
 
 - V1 and V2 intentionally share `https://github.com/TheQuantumPanda/scholarlens.git`. Configuring this existing repository as V2's `origin` is intentional and authorized; no separate V2 GitHub repository is required. Their local directories and Git histories remain separate and unrelated. This supersedes earlier no-V1-origin and separate-remote guidance in historical phase documents.
 - Remote `main` contains original V1 and must remain untouched. Remote `v2` is the stable V2 development branch.
-- All future V2 feature branches must originate from `v2`, and every V2 pull request must target `v2`, never `main`. Phase 3A work is on the local `feat/v2-jina-embeddings` branch; the V2 baseline commit is `0c60ca6`.
+- All future V2 feature branches must originate from `v2`, and every V2 pull request must target `v2`, never `main`. Historical Phase 3A checkpoint: local `feat/v2-jina-embeddings` branch and V2 baseline commit `0c60ca6`.
 - Do not remove or modify Git remotes, rename branches, reset history, commit, push, merge, or otherwise change Git metadata without explicit user authorization. Keep V1 read-only.
 
 ## Phase 1 implementation choices
@@ -50,6 +50,13 @@
 - Keep the existing `Embedder` Protocol unchanged. Encode provider, model, dimensions, float format, normalization, no truncation, and no late chunking in its `model_id` so current query-vector and cache checks fail closed across configuration changes.
 - Send sequential batches of 32 by default through one owned or caller-injected HTTPX async client. Bound retries and cumulative delay; do not shorten a server-specified `Retry-After` to force a retry. Fail the whole operation if any batch fails.
 - Validate indexed float vectors and expose only sanitized error categories and optional aggregate token usage. Keep credentials out of imports, `/health`, source, and logs.
+
+## Phase 3B implementation choices
+
+- Implement the unchanged `LLMClient` Protocol with an HTTPX Groq adapter. Restrict this initial adapter to the two documented GPT-OSS models so temperature, low/medium/high reasoning effort and strict structured outputs have known documented support. Keep the model provisional until a separately authorized live check.
+- Default to strict schema mode. The three grouped-analysis schemas have a regex constraint outside Groq's documented subset; require explicit compatibility mode to remove only that provider-side regex, while preserving the original Pydantic validator. Never auto-fallback after a failed call.
+- Keep `model_id` as the actual requested model for unchanged historical budget semantics. Add a separate generation configuration identity to the in-memory paper-analysis cache key, preventing settings changes from silently reusing analyses. Stored cache records will need the same identity later.
+- Bound retries, delays and HTTPX timeouts, and classify malformed/incomplete responses before returning content. Do not mistake an HTTPX per-request timeout for an overall job deadline. The accepted `/no_think` size-fixture difference remains unchanged; live token usage and context fit remain Phase 3C gates.
 
 ## To decide before implementation
 
