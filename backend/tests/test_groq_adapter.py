@@ -101,18 +101,20 @@ def test_malformed_messages_fail_before_transport(messages):
     run_with(handle, operation)
 
 
-def test_existing_workflow_schema_compatibility_and_explicit_analysis_relaxation():
+def test_existing_workflow_schema_compatibility_and_targeted_analysis_adaptation():
     for group in EXTRACTION_GROUPS:
         original = get_group_response_model(group).model_json_schema()
         snapshot = copy.deepcopy(original)
         with pytest.raises(GroqGenerationError, match="unsupported_schema"):
             _adapt_schema(original, strict=True)
-        adapted = _adapt_schema(original, strict=False)
+        adapted = _adapt_schema(original, strict=True, omit_known_analysis_pattern=True)
         assert adapted["$defs"]["SupportedResponse"]["properties"]["status"]["enum"] == ["supported"]
         assert "pattern" not in adapted["$defs"]["SupportedResponse"]["properties"]["value"]
         assert adapted["$defs"]["SupportedResponse"]["properties"]["evidence_ids"]["minItems"] == 1
         assert adapted["$defs"]["InsufficientResponse"]["properties"]["evidence_ids"]["maxItems"] == 0
         assert "anyOf" in next(iter(adapted["properties"].values()))
+        assert adapted["additionalProperties"] is False
+        assert adapted["required"] == list(adapted["properties"])
         assert original == snapshot
     for model in (CrossPaperResponse, VerificationResponse, SynthesisResponse):
         schema = model.model_json_schema()
@@ -130,6 +132,43 @@ def test_compatibility_mode_is_explicit_and_preserves_nullable_vs_missing():
     invalid_pattern["properties"]["optional"]["pattern"] = "x"
     with pytest.raises(GroqGenerationError, match="unsupported_schema"):
         _adapt_schema(invalid_pattern, strict=False)
+
+
+def test_default_schema_aware_rejects_unknown_regex_and_strict_mode_rejects_analysis_before_http():
+    analysis = get_group_response_model(EXTRACTION_GROUPS[0]).model_json_schema()
+    unknown = copy.deepcopy(analysis)
+    unknown["title"] = "UnknownAnalysis"
+
+    def handle(request):
+        raise AssertionError("Unsupported schema must fail before HTTP")
+
+    async def operation(adapter):
+        with pytest.raises(GroqGenerationError, match="unsupported_schema"):
+            await adapter.generate(MESSAGES, response_schema=unknown)
+
+    run_with(handle, operation)
+
+    async def strict_operation(adapter):
+        with pytest.raises(GroqGenerationError, match="unsupported_schema"):
+            await adapter.generate(MESSAGES, response_schema=analysis)
+
+    run_with(handle, strict_operation, cfg(structured_output_mode="strict"))
+
+
+def test_rejected_strict_request_never_falls_back_to_best_effort():
+    requests = []
+
+    def handle(request):
+        requests.append(json.loads(request.content))
+        return httpx.Response(400, text="PRIVATE provider error")
+
+    async def operation(adapter):
+        with pytest.raises(GroqGenerationError, match="request_rejected"):
+            await adapter.generate(MESSAGES, response_schema=SIMPLE_SCHEMA)
+
+    run_with(handle, operation)
+    assert len(requests) == 1
+    assert requests[0]["response_format"]["json_schema"]["strict"] is True
 
 
 @pytest.mark.parametrize("schema", [None, [], {"type": "array"},
@@ -327,6 +366,7 @@ def test_client_lifecycle_missing_key_config_and_cache_identity(monkeypatch):
         GroqClient()
     monkeypatch.setenv("GROQ_API_KEY", KEY)
     assert GroqConfig.from_env().model == "openai/gpt-oss-120b"
+    assert GroqConfig.from_env().structured_output_mode == "schema_aware"
     assert KEY not in repr(cfg())
     async def run():
         async with GroqClient(cfg()) as owned:
@@ -346,8 +386,38 @@ def test_client_lifecycle_missing_key_config_and_cache_identity(monkeypatch):
     key1 = make_analysis_cache_key("w", "p", ("sig",), "embed", first, AnalysisConfig())
     key2 = make_analysis_cache_key("w", "p", ("sig",), "embed", second, AnalysisConfig())
     assert key1 != key2
+    precise_a = GroqClient(cfg(temperature=0.2000001))
+    precise_b = GroqClient(cfg(temperature=0.2000002))
+    assert precise_a.cache_identity != precise_b.cache_identity
+    assert precise_a.model_id == precise_b.model_id
+    assert make_analysis_cache_key("w", "p", ("sig",), "embed", precise_a, AnalysisConfig()) != make_analysis_cache_key(
+        "w", "p", ("sig",), "embed", precise_b, AnalysisConfig(),
+    )
     asyncio.run(first.aclose())
     asyncio.run(second.aclose())
+    asyncio.run(precise_a.aclose())
+    asyncio.run(precise_b.aclose())
+
+
+def test_cache_identity_covers_generation_settings_but_not_secrets_or_transport():
+    clients = [GroqClient(config) for config in (
+        cfg(), cfg(model="openai/gpt-oss-20b"), cfg(temperature=.3),
+        cfg(max_completion_tokens=2048), cfg(reasoning_effort="medium"),
+        cfg(structured_output_mode="strict"),
+    )]
+    try:
+        assert len({client.cache_identity for client in clients}) == len(clients)
+        transport_only = GroqClient(cfg(api_key="different-fixture-key", timeout_seconds=9,
+                                        max_retries=0, max_retry_delay_seconds=1))
+        try:
+            assert transport_only.cache_identity == clients[0].cache_identity
+            assert KEY not in clients[0].cache_identity
+            assert "different-fixture-key" not in transport_only.cache_identity
+        finally:
+            asyncio.run(transport_only.aclose())
+    finally:
+        for client in clients:
+            asyncio.run(client.aclose())
 
 
 @pytest.mark.parametrize("changes", [{"api_key": ""}, {"api_key": "bad\nkey"},

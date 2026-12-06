@@ -7,7 +7,10 @@ import httpx
 import pytest
 
 from scholarlens.adapters.groq import GroqClient, GroqConfig
-from scholarlens.core.analysis import AnalysisConfig, FIELD_DEFINITIONS, analyze_paper
+from scholarlens.core.analysis import (
+    AnalysisConfig, AnalysisError, EXTRACTION_GROUPS, FIELD_DEFINITIONS,
+    analyze_paper, get_group_response_model,
+)
 from scholarlens.core.cross_paper import (
     CrossPaperConfig, INSUFFICIENT_COMPARISON, generate_cross_paper_answer,
 )
@@ -26,7 +29,7 @@ def response(request, content):
         "finish_reason": "stop", "message": {"role": "assistant", "content": content}}]})
 
 
-def test_structured_paper_analysis_uses_explicit_compatibility_mode():
+def test_structured_paper_analysis_uses_default_strict_adaptation():
     requests = []
 
     def handle(request):
@@ -41,7 +44,7 @@ def test_structured_paper_analysis_uses_explicit_compatibility_mode():
     async def run():
         embedder, retriever = FakeEmbedder(), FakeRetriever()
         async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
-            client = GroqClient(GroqConfig(api_key="fixture", structured_output_mode="compatibility"), client=http)
+            client = GroqClient(GroqConfig(api_key="fixture"), client=http)
             result = await analyze_paper("workspace", "paper", retriever, embedder, client,
                                          analysis_config=AnalysisConfig())
             assert result.research_problem.evidence[0].result.text == "Original passage 1 for paper."
@@ -50,7 +53,9 @@ def test_structured_paper_analysis_uses_explicit_compatibility_mode():
             assert len(embedder.batch_calls) == 1
     asyncio.run(run())
     assert len(requests) == 3
-    assert all(body["response_format"]["json_schema"]["strict"] is False for body in requests)
+    assert all(body["response_format"]["json_schema"]["strict"] is True for body in requests)
+    assert all("pattern" not in body["response_format"]["json_schema"]["schema"]["$defs"]
+               ["SupportedResponse"]["properties"]["value"] for body in requests)
 
 
 def test_grounded_plain_answer_and_no_evidence_skip_generation():
@@ -200,3 +205,94 @@ def test_consensus_synthesis_and_verification_through_adapter():
             assert views[1].evidence[0].result.chunk_id == "b:chunk-1"
     asyncio.run(run())
     assert len(requests) == 2
+
+
+def test_one_default_client_serves_all_research_workflows_with_strict_schemas():
+    requests = []
+    synthesis_class = "CONSENSUS"
+    pool, _, _ = pool_for()
+
+    def handle(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        response_format = body.get("response_format")
+        if response_format is None:
+            return response(request, "The supplied passage says so [E1].")
+        properties = response_format["json_schema"]["schema"]["properties"]
+        if "aspects" in properties:
+            content = {"aspects": [{"aspect": "Methods", "sides": [
+                {"paper_id": "P1", "claim": "Passage a 1.", "evidence": [{"evidence_id": "E1", "anchor": None}]},
+                {"paper_id": "P2", "claim": "Passage b 1.", "evidence": [{"evidence_id": "E2", "anchor": None}]},
+            ]}]}
+        elif "results" in properties:
+            payload = json.loads(body["messages"][1]["content"].split("VERIFY (untrusted JSON): ", 1)[1])
+            keys = [claim["claim_key"] for paper in payload["papers"] for claim in paper["claims"]]
+            content = {"results": [{"claim_key": key, "status": "SUPPORTED", "reason": "Reviewed"} for key in keys]}
+        elif "findings" in properties:
+            content = {"findings": [{"aspect": "Methods", "classification": synthesis_class,
+                "context_differences": ["dataset"] if synthesis_class == "POTENTIAL_DISAGREEMENT" else [],
+                "sides": [
+                    {"paper_id": "P1", "claim": "Passage a 1.", "evidence": [{"evidence_id": "E1", "anchor": None}]},
+                    {"paper_id": "P2", "claim": "Passage b 1.", "evidence": [{"evidence_id": "E2", "anchor": None}]},
+                ]}]}
+        else:
+            fields = json.loads(body["messages"][1]["content"])["fields"]
+            content = {field["name"]: {"status": "supported", "value": f"Supported {field['name']}",
+                                       "evidence_ids": ["E1"]} for field in fields}
+        return response(request, json.dumps(content))
+
+    async def run():
+        nonlocal synthesis_class
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+            client = GroqClient(GroqConfig(api_key="fixture"), client=http)
+            assert client.config.structured_output_mode == "schema_aware"
+            analysis = await analyze_paper("workspace", "paper", FakeRetriever(), FakeEmbedder(), client,
+                                           analysis_config=AnalysisConfig())
+            assert analysis.research_problem.evidence[0].result.text == "Original passage 1 for paper."
+            plain = await generate_answer("What?", pool.evidence[:1], client)
+            assert plain.answer.endswith("[E1].") and plain.evidence[0] is pool.evidence[0]
+            answer = await generate_cross_paper_answer(pool, client,
+                budget=CrossPaperConfig(safe_prompt_tokens=10000))
+            assert answer.answer != INSUFFICIENT_COMPARISON
+            assert prepare_cross_paper_claims(answer, pool)[0].evidence[0].result.text == "Passage a 1."
+            consensus = await synthesize(pool, client, budget=CrossPaperConfig(safe_prompt_tokens=10000))
+            assert consensus.findings[0].classification is Classification.CONSENSUS
+            assert prepare_synthesis_claims(consensus.findings[0], consensus)[1].evidence[0].result.text == "Passage b 1."
+            synthesis_class = "POTENTIAL_DISAGREEMENT"
+            disagreement = await synthesize(pool, client, budget=CrossPaperConfig(safe_prompt_tokens=10000))
+            assert disagreement.findings[0].classification is Classification.POTENTIAL_DISAGREEMENT
+
+    asyncio.run(run())
+    assert len(requests) == 10  # 3 analysis, 1 plain, 2 cross-paper, 2 per synthesis.
+    assert "response_format" not in requests[3]
+    assert all(request["response_format"]["json_schema"]["strict"] is True
+               for index, request in enumerate(requests) if index != 3)
+    assert all("pattern" not in request["response_format"]["json_schema"]["schema"]["$defs"]
+               ["SupportedResponse"]["properties"]["value"] for request in requests[:3])
+
+
+def test_analysis_provider_regex_omission_does_not_weaken_pydantic_validation():
+    original = get_group_response_model(EXTRACTION_GROUPS[0]).model_json_schema()
+    assert "pattern" in original["$defs"]["SupportedResponse"]["properties"]["value"]
+    requests = []
+
+    def handle(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        fields = json.loads(body["messages"][1]["content"])["fields"]
+        content = {field["name"]: {"status": "supported", "value": "   " if index == 0 else "Supported",
+                                   "evidence_ids": ["E1"]} for index, field in enumerate(fields)}
+        return response(request, json.dumps(content))
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+            client = GroqClient(GroqConfig(api_key="fixture"), client=http)
+            with pytest.raises(AnalysisError):
+                await analyze_paper("workspace", "paper", FakeRetriever(), FakeEmbedder(), client)
+
+    asyncio.run(run())
+    assert len(requests) == 1
+    sent = requests[0]["response_format"]["json_schema"]
+    assert sent["strict"] is True
+    assert "pattern" not in sent["schema"]["$defs"]["SupportedResponse"]["properties"]["value"]
+    assert get_group_response_model(EXTRACTION_GROUPS[0]).model_json_schema() == original

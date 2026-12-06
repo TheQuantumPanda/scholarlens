@@ -34,22 +34,22 @@ def cases():
                               (VerificationEvidence("E1", a.text),))
     return [
         ("analysis", _grouped_messages((a,), GROUP_RESEARCH_FRAMING),
-         get_group_response_model(GROUP_RESEARCH_FRAMING).model_json_schema(), "compatibility",
+         get_group_response_model(GROUP_RESEARCH_FRAMING).model_json_schema(),
          lambda messages, model: estimate_grouped_request_tokens(
              messages, get_group_response_model(GROUP_RESEARCH_FRAMING).model_json_schema(),
              model, AnalysisConfig())),
         ("cross_paper", build_cross_paper_messages(pool), CrossPaperResponse.model_json_schema(),
-         "strict", estimate_cross_paper_tokens),
+         estimate_cross_paper_tokens),
         ("verification", build_verification_messages((claim,)), VerificationResponse.model_json_schema(),
-         "strict", None),
+         None),
         ("synthesis", synthesis_messages(pool), SynthesisResponse.model_json_schema(),
-         "strict", synthesis_tokens),
+         synthesis_tokens),
     ]
 
 
 async def main():
     rows = []
-    for name, messages, schema, mode, estimator in cases():
+    for name, messages, schema, estimator in cases():
         captured = []
 
         def handle(request):
@@ -60,7 +60,7 @@ async def main():
             }]})
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
-            client = GroqClient(GroqConfig(api_key="synthetic", structured_output_mode=mode), client=http)
+            client = GroqClient(GroqConfig(api_key="synthetic"), client=http)
             await client.generate(messages, response_schema=schema)
         payload = json.loads(captured[0].content)
         historical = build_chat_payload(messages, payload["model"], provider="groq", response_schema=schema)
@@ -71,6 +71,7 @@ async def main():
             "historical_prompt_estimate": estimator(messages, payload["model"]) if estimator else None,
             "max_completion_tokens": payload["max_completion_tokens"],
             "reasoning_effort": payload["reasoning_effort"],
+            "structured_output_strict": payload["response_format"]["json_schema"]["strict"],
             "provider_reported_tokens": None,
         })
     print(json.dumps(rows, indent=2))

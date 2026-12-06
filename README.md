@@ -49,7 +49,7 @@ uv run --locked python scripts/smoke_jina_embeddings.py --help
 uv run --locked python scripts/smoke_jina_embeddings.py --live
 ```
 
-Groq configuration uses `GROQ_API_KEY` only when `GroqClient` is constructed. See [Groq adapter notes](docs/groq-generation-adapter.md) for structured modes, settings, and limits. The offline payload comparison and help command need no credentials:
+Groq configuration uses `GROQ_API_KEY` only when `GroqClient` is constructed. Its default schema-aware policy keeps strict output for all current structured workflows, with one analysis-only provider-schema regex omission that core Pydantic still validates. See [Groq adapter notes](docs/groq-generation-adapter.md) for modes, settings, and live-compatibility limits. The offline payload comparison and help command need no credentials:
 
 ```sh
 cd backend

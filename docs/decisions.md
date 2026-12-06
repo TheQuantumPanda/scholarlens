@@ -54,8 +54,8 @@
 ## Phase 3B implementation choices
 
 - Implement the unchanged `LLMClient` Protocol with an HTTPX Groq adapter. Restrict this initial adapter to the two documented GPT-OSS models so temperature, low/medium/high reasoning effort and strict structured outputs have known documented support. Keep the model provisional until a separately authorized live check.
-- Default to strict schema mode. The three grouped-analysis schemas have a regex constraint outside Groq's documented subset; require explicit compatibility mode to remove only that provider-side regex, while preserving the original Pydantic validator. Never auto-fallback after a failed call.
-- Keep `model_id` as the actual requested model for unchanged historical budget semantics. Add a separate generation configuration identity to the in-memory paper-analysis cache key, preventing settings changes from silently reusing analyses. Stored cache records will need the same identity later.
+- Default to a deterministic `schema_aware` policy: plain text without a schema; strict mode for compatible schemas; strict mode after removing only the recognized grouped-analysis supported-value regex from the provider copy. Exact canonical schema matching prevents broader regex removal. The original Pydantic validator remains authoritative. Explicit `strict` and `compatibility` modes remain available; never auto-fallback after a failed call. Live schema acceptance remains unverified.
+- Keep `model_id` as the actual requested model for unchanged historical budget semantics. Add a separate generation configuration identity to the in-memory paper-analysis cache key, using a lossless float representation for temperature so nearby values cannot collide. Stored cache records will need the same identity later.
 - Bound retries, delays and HTTPX timeouts, and classify malformed/incomplete responses before returning content. Do not mistake an HTTPX per-request timeout for an overall job deadline. The accepted `/no_think` size-fixture difference remains unchanged; live token usage and context fit remain Phase 3C gates.
 
 ## To decide before implementation

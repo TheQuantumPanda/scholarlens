@@ -34,7 +34,7 @@ class GroqConfig:
     temperature: float = 0.2
     max_completion_tokens: int = 4096
     reasoning_effort: str = "low"
-    structured_output_mode: str = "strict"  # strict or compatibility
+    structured_output_mode: str = "schema_aware"  # schema_aware, strict, or compatibility
     timeout_seconds: float = 60.0
     max_retries: int = 2
     max_retry_delay_seconds: float = 2.0
@@ -55,8 +55,8 @@ class GroqConfig:
         if not isinstance(self.reasoning_effort, str) or self.reasoning_effort not in {"low", "medium", "high"}:
             raise ValueError("GROQ_REASONING_EFFORT must be low, medium, or high")
         if (not isinstance(self.structured_output_mode, str)
-                or self.structured_output_mode not in {"strict", "compatibility"}):
-            raise ValueError("GROQ_STRUCTURED_OUTPUT_MODE must be strict or compatibility")
+                or self.structured_output_mode not in {"schema_aware", "strict", "compatibility"}):
+            raise ValueError("GROQ_STRUCTURED_OUTPUT_MODE must be schema_aware, strict, or compatibility")
         if (isinstance(self.timeout_seconds, bool) or not isinstance(self.timeout_seconds, (int, float))
                 or not math.isfinite(self.timeout_seconds) or self.timeout_seconds <= 0):
             raise ValueError("GROQ_TIMEOUT_SECONDS must be positive and finite")
@@ -74,7 +74,7 @@ class GroqConfig:
             temperature=float(os.environ.get("GROQ_TEMPERATURE", "0.2")),
             max_completion_tokens=int(os.environ.get("GROQ_MAX_COMPLETION_TOKENS", "4096")),
             reasoning_effort=os.environ.get("GROQ_REASONING_EFFORT", "low"),
-            structured_output_mode=os.environ.get("GROQ_STRUCTURED_OUTPUT_MODE", "strict"),
+            structured_output_mode=os.environ.get("GROQ_STRUCTURED_OUTPUT_MODE", "schema_aware"),
             timeout_seconds=float(os.environ.get("GROQ_TIMEOUT_SECONDS", "60")),
             max_retries=int(os.environ.get("GROQ_MAX_RETRIES", "2")),
             max_retry_delay_seconds=float(os.environ.get("GROQ_MAX_RETRY_DELAY_SECONDS", "2")),
@@ -105,11 +105,25 @@ def _retry_after_seconds(value: str | None) -> float | None:
     return max(0.0, seconds) if math.isfinite(seconds) else None
 
 
-def _adapt_schema(schema: dict[str, object], *, strict: bool) -> dict[str, object]:
+def _is_known_analysis_schema(schema: dict[str, object]) -> bool:
+    """Permit the regex omission only for an unchanged V2 analysis schema."""
+    if not isinstance(schema, dict):
+        return False
+    defs = schema.get("$defs")
+    if not isinstance(defs, dict) or set(defs) != {"SupportedResponse", "InsufficientResponse"}:
+        return False
+    from scholarlens.core.analysis import EXTRACTION_GROUPS, get_group_response_model
+
+    return any(schema == get_group_response_model(group).model_json_schema()
+               for group in EXTRACTION_GROUPS)
+
+
+def _adapt_schema(schema: dict[str, object], *, strict: bool,
+                  omit_known_analysis_pattern: bool = False) -> dict[str, object]:
     """Adapt only the discriminated unions and literal status values used by V2.
 
-    Compatibility mode explicitly omits the analysis regex; Pydantic still
-    enforces it after generation. Strict mode rejects it before network I/O.
+    The known analysis regex may be omitted from the provider copy without
+    changing strict object requirements or the original Pydantic validator.
     """
     if not isinstance(schema, dict) or schema.get("type") != "object":
         raise GroqGenerationError("unsupported_schema")
@@ -128,7 +142,8 @@ def _adapt_schema(schema: dict[str, object], *, strict: bool) -> dict[str, objec
             return node
         if (not path or path[-1] not in {"$defs", "properties"}) and not set(node) <= supported_keywords:
             raise GroqGenerationError("unsupported_schema")
-        if "pattern" in node and (strict or path != ("$defs", "SupportedResponse", "properties", "value")
+        if "pattern" in node and (not omit_known_analysis_pattern
+                                  or path != ("$defs", "SupportedResponse", "properties", "value")
                                   or not isinstance(node["pattern"], str)):
             raise GroqGenerationError("unsupported_schema")
         if "oneOf" in node:
@@ -163,7 +178,7 @@ def _adapt_schema(schema: dict[str, object], *, strict: bool) -> dict[str, objec
                     raise GroqGenerationError("unsupported_schema")
                 continue
             if key == "pattern":
-                continue  # Explicit compatibility mode only.
+                continue  # Only the recognized analysis-value regex.
             if key == "const":
                 result["enum"] = [adapt(value, path + (key,))]
             elif key == "oneOf":
@@ -225,7 +240,7 @@ class GroqClient:
     @property
     def cache_identity(self) -> str:
         """Separate generation settings while preserving model_id budget semantics."""
-        return (f"groq:{self.config.model}:temperature={self.config.temperature:g}"
+        return (f"groq:{self.config.model}:temperature={float(self.config.temperature).hex()}"
                 f":max_completion_tokens={self.config.max_completion_tokens}"
                 f":reasoning_effort={self.config.reasoning_effort}"
                 f":structured_output_mode={self.config.structured_output_mode}")
@@ -268,8 +283,14 @@ class GroqClient:
                 "tool_choice": "none",
             }
             if response_schema is not None:
-                strict = self.config.structured_output_mode == "strict"
-                adapted = _adapt_schema(response_schema, strict=strict)
+                mode = self.config.structured_output_mode
+                strict = mode != "compatibility"
+                omit_pattern = _is_known_analysis_schema(response_schema)
+                if mode == "strict":
+                    omit_pattern = False
+                adapted = _adapt_schema(
+                    response_schema, strict=strict, omit_known_analysis_pattern=omit_pattern,
+                )
                 payload["response_format"] = {"type": "json_schema", "json_schema": {
                     "name": "scholarlens_response", "strict": strict, "schema": adapted,
                 }}

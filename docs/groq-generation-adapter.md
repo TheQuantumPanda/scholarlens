@@ -13,7 +13,7 @@ The [Groq Chat API](https://console.groq.com/docs/api-reference) uses `POST http
 | `GROQ_TEMPERATURE` | `0.2` | Low variability; validated 0–2. |
 | `GROQ_MAX_COMPLETION_TOKENS` | `4096` | Output ceiling, including reasoning usage where applicable. This is not an input budget or guaranteed completion size. |
 | `GROQ_REASONING_EFFORT` | `low` | Conserves output allocation for evidence-based responses; supported values are low/medium/high. |
-| `GROQ_STRUCTURED_OUTPUT_MODE` | `strict` | `strict` or explicit `compatibility` mode; no automatic fallback. |
+| `GROQ_STRUCTURED_OUTPUT_MODE` | `schema_aware` | Default strict selection with a recognized analysis-only schema adaptation; `strict` and `compatibility` remain explicit options. No response-error fallback. |
 | `GROQ_TIMEOUT_SECONDS` | `60` | HTTPX per-request timeout, not an overall job deadline. |
 | `GROQ_MAX_RETRIES` | `2` | Additional attempts for transient failures. |
 | `GROQ_MAX_RETRY_DELAY_SECONDS` | `2` | Maximum individual wait. |
@@ -25,14 +25,17 @@ The 4096-token completion ceiling is a conservative starting allocation for the 
 
 The adapter deep-copies input schemas. It converts the existing analysis discriminated `oneOf` branches to `anyOf` only after checking distinct literal `status` values, converts `const` to a one-value `enum`, and drops the discriminator annotation. Required fields and nullability stay distinct. Nested `$defs`, `$ref`, arrays, unions, min/max constraints, and closed objects remain in the payload. Unrecognized `oneOf` shapes and invalid strict object requirements fail before HTTP. The original core schema is never changed.
 
-| Workflow schema | Strict mode | Explicit compatibility mode |
-| --- | --- | --- |
-| Three grouped paper-analysis schemas | Rejected locally: the supported-value regex `pattern` has no documented Groq structured-output support and V1's Groq payload removed it. | Sends best-effort `json_schema` with only that known regex omitted. Core Pydantic still enforces the original regex and all field/evidence rules. |
-| `CrossPaperResponse` | Structurally compatible offline: all fields required, objects closed, supported references, arrays and nullable unions. | Also representable; no relaxation needed. |
-| `VerificationResponse` | Structurally compatible offline, including batch bounds and strict decisions. | Also representable. |
-| `SynthesisResponse` | Structurally compatible offline, including classifications, contexts and evidence references. | Also representable. |
+| Request under default `schema_aware` policy | Provider mode and adaptation |
+| --- | --- |
+| No schema, ordinary grounded Q&A | Plain text; no `response_format`. |
+| Each of the three grouped paper-analysis schemas | Strict `json_schema` after omitting only `$defs.SupportedResponse.properties.value.pattern` from the provider copy. The unchanged Pydantic response model still rejects whitespace-only supported values. |
+| `CrossPaperResponse` | Strict `json_schema`; no regex omission. |
+| `VerificationResponse` | Strict `json_schema`; no regex omission. |
+| `SynthesisResponse` | Strict `json_schema`; no regex omission. |
 
-Strict mode is preferred for the latter three schemas. The provider docs explicitly show `$defs`/`$ref`, `anyOf`, arrays, and required closed objects, but do not establish that every numeric length/count keyword in these Pydantic schemas is accepted by the live endpoint. Mocked HTTP proves request construction only. A Phase 3C synthetic live probe must establish actual wire acceptance. No provider schema guarantee replaces Pydantic or research verification. Compatibility mode is selected at construction, never as a response-error fallback.
+The adapter recognizes an analysis schema only when it equals one of the three current Pydantic-generated group schemas. A changed or unknown schema with a regex fails before HTTP until its transformation is reviewed. After that narrow omission, all fields in the existing analysis schemas remain required and their objects remain closed, so the adapter can request strict mode under Groq's documented structural requirements. Explicit `strict` mode rejects the unadapted analysis regex; explicit `compatibility` mode requests best-effort output and may be used for diagnostics. Neither mode changes automatically after an HTTP error.
+
+The [Structured Outputs guide](https://console.groq.com/docs/structured-outputs) documents strict required/closed objects, `anyOf`, and `$defs`/`$ref`, but does not establish that every numeric length/count keyword in these Pydantic schemas is accepted by the live endpoint. Mocked HTTP proves construction and application validation only. Phase 3C must probe all three analysis groups, cross-paper answer, batched verification, and synthesis with synthetic evidence before claiming live compatibility. No provider schema guarantee replaces Pydantic or research verification.
 
 ## Failures, usage and cache identity
 
@@ -40,7 +43,7 @@ The adapter serializes calls on one instance, blocks redirects, and uses bounded
 
 A successful response must have the configured string model, exactly one assistant choice, `finish_reason: stop`, no refusal or tool call, and nonempty string content. Truncation, filtering, malformed envelopes, malformed usage, and unexpected finish reasons fail before the core sees content. `last_usage` records nonnegative prompt/completion/total counts when reported and preserves missing metrics as `None`; it resets before every call. It is informational, not authoritative billing, balance or concurrent per-user quota tracking.
 
-`model_id` remains the requested model string because historical prompt-budget functions serialize it as the model name. `cache_identity` additionally records model, temperature, completion ceiling, reasoning effort and structured-output mode. `PaperAnalysisCacheKey.generation_config_id` uses that identity when present, with a `model_id` fallback for existing fake providers. This is an in-memory cache distinction; persistence must carry the identity and invalidate prior analyses on configuration changes.
+`model_id` remains the requested model string because historical prompt-budget functions serialize it as the model name. `cache_identity` additionally records model, the temperature's exact finite float representation, completion ceiling, reasoning effort and structured-output policy. It excludes credentials and transport settings. `PaperAnalysisCacheKey.generation_config_id` uses that identity when present, with a `model_id` fallback for existing fake providers. This is an in-memory cache distinction; persistence must carry the identity and invalidate prior analyses on configuration changes.
 
 ## Offline reconciliation and opt-in live check
 
