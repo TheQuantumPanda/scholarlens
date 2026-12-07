@@ -72,6 +72,65 @@ def test_pacer_respects_reported_remaining_and_reset():
     asyncio.run(run())
 
 
+def test_malformed_reset_with_known_insufficient_headroom_fails_without_waiting():
+    async def run():
+        clock = FakeClock()
+        pacer = TokenPacer(now=clock.now, sleep=clock.sleep)
+        await pacer.observe_headers(httpx.Response(200, headers={
+            "x-ratelimit-limit-tokens": "8000",
+            "x-ratelimit-remaining-tokens": "1000",
+            "x-ratelimit-reset-tokens": "unknown",
+        }))
+        with pytest.raises(RuntimeError, match="insufficient token headroom.*invalid reset"):
+            await pacer.reserve([{"role": "user", "content": "synthetic"}], None, 2048)
+        assert clock.delays == []
+        assert pacer.reservations == []
+    asyncio.run(run())
+
+
+def test_malformed_remaining_header_fails_closed_without_waiting():
+    async def run():
+        clock = FakeClock()
+        pacer = TokenPacer(now=clock.now, sleep=clock.sleep)
+        await pacer.observe_headers(httpx.Response(200, headers={
+            "x-ratelimit-limit-tokens": "8000",
+            "x-ratelimit-remaining-tokens": "not-a-number",
+            "x-ratelimit-reset-tokens": "5s",
+        }))
+        with pytest.raises(RuntimeError, match="Malformed provider remaining-token"):
+            await pacer.reserve([{"role": "user", "content": "synthetic"}], None, 2048)
+        assert clock.delays == []
+        assert pacer.reservations == []
+    asyncio.run(run())
+
+
+def test_paced_client_does_not_dispatch_until_reported_headroom_resets():
+    async def run():
+        clock = FakeClock()
+        pacer = TokenPacer(now=clock.now, sleep=clock.sleep)
+        await pacer.observe_headers(httpx.Response(200, headers={
+            "x-ratelimit-limit-tokens": "8000",
+            "x-ratelimit-remaining-tokens": "1000",
+            "x-ratelimit-reset-tokens": "5s",
+        }))
+
+        class RecordingAdapter:
+            provider_id = "fake"
+            model_id = "fake"
+            last_usage = None
+
+            async def generate(self, messages, *, response_schema=None):
+                self.dispatched_at = clock.now()
+                return "synthetic response"
+
+        adapter = RecordingAdapter()
+        client = PacedClient(adapter, pacer)
+        await client.generate([{"role": "user", "content": "synthetic"}])
+        assert adapter.dispatched_at >= 6.0
+        assert clock.delays == [pytest.approx(6.0)]
+    asyncio.run(run())
+
+
 def test_pacer_uses_conservative_fallback_for_missing_headers_and_rejects_oversize():
     async def run():
         clock = FakeClock()

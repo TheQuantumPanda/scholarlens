@@ -62,10 +62,13 @@ class TokenPacer:
             current = self.now()
             self.reservations = [(at, tokens) for at, tokens in self.reservations
                                  if current - at < WINDOW_SECONDS]
+            limit_header = self.headers.get("x-ratelimit-limit-tokens")
             try:
-                provider_limit = int(self.headers.get("x-ratelimit-limit-tokens", ""))
+                provider_limit = int(limit_header) if limit_header is not None else ACCOUNT_TPM
             except ValueError:
-                provider_limit = ACCOUNT_TPM
+                raise RuntimeError("Malformed provider token-limit header; quota headroom unavailable") from None
+            if provider_limit <= 0:
+                raise RuntimeError("Invalid provider token-limit header; quota headroom unavailable")
             target = min(OPERATING_TPM, math.floor(provider_limit * 0.75)) if provider_limit > 0 else OPERATING_TPM
             if required > target:
                 raise RuntimeError("Probe request exceeds reported token-limit headroom")
@@ -75,16 +78,36 @@ class TokenPacer:
             header_wait = 0.0
             if self.header_time is not None:
                 reset = parse_reset_seconds(self.headers.get("x-ratelimit-reset-tokens"))
+                remaining_header = self.headers.get("x-ratelimit-remaining-tokens")
+                try:
+                    remaining = int(remaining_header) if remaining_header is not None else -1
+                except ValueError:
+                    raise RuntimeError("Malformed provider remaining-token header; quota headroom unavailable") from None
+                if remaining < 0:
+                    raise RuntimeError("Invalid provider remaining-token header; quota headroom unavailable")
                 if reset is not None and current >= self.header_time + reset:
                     self.headers = {}
                     self.header_time = None
                 else:
-                    try:
-                        remaining = int(self.headers.get("x-ratelimit-remaining-tokens", ""))
-                    except ValueError:
-                        remaining = -1
                     if remaining < required:
-                        header_wait = (self.header_time + reset - current + 1) if reset is not None else WINDOW_SECONDS
+                        if reset is None:
+                            raise RuntimeError(
+                                "Provider reports insufficient token headroom with an invalid reset duration"
+                            )
+                        header_wait = self.header_time + reset - current + 1
+            elif "x-ratelimit-remaining-tokens" in self.headers:
+                # A valid remaining count without a valid reset is still actionable:
+                # never dispatch when it explicitly says the request will not fit.
+                try:
+                    remaining = int(self.headers["x-ratelimit-remaining-tokens"])
+                except ValueError:
+                    raise RuntimeError("Malformed provider remaining-token header; quota headroom unavailable") from None
+                if remaining < 0:
+                    raise RuntimeError("Invalid provider remaining-token header; quota headroom unavailable")
+                if remaining < required:
+                    raise RuntimeError(
+                        "Provider reports insufficient token headroom and no reliable reset duration"
+                    )
             elif self.reservations and not self.has_seen_headers:
                 # No reliable provider headers: allow only one request per minute.
                 header_wait = self.reservations[-1][0] + WINDOW_SECONDS - current + 1

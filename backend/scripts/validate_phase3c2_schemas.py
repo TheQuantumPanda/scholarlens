@@ -159,6 +159,8 @@ class CountedClient:
 
 
 async def run_live() -> None:
+    if REPORT_PATH.exists() or REPORT_PATH.is_symlink():
+        raise RuntimeError("Phase 3C.2 report already exists; preserving prior results")
     config = replace(GroqConfig.from_env(), max_retries=0,
                      max_completion_tokens=COMPLETION_CEILING,
                      structured_output_mode="schema_aware")

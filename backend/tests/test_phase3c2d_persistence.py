@@ -6,12 +6,16 @@ import sys
 from pathlib import Path
 
 import pytest
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from scripts import diagnose_phase3c2d_synthesis as probe
 from scripts.diagnose_phase3c2d_synthesis import PersistingClient, replay_claims
 from scripts.phase3c2_fixture import pool
+from scripts import validate_phase3c2_schemas as original_probe
 from scholarlens.adapters.groq import GroqGenerationError
+from scholarlens.core.generation import GenerationError
 from scholarlens.core.synthesis import synthesize
 from scholarlens.core.verification import VerificationError
 
@@ -92,5 +96,66 @@ def test_replay_requires_existing_application_valid_synthesis(tmp_path):
         replay_claims(missing)
     malformed = tmp_path / "malformed.json"
     malformed.write_text(json.dumps({"synthesis_generation": {"response": "{}"}}), encoding="utf-8")
-    with pytest.raises(Exception):
+    with pytest.raises((ValueError, GenerationError)):
         replay_claims(malformed)
+
+
+def _saved_source(path):
+    path.write_text(json.dumps({"synthesis_generation": {"response": SYNTHESIS}}), encoding="utf-8")
+    return path
+
+
+def test_fresh_generation_refuses_existing_destination_without_provider_use(tmp_path, monkeypatch):
+    destination = tmp_path / "fresh.json"
+    original = b"historical fresh artifact bytes\x00"
+    destination.write_bytes(original)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("provider setup must not occur for an existing output")
+
+    monkeypatch.setattr(probe, "GroqClient", forbidden)
+    with pytest.raises(RuntimeError, match="already exists"):
+        asyncio.run(probe.run_fresh(destination))
+    assert destination.read_bytes() == original
+
+
+def test_replay_refuses_existing_destination_without_provider_use(tmp_path, monkeypatch):
+    source = _saved_source(tmp_path / "source.json")
+    destination = tmp_path / "replay.json"
+    original = b"historical replay artifact bytes\x00"
+    destination.write_bytes(original)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("provider setup must not occur for an existing output")
+
+    monkeypatch.setattr(probe, "GroqClient", forbidden)
+    with pytest.raises(RuntimeError, match="already exists"):
+        asyncio.run(probe.run_replay(source, destination))
+    assert destination.read_bytes() == original
+
+
+def test_replay_refuses_resolved_source_destination_alias(tmp_path, monkeypatch):
+    source = _saved_source(tmp_path / "source.json")
+    original = source.read_bytes()
+    alias = tmp_path / "nested" / ".." / "source.json"
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("provider setup must not occur for a replay source/destination collision")
+
+    monkeypatch.setattr(probe, "GroqClient", forbidden)
+    with pytest.raises(RuntimeError, match="source and destination"):
+        asyncio.run(probe.run_replay(source, alias))
+    assert source.read_bytes() == original
+
+
+def test_original_phase3c2_probe_refuses_existing_report_before_configuration(tmp_path, monkeypatch):
+    report = tmp_path / "phase3c2-live.json"
+    original = b"historical phase3c2 report\x00"
+    report.write_bytes(original)
+    monkeypatch.setattr(original_probe, "REPORT_PATH", report)
+    monkeypatch.setattr(original_probe, "GroqConfig", SimpleNamespace(
+        from_env=lambda: pytest.fail("configuration must not be read for an existing report")))
+
+    with pytest.raises(RuntimeError, match="report already exists"):
+        asyncio.run(original_probe.run_live())
+    assert report.read_bytes() == original

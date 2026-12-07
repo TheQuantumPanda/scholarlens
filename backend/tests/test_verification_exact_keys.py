@@ -59,7 +59,7 @@ def test_schema_requires_every_application_key_and_closes_all_objects():
         build_verification_response_schema(("same", "same"))
 
 
-def test_complete_keyed_decisions_preserve_statuses_and_canonical_evidence_groups():
+def test_complete_valid_unique_key_control_response_preserves_statuses_and_canonical_evidence_groups():
     client = FakeClient(complete_response())
     decisions = asyncio.run(verify_claims(claims(), client))
     assert list(decisions) == list(KEYS)
@@ -71,6 +71,33 @@ def test_complete_keyed_decisions_preserve_statuses_and_canonical_evidence_group
         "0:paper-a", "1:paper-a", "0:paper-b", "1:paper-b"]
     assert [paper["paper_id"] for paper in payload["papers"]] == ["paper-a", "paper-b"]
     assert schema["properties"]["results"]["required"] == list(KEYS)
+
+
+def test_complete_keyed_response_with_duplicate_claim_property_fails_closed():
+    decision = '{"status":"SUPPORTED","reason":"Evidence reviewed."}'
+    properties = [f"{json.dumps(key)}:{decision}" for key in KEYS]
+    properties.append(f"{json.dumps(KEYS[0])}:{decision}")
+    raw = '{"results":{' + ",".join(properties) + "}}"
+    with pytest.raises(VerificationError, match="Could not verify this answer"):
+        asyncio.run(verify_claims(claims(), FakeClient(raw)))
+
+
+def test_complete_keyed_response_with_duplicate_decision_property_fails_closed():
+    decision = '{"status":"SUPPORTED","reason":"Evidence reviewed.","status":"UNSUPPORTED"}'
+    ordinary = '{"status":"SUPPORTED","reason":"Evidence reviewed."}'
+    properties = [f"{json.dumps(key)}:{decision if key == KEYS[0] else ordinary}" for key in KEYS]
+    raw = '{"results":{' + ",".join(properties) + "}}"
+    with pytest.raises(VerificationError, match="Could not verify this answer"):
+        asyncio.run(verify_claims(claims(), FakeClient(raw)))
+
+
+def test_complete_legacy_list_with_duplicate_claim_decision_fails_closed():
+    results = [{"claim_key": key, "status": "SUPPORTED", "reason": "Evidence reviewed."}
+               for key in KEYS]
+    results.append({"claim_key": KEYS[0], "status": "UNSUPPORTED", "reason": "Conflicting duplicate."})
+    raw = json.dumps({"results": results})
+    with pytest.raises(VerificationError, match="Could not verify this answer"):
+        asyncio.run(verify_claims(claims(), FakeClient(raw)))
 
 
 @pytest.mark.parametrize("raw", [

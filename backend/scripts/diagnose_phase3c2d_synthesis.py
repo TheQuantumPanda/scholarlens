@@ -26,13 +26,27 @@ from scripts.validate_phase3c2_schemas import COMPLETION_CEILING, MAX_INPUT_BYTE
 from scripts.validate_phase3c2c_verification import ARTIFACTS
 
 
-OUTPUT = ARTIFACTS / "phase3c2d-qwen-fresh-synthesis-verification.json"
+FRESH_OUTPUT = ARTIFACTS / "phase3c2d-qwen-fresh-synthesis-verification.json"
+REPLAY_OUTPUT = ARTIFACTS / "phase3c2d-qwen-replay-verification.json"
 MAX_REQUESTS = 2
 
 
-def persist(report: dict, path: Path = OUTPUT) -> None:
+def persist(report: dict, path: Path = FRESH_OUTPUT) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(report, indent=2, ensure_ascii=False, default=str) + "\n", encoding="utf-8")
+
+
+def _destination_exists(path: Path) -> bool:
+    return path.exists() or path.is_symlink()
+
+
+def _paths_alias(source: Path, destination: Path) -> bool:
+    if source.resolve() == destination.resolve():
+        return True
+    try:
+        return source.exists() and destination.exists() and source.samefile(destination)
+    except OSError:
+        return False
 
 
 def _canonical_provenance(response: SynthesisResponse, evidence_pool) -> list[dict]:
@@ -125,8 +139,8 @@ def _base_report() -> dict:
     }
 
 
-async def run_fresh(path: Path = OUTPUT) -> Path:
-    if path.exists():
+async def run_fresh(path: Path = FRESH_OUTPUT) -> Path:
+    if _destination_exists(path):
         raise RuntimeError("Fresh-run artifact already exists; preserving prior results")
     report = _base_report()
     persist(report, path)
@@ -199,7 +213,11 @@ def replay_claims(path: Path, evidence_pool=None) -> tuple[ClaimVerification, ..
     return _claims(_validate(raw, evidence_pool), evidence_pool)
 
 
-async def run_replay(source: Path, path: Path = OUTPUT) -> Path:
+async def run_replay(source: Path, path: Path = REPLAY_OUTPUT) -> Path:
+    if _paths_alias(source, path):
+        raise RuntimeError("Replay source and destination must be different files")
+    if _destination_exists(path):
+        raise RuntimeError("Replay artifact already exists; preserving prior results")
     evidence_pool = pool(all_evidence=True)
     claims = replay_claims(source, evidence_pool)
     report = _base_report()
@@ -243,7 +261,8 @@ def cli() -> None:
                           "maximum_requests": MAX_REQUESTS, "max_retries": 0,
                           "completion_ceiling": COMPLETION_CEILING,
                           "aggregate_completion_allocation": 4096,
-                          "output_artifact": str(OUTPUT)}, indent=2))
+                          "fresh_output_artifact": str(FRESH_OUTPUT),
+                          "replay_output_artifact": str(REPLAY_OUTPUT)}, indent=2))
         return
     if not args.live:
         parser.error("--fresh and --replay require --live")
