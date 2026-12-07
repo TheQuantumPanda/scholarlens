@@ -1,6 +1,6 @@
 # ScholarLens V2
 
-Independent cloud-first successor to the ScholarLens V1 research prototype. Phase 2 core migration is complete through the offline evaluation foundation. Phase 3A added Jina text embeddings; Phase 3B adds Groq generation behind the existing async protocol. The core supports grounded question answering, structured paper analysis, comparison, cross-paper Q&A, verification, synthesis, and evidence resolution. Both adapters have been exercised with mocked HTTP. Live provider compatibility, research API routes, persistence, and authentication are not yet implemented or verified.
+Independent successor to the ScholarLens V1 research prototype. The framework-independent core supports grounded question answering, structured paper analysis, comparison, cross-paper Q&A, verification, synthesis, and evidence resolution. Jina and Groq adapters sit behind async protocols. Limited synthetic live checks established provider connectivity and selected schema/workflow behavior; they do not establish real-paper accuracy, production readiness, persistence, authentication, or API integration.
 
 ## Prerequisites
 
@@ -38,15 +38,15 @@ npm run build
 npm run dev
 ```
 
-Local `.env` files may be created from `.env.example` when later phases need provider services. No credentials are needed now. Vite build output and local environments are ignored by Git.
+A private, Git-ignored `.env` may supply provider credentials to separately authorized live probes. Offline tests and `/health` need none. Vite build output and local environments are ignored by Git.
 
-Jina adapter configuration uses `JINA_API_KEY` only when the concrete adapter is constructed. Defaults and retry settings are documented in [Jina adapter notes](docs/jina-embedding-adapter.md). The ordinary backend suite remains offline and credential-independent. An optional live compatibility probe is prepared but was **not run**:
+Jina adapter configuration uses `JINA_API_KEY` only when the concrete adapter is constructed. Defaults and retry settings are documented in [Jina adapter notes](docs/jina-embedding-adapter.md). The ordinary backend suite remains offline and credential-independent. The v5-text-small/512 text candidate is the default; v3 remains explicit. A limited synthetic live probe completed passage/query embeddings and a retrieval sanity check. This establishes connectivity and the observed request configuration only, not general retrieval quality:
 
 ```sh
 cd backend
 uv run --locked python scripts/smoke_jina_embeddings.py --help
-# After separate authorization and with JINA_API_KEY set in the process environment:
-uv run --locked python scripts/smoke_jina_embeddings.py --live
+# After separate authorization only; synthetic text and zero retries:
+uv run --locked --env-file ../.env python scripts/smoke_jina_embeddings.py --live
 ```
 
 Groq configuration uses `GROQ_API_KEY` only when `GroqClient` is constructed. Its default schema-aware policy keeps strict output for all current structured workflows, with one analysis-only provider-schema regex omission that core Pydantic still validates. See [Groq adapter notes](docs/groq-generation-adapter.md) for modes, settings, and live-compatibility limits. The offline payload comparison and help command need no credentials:
@@ -57,7 +57,13 @@ uv run --locked python scripts/reconcile_groq_payload.py
 uv run --locked python scripts/smoke_groq_generation.py --help
 ```
 
-The `--live` Groq smoke command in the adapter notes is reserved for a separately authorized Phase 3C check. Neither smoke test runs in the ordinary suite.
+The Groq connectivity probe is `uv run --locked --env-file ../.env python scripts/smoke_groq_generation.py --live` from `backend/`; it is opt-in and never runs in the ordinary suite. The product direction is under review; the prior cloud-first, multimodal-after-frontend sequence is superseded as the primary roadmap assumption. See [architecture](docs/architecture.md) and [decisions](docs/decisions.md); those documents list proposals, not implemented dependencies or features.
+
+### Phase 3C synthetic closeout
+
+Jina v5 connectivity and selected Groq schemas were exercised live with synthetic inputs. GPT-OSS 120B produced cross-paper responses rejected by unchanged per-paper evidence validation. Qwen 3.8 27B produced atomic cross-paper claims and passed the later exact-key verifier for the saved synthetic claims; an earlier verifier response omitted required keys and correctly failed closed. Explicit supported, unsupported, and insufficient-evidence decisions passed. The live synthesis verification attempt in the 2c artifact was rejected, but that record lacks the HTTP status and exact provider cause. A later fresh Qwen synthesis and dependent verification both passed application validation: indoor consensus and outdoor shade/direct-sunlight contextual difference, with four individual claims supported. Its generated context note overstates other differences (dataset, metric, task, baseline, method/version, scope), which the current pipeline does not semantically verify. Offline fake-provider abstention tests confirm zero calls for pre-generation insufficiency; the planned live abstention check was not reached. These synthetic observations do not establish real-paper accuracy or broad model superiority. See the [Phase 3 handoff](docs/phase3-handoff.md) and the linked checkpoint records above.
+
+Real-paper integration and preliminary evaluation (previously labeled Phase 3C.3 and 3C.4) remain incomplete and need rebaselining against the revised local-first product direction. The ordinary backend suite remains offline and credential-independent.
 
 ## Project layout
 

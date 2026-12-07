@@ -1,0 +1,37 @@
+{
+  "aspects": [
+    {
+      "aspect": "Calibration findings in Cedar and Dune trials",
+      "sides": [
+        {
+          "paper_id": "P1",
+          "claim": "Indoor Cedar trials showed error reduction from 8 mm before calibration to 5 mm after; outdoor Dune trials (shade) had 7 mm error after calibration.",
+          "evidence": [
+            {
+              "evidence_id": "E1",
+              "anchor": "mean position error was 8 mm before calibration and 5 mm after calibration"
+            },
+            {
+              "evidence_id": "E1",
+              "anchor": "mean position error after calibration was 7 mm"
+            }
+          ]
+        },
+        {
+          "paper_id": "P2",
+          "claim": "Indoor Cedar trials showed error reduction from 8 mm before calibration to 5 mm after; outdoor Dune trials (direct sunlight) had 11 mm error after calibration.",
+          "evidence": [
+            {
+              "evidence_id": "E2",
+              "anchor": "mean position error was 8 mm before calibration and 5 mm after calibration"
+            },
+            {
+              "evidence_id": "E2",
+              "anchor": "mean position error after calibration was 11 mm"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

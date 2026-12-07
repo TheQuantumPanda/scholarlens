@@ -16,6 +16,8 @@ import httpx
 
 
 ENDPOINT = "https://api.jina.ai/v1/embeddings"
+V5_TEXT_SMALL = "jina-embeddings-v5-text-small"
+V5_TEXT_SMALL_DIMENSIONS = frozenset({32, 64, 128, 256, 512, 1024})
 
 
 class JinaEmbeddingError(Exception):
@@ -29,7 +31,7 @@ class JinaEmbeddingError(Exception):
 @dataclass(frozen=True)
 class JinaEmbeddingConfig:
     api_key: str = field(repr=False)
-    model: str = "jina-embeddings-v3"
+    model: str = V5_TEXT_SMALL
     dimensions: int = 512
     batch_size: int = 32
     timeout_seconds: float = 30.0
@@ -45,6 +47,8 @@ class JinaEmbeddingConfig:
             raise ValueError("JINA_EMBEDDING_MODEL must be a valid model identifier")
         if not isinstance(self.dimensions, int) or isinstance(self.dimensions, bool) or not 1 <= self.dimensions <= 1024:
             raise ValueError("JINA_EMBEDDING_DIMENSIONS must be between 1 and 1024")
+        if self.model == V5_TEXT_SMALL and self.dimensions not in V5_TEXT_SMALL_DIMENSIONS:
+            raise ValueError("JINA_EMBEDDING_DIMENSIONS is unsupported for v5-text-small")
         if not isinstance(self.batch_size, int) or isinstance(self.batch_size, bool) or self.batch_size < 1:
             raise ValueError("JINA_EMBEDDING_BATCH_SIZE must be positive")
         if isinstance(self.timeout_seconds, bool) or not isinstance(self.timeout_seconds, (int, float)) or not math.isfinite(self.timeout_seconds) or self.timeout_seconds <= 0:
@@ -59,7 +63,7 @@ class JinaEmbeddingConfig:
     def from_env(cls) -> JinaEmbeddingConfig:
         return cls(
             api_key=os.environ.get("JINA_API_KEY", ""),
-            model=os.environ.get("JINA_EMBEDDING_MODEL", "jina-embeddings-v3"),
+            model=os.environ.get("JINA_EMBEDDING_MODEL", V5_TEXT_SMALL),
             dimensions=int(os.environ.get("JINA_EMBEDDING_DIMENSIONS", "512")),
             batch_size=int(os.environ.get("JINA_EMBEDDING_BATCH_SIZE", "32")),
             timeout_seconds=float(os.environ.get("JINA_EMBEDDING_TIMEOUT_SECONDS", "30")),
@@ -131,7 +135,8 @@ class JinaEmbedder:
     @property
     def model_id(self) -> str:
         """Compatibility identity for current core and future stored vectors."""
-        return f"jina:{self.config.model}:dim={self.config.dimensions}:float:normalized:truncate=false:late_chunking=false"
+        identity = f"jina:{self.config.model}:dim={self.config.dimensions}:float:normalized:truncate=false"
+        return identity if self.config.model == V5_TEXT_SMALL else f"{identity}:late_chunking=false"
 
     @property
     def dimensions(self) -> int:
@@ -194,9 +199,11 @@ class JinaEmbedder:
         body = {
             "model": self.config.model, "dimensions": self.config.dimensions,
             "embedding_type": "float", "normalized": True,
-            "truncate": False, "late_chunking": False,
+            "truncate": False,
             "task": task, "input": list(inputs),
         }
+        if self.config.model != V5_TEXT_SMALL:
+            body["late_chunking"] = False
         total_delay = 0.0
         for attempt in range(self.config.max_retries + 1):
             try:

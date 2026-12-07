@@ -255,6 +255,36 @@ def test_permanent_failures_are_not_retried_or_leaked(status, category):
     assert calls == 1
 
 
+def test_rejection_diagnostics_keep_only_sanitized_metadata():
+    def handle(_request):
+        return httpx.Response(400, headers={
+            "x-request-id": "req-synthetic-1",
+            "x-ratelimit-limit-tokens": "8000",
+            "x-ratelimit-remaining-tokens": "5000",
+            "x-ratelimit-reset-tokens": "12s",
+            "Authorization": f"Bearer {KEY}",
+        }, json={"error": {"message": f"Schema contains PRIVATE passage and {KEY}",
+                           "type": "invalid_request_error", "code": "json_schema_error"}})
+
+    async def operation(adapter):
+        with pytest.raises(GroqGenerationError) as caught:
+            await adapter.generate(MESSAGES, response_schema=SIMPLE_SCHEMA)
+        error = caught.value
+        assert error.category == "request_rejected"
+        assert error.diagnostics == {
+            "http_status": 400, "request_id": "req-synthetic-1",
+            "rate_headers": {"x-ratelimit-limit-tokens": "8000",
+                              "x-ratelimit-remaining-tokens": "5000",
+                              "x-ratelimit-reset-tokens": "12s"},
+            "provider_type": "invalid_request_error", "provider_code": "json_schema_error",
+        }
+        assert KEY not in repr(error.diagnostics)
+        assert "PRIVATE" not in repr(error.diagnostics)
+        assert "message" not in repr(error.diagnostics)
+
+    run_with(handle, operation, cfg(max_retries=0))
+
+
 @pytest.mark.parametrize("status,header,delay", [(429, "0.5", 0.5), (503, "0.75", .75),
     (503, "invalid", .25)])
 def test_retry_after_and_fallback(status, header, delay):

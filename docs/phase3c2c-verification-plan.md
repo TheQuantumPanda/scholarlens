@@ -1,0 +1,37 @@
+# Phase 3C.2c verification completeness checkpoint
+
+No Phase 3C.2c live request has been made. The [Phase 3C.2b Qwen artifact](../artifacts/phase3c2b-qwen-cross_paper-technical_approach-evaluation_outcomes.json) remains unchanged and Git-ignored. The exact incomplete 158-byte verification content and the valid generated cross-paper content were copied into synthetic regression fixtures under `backend/tests/fixtures/`. The proposed new artifact is `artifacts/phase3c2c-qwen-saved_cross_verification-explicit_verification-synthesis-abstention.json`; the script refuses to overwrite an existing artifact.
+
+## Diagnosis
+
+The saved cross-paper JSON contained two atomic aspects and passed the core's alias, paper, evidence-ID, and exact-anchor checks. Reconstructing the follow-up from that saved response and the canonical synthetic corpus produces four application-owned keys: `0:synthetic-cedar-a`, `0:synthetic-cedar-b`, `1:synthetic-cedar-a`, and `1:synthetic-cedar-b`. Their source passages are grouped under the two canonical paper IDs, with E1 resolving to Paper A's page-2 chunk and E2 to Paper B's page-2 chunk. The existing prompt explicitly requested one decision per key. The previous provider-facing `VerificationResponse` schema allowed a `results` array of **1–15** items, however, so a one-result response was schema-valid. The saved response passed Pydantic and contained only the first key. The unchanged completeness check rejected it, and no answer was verified. The adapter accepted the response with `finish_reason: stop`; there is no observed truncation. The artifact did not retain the outgoing request body, so the exact wire bytes cannot be independently replayed, but the deterministic core construction includes all four keys and passages. Why Qwen chose one item is unproven; the permissive array structure was an enabling cause.
+
+## Structural correction
+
+`build_verification_response_schema` now constructs a request-specific, closed `results` object with every claim key as a **required property**. Each value is a closed object requiring `status` (the three existing enum values) and `reason` (string). The provider cannot satisfy this schema with only one of four keys if constrained decoding honors it. The core maps the keyed response into the existing `VerificationResponse`/`VerificationDecision` contract and retains its exact-key, duplicate, strict status, reason, evidence, and fail-closed checks. Duplicate raw JSON properties are rejected before parsing can collapse them. The exact saved incomplete Qwen list remains rejected. The old list representation remains accepted for legacy provider responses and offline fakes only when its complete set passes the same application validators; there is no network retry or output-mode fallback. No public research result shape changed.
+
+Groq's [Structured Outputs documentation](https://console.groq.com/docs/structured-outputs) lists Qwen 3.8 27B and GPT-OSS 120B in its strict-mode table and specifies required fields plus `additionalProperties: false` for all objects. Its later comparison text still lists only GPT-OSS models. The new schema meets the documented structural rules and the existing Groq adapter accepts it offline for both model configurations. **Live acceptance of this particular dynamic-key schema remains unverified** for either model. If the endpoint rejects it, review smaller batches or independent claim verification as explicit alternatives; neither is silently selected in this checkpoint. Groq schema compliance does not establish semantic claim correctness; the unchanged verifier still evaluates support, qualification, and insufficient evidence.
+
+The verifier instruction segment grew from **269 to 347 UTF-8 bytes** (+78) to describe the keyed `results` object. For the four saved claims, the original schema was **727 JSON bytes** and the new request-specific schema is **1,262** (+535). The reconstructed full message plus original-schema payload grew from **3,516 to 4,129 bytes** (+613); the probe heuristic grew from **1,428 to 1,633 estimated input tokens**. The explicit two-claim schema is **722 bytes**, slightly smaller than the old generic schema. These byte and heuristic figures are not Groq token counts. Existing research prompt budgets, evidence budgets, fixture expectations, generation settings, and completion ceilings are unchanged.
+
+## Quota investigation
+
+The four Phase 3C.2b requests had conservative input reservations of **1,886, 1,428, 1,972, and 2,255** tokens, versus Groq-reported prompt usage of **827, 690, 609, and 720**. Their aggregate ratio is **7,541 / 2,846 = 2.65**; individual ratios range about **2.07–3.24**. The estimator uses `ceil((message + original schema UTF-8 bytes)/3) + 256`, including the complete serialized schema. Provider prompt accounting may treat schema framing differently, and provider usage is not guaranteed to equal rate-limit accounting. The observed Qwen rate-limit header changes also differed from returned total usage. Four requests spanning different schema types are insufficient to establish one safe conversion ratio for Qwen, let alone GPT-OSS. Therefore this checkpoint **does not reduce the pre-dispatch estimate**. Future calibration should collect per-model, per-workflow message bytes, schema bytes, provider prompt usage, token-limit header deltas, and reset timing over more synthetic runs before choosing a conservative upper bound. The 8,000 TPM account constraint, 6,000 TPM target, sequential dispatch, full completion reservation, header-aware checks, 61-second no-header fallback, zero retries, and stop-on-429 behavior remain in place. Production-wide scheduling remains Phase 5 work.
+
+## Proposed opt-in validation
+
+From `backend/`, the offline plan command is:
+
+```sh
+uv run --locked python -m scripts.validate_phase3c2c_verification --plan
+```
+
+The separately authorized live command would be:
+
+```sh
+uv run --locked --env-file ../.env python -m scripts.validate_phase3c2c_verification --live
+```
+
+The probes are individually selectable with repeated `--probe` flags: `saved_cross_verification`, `explicit_verification`, `synthesis`, and `abstention`. The first reconstructs four canonical claims from the saved generated response and makes **one verifier request**, with no cross-paper regeneration. The second makes **one** verifier request for the two cited explicit-fixture claims; its third, uncited claim is decided locally. Synthesis makes **at most two** requests, including dependent verification; abstention makes **zero**. Maximum combined allocation: **four sequential Qwen requests**, **2,048 completion tokens each**, **8,192 aggregate**, **zero retries**, and the existing **12,000-byte** per-request message-plus-original-schema guard. No Jina request is made.
+
+Measured initial message/schema byte pairs are **2,867/1,262** for saved-cross verification, **2,102/722** for explicit verification, and **3,928/1,777** for synthesis. The illustrative synthesis-verifier proxy is **3,849/1,166**; actual follow-up claims are measured and guarded before dispatch. The corresponding conservative input-plus-completion reservations are **3,681**, **3,246**, **4,206**, and **3,976** tokens. These are local byte-based estimates, not provider token counts. Any provider error or HTTP 429 stops later requests and preserves partial results. An application validation failure is recorded without promoting a claim and does not require regenerating successful cross-paper content. No live request is authorized by this document.

@@ -100,7 +100,8 @@ _METHODOLOGY = FieldDefinition(
     "How was this study conducted? Research design, procedures, data collection, "
     "analysis techniques, experimental setup and implementation of the approach.",
     "Describe how the authors conducted this study, using only procedures or "
-    "approaches established by the passages. Distinguish this study from cited prior work.",
+    "approaches established by the passages. Preserve stated experimental conditions "
+    "that materially affect interpretation. Distinguish this study from cited prior work.",
 )
 
 _DATASET = FieldDefinition(
@@ -108,7 +109,7 @@ _DATASET = FieldDefinition(
     "What data was used in this study? Dataset names, sources, types, sizes, "
     "composition, collection methods, splits, or relevant characteristics.",
     "Describe the data used by the study, including source, type, size, or "
-    "relevant characteristics when supported by the passages. "
+    "relevant characteristics and material experimental conditions when supported by the passages. "
     "Do not claim a dataset when the evidence does not establish one.",
 )
 
@@ -135,7 +136,8 @@ _KEY_RESULTS = FieldDefinition(
     "performance comparisons, quantitative results and observed effects.",
     "Summarize the main findings established by the passages. Preserve any reported "
     "numbers, units and comparison conditions accurately. Do not treat aims, expected "
-    "outcomes or results of cited prior work as this paper's findings.",
+    "outcomes or results of cited prior work as this paper's findings. Preserve stated "
+    "settings and applicability limits when they materially qualify a result.",
 )
 
 _LIMITATIONS = FieldDefinition(
@@ -264,6 +266,11 @@ def _build_group_instructions(group: ExtractionGroup) -> str:
     field_names = ", ".join(field.name for field in group.fields)
     field_count = len(group.fields)
     count_word = {1: "one", 2: "two", 3: "three", 4: "four"}[field_count]
+    context_instruction = (
+        "Keep stated conditions that materially limit a method, dataset, result or\n"
+        "applicability. Omit incidental details; do not infer absent conditions.\n"
+        if group.name in {"technical_approach", "evaluation_outcomes"} else ""
+    )
     return (
         f"Extract {count_word} fields of an individual research paper\n"
         "in a single response. Use only the supplied shared evidence pool.\n"
@@ -281,6 +288,7 @@ def _build_group_instructions(group: ExtractionGroup) -> str:
         "Evaluate each field independently. One field may be SUPPORTED while another\n"
         "is INSUFFICIENT_EVIDENCE. Evidence cited for a field must actually support\n"
         "that field — do not cite an ID merely because it appears in the shared pool.\n"
+        f"{context_instruction}"
         "\n"
         "Exactly one of these two forms is valid for each field:\n"
         "\n"

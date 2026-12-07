@@ -4,15 +4,15 @@
 
 ## Documented contract and provisional configuration
 
-The [Groq Chat API](https://console.groq.com/docs/api-reference) uses `POST https://api.groq.com/openai/v1/chat/completions`, bearer auth, ordered messages, `max_completion_tokens`, and `response_format`. Its [model list](https://console.groq.com/docs/models) currently lists `openai/gpt-oss-120b` and `openai/gpt-oss-20b`; the [Structured Outputs guide](https://console.groq.com/docs/structured-outputs) lists both for strict mode. The [reasoning guide](https://console.groq.com/docs/reasoning) documents `low`, `medium`, and `high` reasoning effort for these models. These are the only accepted models in this adapter until other model parameter support is reviewed. The [deprecations page](https://console.groq.com/docs/deprecations) should be checked before changing the default. Account access, free-tier capacity, live schema acceptance, and quality are unverified.
+The [Groq Chat API](https://console.groq.com/docs/api-reference) uses `POST https://api.groq.com/openai/v1/chat/completions`, bearer auth, ordered messages, `max_completion_tokens`, and `response_format`. The adapter accepts the two GPT-OSS models and, for explicit Phase 3C.2b comparison only, `qwen/qwen3.8-27b`. GPT-OSS remains the default. See the [Qwen comparison record](phase3c2b-qwen-plan.md) for current official model documentation, its inconsistent strict-mode statements, model-specific reasoning parameters, quota assumptions, and observed limited live behavior.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `GROQ_API_KEY` | empty | Required only at adapter construction; never logged. |
-| `GROQ_MODEL` | `openai/gpt-oss-120b` | Provisional candidate; `openai/gpt-oss-20b` is the configured alternative. |
+| `GROQ_MODEL` | `openai/gpt-oss-120b` | Default; GPT-OSS 20B and Qwen 3.8 27B are explicit alternatives. |
 | `GROQ_TEMPERATURE` | `0.2` | Low variability; validated 0–2. |
 | `GROQ_MAX_COMPLETION_TOKENS` | `4096` | Output ceiling, including reasoning usage where applicable. This is not an input budget or guaranteed completion size. |
-| `GROQ_REASONING_EFFORT` | `low` | Conserves output allocation for evidence-based responses; supported values are low/medium/high. |
+| `GROQ_REASONING_EFFORT` | `low` | GPT-OSS accepts low/medium/high; Qwen also accepts none/default. The Qwen comparison explicitly uses none, matching V1. |
 | `GROQ_STRUCTURED_OUTPUT_MODE` | `schema_aware` | Default strict selection with a recognized analysis-only schema adaptation; `strict` and `compatibility` remain explicit options. No response-error fallback. |
 | `GROQ_TIMEOUT_SECONDS` | `60` | HTTPX per-request timeout, not an overall job deadline. |
 | `GROQ_MAX_RETRIES` | `2` | Additional attempts for transient failures. |
@@ -20,6 +20,8 @@ The [Groq Chat API](https://console.groq.com/docs/api-reference) uses `POST http
 | `GROQ_MAX_TOTAL_RETRY_DELAY_SECONDS` | `4` | Maximum cumulative wait within one call. |
 
 The 4096-token completion ceiling is a conservative starting allocation for the existing three-group analysis, cross-paper response, verification batch, and up-to-three-finding synthesis. It does **not** establish a safe context fit or free-tier allowance; the current prompt estimators remain heuristic. The adapter sends no tools, uses `tool_choice: none`, disables streaming, and excludes reasoning from the returned response. Source passages are sent to Groq as provided by the core; future user flows must disclose that external processing and enforce ownership/deletion rules.
+
+For Qwen, the adapter sends `reasoning_format: hidden` instead of GPT-OSS's `include_reasoning: false`. It still returns only final assistant content and validates the same response envelope. The cache identity includes the exact model and reasoning effort; no Qwen output can share a GPT-OSS analysis cache entry. Synthetic live probes accepted cross-paper, exact-key verification, analysis-group, and synthesis schemas. Qwen's initial list-shaped verifier omitted required keys and failed application validation; the later exact-key schema requests passed their synthetic checks. A separate synthesis passed generation validation and all four individual claim decisions, while its context note over-listed differences not established by the fixture. These observations establish neither real-paper semantic accuracy nor broad model superiority. GPT-OSS 120B remains the configured default pending model selection.
 
 ## Structured schemas
 
@@ -35,7 +37,7 @@ The adapter deep-copies input schemas. It converts the existing analysis discrim
 
 The adapter recognizes an analysis schema only when it equals one of the three current Pydantic-generated group schemas. A changed or unknown schema with a regex fails before HTTP until its transformation is reviewed. After that narrow omission, all fields in the existing analysis schemas remain required and their objects remain closed, so the adapter can request strict mode under Groq's documented structural requirements. Explicit `strict` mode rejects the unadapted analysis regex; explicit `compatibility` mode requests best-effort output and may be used for diagnostics. Neither mode changes automatically after an HTTP error.
 
-The [Structured Outputs guide](https://console.groq.com/docs/structured-outputs) documents strict required/closed objects, `anyOf`, and `$defs`/`$ref`, but does not establish that every numeric length/count keyword in these Pydantic schemas is accepted by the live endpoint. Mocked HTTP proves construction and application validation only. Phase 3C must probe all three analysis groups, cross-paper answer, batched verification, and synthesis with synthetic evidence before claiming live compatibility. No provider schema guarantee replaces Pydantic or research verification.
+The [Structured Outputs guide](https://console.groq.com/docs/structured-outputs) documents strict required/closed objects, `anyOf`, and `$defs`/`$ref`, but does not establish that every numeric length/count keyword in these Pydantic schemas is accepted by the live endpoint. Selected synthetic probes accepted all three grouped-analysis schemas, cross-paper, exact-key verification, and synthesis schemas for Qwen; GPT-OSS probes accepted selected analysis, cross-paper, and verification schemas. This is limited configuration-specific compatibility evidence, not universal schema support. No provider schema guarantee replaces Pydantic or research verification.
 
 ## Failures, usage and cache identity
 
@@ -61,7 +63,7 @@ The reconciliation script uses only synthetic passages and HTTPX MockTransport. 
 
 ```sh
 cd backend
-uv run --locked python scripts/smoke_groq_generation.py --live
+uv run --locked --env-file ../.env python scripts/smoke_groq_generation.py --live
 ```
 
-It makes three small requests with synthetic text: ordinary text, a small strict schema, and the existing verification schema. It validates returned content and prints usage metadata, if any. It does not measure academic accuracy or free-tier sustainability.
+The Phase 3C.1 preparation makes three small requests with synthetic text and zero retries: ordinary text, a small strict schema, and the existing verification schema. It validates returned content and prints latency and usage metadata, if any. Its 512-token completion ceiling is a smoke-only override; production defaults are unchanged. It does not measure academic accuracy or free-tier sustainability.
