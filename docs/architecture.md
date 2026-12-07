@@ -1,8 +1,8 @@
 # Architecture
 
-## Current implementation (through Phase 3B)
+## Current implementation and Phase 3C synthetic checks
 
-V2 is a standalone monorepo. `backend/src/scholarlens/` is a single installable Python package exposing a FastAPI `/health` endpoint. Its `core/` subpackage has V1-preserving domain and ingestion logic, deterministic filtering and budgeting, grounded prompt helpers, async provider Protocols, structured paper analysis, deterministic comparison, cross-paper Q&A, claim verification, synthesis, and evidence resolution. These workflows run with injected providers but are not exposed through the API. `frontend/` remains a minimal React, TypeScript, and Vite shell. Jina and Groq adapters exist, but no provider or database is connected to the API.
+V2 is a standalone monorepo. `backend/src/scholarlens/` is a single installable Python package exposing a FastAPI `/health` endpoint. Its `core/` subpackage has V1-preserving domain and ingestion logic, deterministic filtering and budgeting, grounded prompt helpers, async provider Protocols, structured paper analysis, deterministic comparison, cross-paper Q&A, claim verification, synthesis, and evidence resolution. These workflows run with injected providers but are not exposed through the API. `frontend/` remains a minimal React, TypeScript, and Vite shell. Jina and Groq adapters have passed mocked tests and limited synthetic live checks, but neither provider nor a database is connected to the API.
 
 ### Phase 3B generation boundary
 
@@ -10,7 +10,7 @@ V2 is a standalone monorepo. `backend/src/scholarlens/` is a single installable 
 
 ### Phase 3A embedding boundary
 
-`adapters/jina.py` implements the existing `Embedder` Protocol with async HTTPX. Passage and query tasks are separate; sequential batches preserve input order through response indices. Its compatibility `model_id` encodes Jina, exact model, dimensions, float format, normalization, and no truncation/late chunking. The current core compares this identity with a retriever's `embedding_model_id` before reusing query vectors. A real retriever and persistence layer must store and enforce the same identity and dimension before cosine search. Mocked adapter tests and an offline two-paper analysis exercise this boundary; no live provider, pgvector, or authentication exists. See [adapter details](jina-embedding-adapter.md).
+`adapters/jina.py` implements the existing `Embedder` Protocol with async HTTPX. Its default text candidate is v5-text-small at 512 dimensions; v3 remains explicitly supported. Passage and query tasks are separate; sequential batches preserve input order through response indices. Its compatibility `model_id` encodes Jina, exact model, dimensions, float format, normalization, no truncation, and the v3-only no-late-chunking field. The current core compares this identity with a retriever's `embedding_model_id` before reusing query vectors. A limited synthetic live check observed normalized 512-dimensional vectors and a relevant-over-unrelated sanity ranking; it is not retrieval-quality evidence. A real retriever and persistence layer must store and enforce the same identity and dimension before cosine search; switching v3 to v5 requires re-embedding and a separate index. See [adapter details](jina-embedding-adapter.md).
 
 ### Phase 2E offline evaluation and question answering
 
@@ -26,6 +26,8 @@ Cross-paper retrieval embeds a question once, reuses that query vector across se
 
 Cross-paper results retain structured response and verification decisions beside V1-compatible Markdown text. The Markdown renderer is a compatibility and regression helper, not an API or frontend surface; the future UI must render from validated structured results and application-owned evidence. A malformed or incomplete verifier response raises a generic error, and no verified answer is returned. Unsupported Q&A claims are withheld from the answer yet remain inspectable with status and original passages in evidence views. Synthesis retains V1's conservative post-verification downgrades. The RAG-specific local scope heuristics remain in `verification.py` for benchmark regression compatibility; broader-domain evaluation is required before changing them.
 
+Phase 3C.2c verification requests use a closed, request-specific strict schema with every application-owned claim key required. The core maps a complete keyed response back into the existing decision contract and retains its own exact-key and fail-closed checks. Live Qwen requests accepted this schema for the saved four-claim cross-paper response and for the explicit verification fixture; all expected decisions passed. An earlier incomplete response remains rejected by offline regression. Synthesis verification in that run was provider-rejected without retained HTTP status or provider cause. A separate fresh synthesis plus dependent verification later passed on the synthetic corpus, but its context note over-listed differences. These checks do not semantically validate context relationships or establish real-paper performance.
+
 The V1 cross-paper and synthesis budget envelope remains distinct from grouped paper analysis: both serialize the two historical provider payload shapes, charge the larger whole payload at 6 UTF-8 bytes/token with 1.60 headroom, and keep their separate response schemas and validation rules. The deterministic payload shapes are isolated in `scholarlens/compat_payload.py`; this module contains no transport or credentials. Revalidate accounting against real adapters before replacing it.
 
 ### Phase 2C workflow boundary
@@ -40,14 +42,25 @@ Pure evidence selection, prompt assembly, Pydantic parsing, citation resolution,
 
 `assign_evidence_ids`, `format_evidence`, and `build_messages` are synchronous and preserve V1 evidence ordering and JSON separation of untrusted text. The model-specific `/no_think` directive was removed from core system instructions. The V1 `GenerationResult` and `GenerationError` shapes remain available; Phase 2C and 2D added workflow orchestration above these contracts.
 
-## Agreed target architecture (planned)
+## Previously proposed cloud-first target (superseded as primary direction)
+
+The following cloud deployment and infrastructure choices record an earlier plan. They are not implemented, and they are no longer the primary product assumptions. Do not remove the existing adapters or create infrastructure as part of this documentation update.
 
 - Browser: React, TypeScript, Vite, Tailwind CSS, and shadcn/ui; interactive side-by-side comparison matrix, document management, research history, and provenance-preserving Markdown/JSON/CSV exports. Tailwind and shadcn/ui are deferred to the dedicated frontend phase.
 - API: Python 3.11, FastAPI, Pydantic, HTTPX, and uv in one modular-monolith package. HTTPX and Pydantic are direct production dependencies. Research logic remains framework-independent, with small provider protocols and adapters.
 - Data: Supabase PostgreSQL with pgvector, authentication, and private document storage. Every workspace, paper, job, result, and export will be scoped to an authenticated owner. No schema exists yet.
 - Processing: PostgreSQL-backed background jobs with frontend polling initially. Jina AI API supplies embeddings; Groq API supplies initial LLM inference. Provider credentials stay server-side.
 - Retrieval: exact cosine-distance vector retrieval initially. Topic relevance ranking follows functional parity. Hybrid retrieval and verification changes require evaluation evidence.
+- Future research direction, after frontend and downloads/exports: consider multimodal PDF, figure and flowchart embeddings, visual reasoning, v5-omni-small, and possible LangGraph orchestration. None is implemented; no text-vector compatibility with omni is assumed.
 - Hosting: Vercel frontend and Render backend, targeting zero-cost operation within then-current free-tier limits. Actual limits, sleeping behavior, quotas, and data retention need verification before deployment.
+
+## Current product direction under review (not implemented)
+
+The primary product direction is local-first: users retain local control of documents, derived data, and workspace storage; document understanding and multimodal embeddings/retrieval run locally; Groq is used only for explicitly authorized selected evidence; and no local generative LLM is required. The intended user experience is an installable cross-platform desktop application. Existing FastAPI, React, research-core contracts, provider ports, Groq adapter, and evaluation tooling should be preserved. The Jina cloud adapter may remain available but inactive in the primary local path. Earlier Supabase, Vercel, and Render assumptions are superseded for the primary product; no existing infrastructure is provisioned or removed here.
+
+Candidates awaiting benchmark and user/advisor approval are Docling alongside the existing PyMuPDF extraction; Qwen3-VL-Embedding-2B at standard precision and a supported quantized version; comparison against BGE-small plus SigLIP 2; local ChromaDB with SQLite and filesystem-backed source documents; and Tauri 2 with a managed Python backend. These are proposals only: they are not dependencies, selected final architecture, or implemented features.
+
+The working workload target remains at most five PDFs, desirable end-to-end analysis in 7–8 minutes, and under ten minutes under normal conditions. These are targets to measure, not guarantees, and must be rebaselined for local multimodal processing. Preserve original provenance, quota-aware external requests, and resumable intermediate state in future design work.
 
 ## Research contracts to preserve during migration
 
@@ -60,6 +73,7 @@ Application-owned paper ID, filename, page, chunk ID, and verbatim source passag
 - Exact vector search may be costly at scale; benchmark on realistic document counts before changing retrieval. Embedding model and vector dimensions must be chosen together, then recorded in migrations.
 - The small V1 diagnostic showed retrieval misses and imperfect model verification; citations alone do not prove factual support. Preserve raw passage inspection and measure V2 quality before claiming improvement.
 - Cloud free tiers and external provider quotas can change. Job durability, retry semantics, document deletion, and owner isolation need explicit tests before release.
+- The current GPT-OSS 120B account limit is 8,000 tokens per minute. The Phase 3C.2a synthetic probe reserves estimated input plus completion allocation against a 6,000 TPM operating target and reads provider token-limit headers. This is live-tooling pacing only; production concurrent research workflows need organization-wide quota scheduling in Phase 5. Returned usage is not guaranteed to equal rate-limit accounting.
 
 ## Phase 1 acceptance
 

@@ -1,0 +1,43 @@
+# Phase 3C.2b Qwen comparison authorization plan
+
+This is the original authorization plan. The authorized probe subsequently made four successful Qwen HTTP requests, recorded below. `backend/scripts/compare_qwen_phase3c2b.py` reuses the exact fictitious corpus and original `EXPECTED` mapping in `backend/scripts/phase3c2_fixture.py`, the revised core prompts, the current core schemas, and the unchanged validators. It does not read PDFs or real research papers. The existing GPT-OSS default and production completion ceiling remain unchanged.
+
+## Compatibility findings
+
+Groq's [Qwen model page](https://console.groq.com/docs/model/qwen/qwen3.8-27b), [model list](https://console.groq.com/docs/models), [API reference](https://console.groq.com/docs/api-reference), [reasoning guide](https://console.groq.com/docs/reasoning), [structured-output guide](https://console.groq.com/docs/structured-outputs), and [free-tier limits](https://console.groq.com/docs/rate-limits) list `qwen/qwen3.8-27b` as a preview model with a 131,072-token context, 16,384 maximum completion tokens, `reasoning_effort` values `none`, `default`, `low`, `medium`, and `high`, and a free-plan table entry of 30 RPM, 1,000 RPD, 8,000 TPM, and 200,000 TPD. The model page recommends `reasoning_format: hidden` for final-only content. Groq's standard Chat Completions envelope, `temperature`, `max_completion_tokens`, `response_format: json_schema`, and usage fields are documented, but actual Qwen response behavior and this account's access are not yet verified.
+
+The structured-output guide's strict-mode model table **includes Qwen 3.8 27B**, yet its later strict-versus-best-effort comparison still says strict support is limited to GPT-OSS 20B/120B. The reasoning guide also describes Qwen structured output using JSON Object mode while the structured-output guide lists JSON Schema mode. Treat strict acceptance for the actual ScholarLens schemas as a live question. A rejected strict request stops; there is no automatic best-effort fallback.
+
+The Qwen probe explicitly uses `reasoning_effort: none`, matching V1's Groq payload, and `reasoning_format: hidden`. GPT-OSS's prior live runs used `reasoning_effort: low` and `include_reasoning: false`. Both use temperature 0.2 in this comparison, but the reasoning settings are **not equivalent**; Groq suggests higher temperatures in its Qwen model guidance. The shared 2,048-token completion ceiling is a smoke-only allocation. No new provider-side schema transformation was introduced: the existing schema-aware policy omits only the known analysis value regex from the provider copy, while the original Pydantic regex remains authoritative.
+
+## Comparison design
+
+Priority order is cross-paper generation (and follow-up verification only if the core accepts the generated evidence), technical approach, then evaluation outcomes. Each workflow is independently selectable; a core application rejection is recorded while later selected workflows continue. A provider, transport, or quota failure stops further requests. The raw synthetic outputs, usage, rate headers, timings, resolved source passages, and unchanged expectations go into a new Git-ignored `artifacts/phase3c2b-qwen-<selected-workflows>.json`. The script refuses to overwrite an existing artifact. It references, but never rewrites, the earlier `phase3c2-live.json` and `phase3c2a-revalidation.json` artifacts.
+
+The earlier GPT runs each produced a strict-schema/Pydantic-valid cross-paper response that the core rejected for duplicate evidence IDs within each paper side and compound indoor/outdoor claims. The original run omitted outdoor shade in analysis key results; the targeted run retained shade in key results but omitted it in methodology and dataset. Qwen succeeds on the priority comparison only if the same core accepts its evidence IDs, exact anchors, aliases, and paper associations and the observed claims preserve the fixture's indoor 8-to-5 mm result, Paper A's outdoor 7 mm in shade, and Paper B's outdoor 11 mm in direct sunlight. A valid schema alone is insufficient. Independently inspect Qwen technical and outcomes fields against the original expected facts. Follow-up verification is evaluated only if generation is application-valid. One model output is not a general quality estimate.
+
+## Request and quota plan
+
+Run the offline plan first. From `backend/`:
+
+```sh
+uv run --locked python -m scripts.compare_qwen_phase3c2b --plan
+```
+
+The measured **messages plus original schema** sizes are cross-paper 4,890 bytes (3,659 + 1,231), technical approach 5,147 (2,848 + 2,299), and evaluation outcomes 5,996 (3,350 + 2,646), all under the existing 12,000-byte guard. The input heuristic `ceil(bytes / 3) + 256` yields 1,886, 1,972, and 2,255 tokens respectively. These are *estimates*, not tokenized prompt counts. With the full 2,048 completion allocation, pre-dispatch reservations are 3,934, 4,020, and 4,303 tokens. The follow-up verification prompt depends on generated claims; its actual byte size and reservation are checked before dispatch. Maximum: **4 sequential Groq attempts**, **zero retries**, **2,048 completion tokens per attempt**, **8,192 aggregate completion allocation**, and no Jina requests.
+
+The user's account constraint is 8,000 TPM; the probe targets 6,000 TPM. The earlier targeted run waited 60.114 and 59.762 seconds because it held each full completion allocation for 60 seconds, even though Groq reported actual totals of 1,277, 1,506, and 1,661 tokens. This was conservative rather than a provider-directed wait. The Qwen probe still reserves the full estimated input plus maximum completion **before** a request. After a successful response with valid reported total usage, it replaces that reservation with the greater of reported total and the original estimated input. Missing usage keeps the full reservation. It also checks `x-ratelimit-limit-tokens`, `x-ratelimit-remaining-tokens`, and `x-ratelimit-reset-tokens`; without reliable headers, it keeps a minimum 61-second interval. Provider usage may differ from rate-limit accounting, and other account traffic may reduce headroom. This is probe-local pacing, not production quota scheduling. A 429 stops the entire probe with partial results preserved; there are no retries.
+
+**Proposed live command, requiring separate authorization** (from `backend/`):
+
+```sh
+uv run --locked --env-file ../.env python -m scripts.compare_qwen_phase3c2b --live
+```
+
+For an independently selected subset, append repeated `--workflow cross_paper`, `--workflow technical_approach`, or `--workflow evaluation_outcomes` flags. A cross-paper-only run has at most two requests; each analysis-only run has one. Separate command invocations do not share a probe-local pacing ledger, so the combined command was used for the authorized comparison. Any further `--live` run requires new authorization. The opt-in artifact is ignored by Git and contains only synthetic source text; it must still be reviewed before sharing.
+
+## Authorized live result
+
+The authorized command completed with **four Qwen requests, zero retries, and no provider errors**. All four strict schemas were accepted by the endpoint and all four JSON responses passed their Pydantic models. Cross-paper generation produced two independent indoor and outdoor aspects, one distinct evidence ID per paper side, exact source anchors, and correct paper associations. Reuse of E1 and E2 across different aspects was valid. The cross-paper verifier returned only **one of four required claim keys**; the unchanged verifier rejected the incomplete batch and withheld the answer. This is an application verification failure, not an HTTP or schema rejection. Technical approach and evaluation outcomes independently passed application validation and retained the outdoor shade qualifier. The original GPT-OSS artifacts remain untouched.
+
+The ignored [Qwen comparison artifact](../artifacts/phase3c2b-qwen-cross_paper-technical_approach-evaluation_outcomes.json) contains the full synthetic responses, provider usage, rate headers, separate request and pacing times, original expectations, and offline-resolved canonical provenance marked **UNVERIFIED** for the four cross-paper claims. Reported usage across four requests was 2,846 prompt, 664 completion, and 3,510 total tokens. Two conservative pacing waits were 59.810 and 60.515 seconds. These findings support a focused follow-up review of verifier batch completeness before any model-selection decision; they do not establish general research accuracy or production performance. No further live request is authorized by this result.

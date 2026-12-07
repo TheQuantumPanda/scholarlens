@@ -79,6 +79,7 @@ For EACH side, use exactly one of these forms:
 - Supported position: claim is a non-null atomic statement about that paper; evidence contains at least one reference with a bare E ID supplied for THAT SAME paper alias.
 - Insufficient position: claim=null and evidence=[]. Never put a non-null claim with empty evidence, or references beside a null claim.
 Use only supplied evidence IDs. Do not invent IDs, move an ID between papers, or put inline citations in claims. A non-null claim must preserve its dataset, task, setting, metric, baseline, method/version and scope when these materially qualify it. Copy any non-null anchor as an exact contiguous substring of its cited text, or use null.
+Use each evidence ID at most once within one paper side's evidence list. The same ID may support a different finding in another aspect. Keep each side's claim independently verifiable; split materially distinct findings or settings across aspects when space permits. An anchor must support its associated claim.
 CONSENSUS requires at least two distinct papers reporting substantively aligned findings under comparable conditions; repeated phrasing alone is not enough. POTENTIAL_DISAGREEMENT requires at least two materially different positions; list dataset, setting, metric, task, baseline, method/version or scope differences when applicable. Never claim a proven contradiction. When there are fewer than two supported paper positions, classify INSUFFICIENT_EVIDENCE. Do not infer absent paper content from missing retrieved passages. Preserve qualifiers and uncertainty."""
 
 

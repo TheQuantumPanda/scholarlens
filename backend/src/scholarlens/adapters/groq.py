@@ -16,15 +16,46 @@ import httpx
 
 
 ENDPOINT = "https://api.groq.com/openai/v1/chat/completions"
-SUPPORTED_MODELS = frozenset({"openai/gpt-oss-120b", "openai/gpt-oss-20b"})
+SUPPORTED_MODELS = frozenset({"openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b"})
 
 
 class GroqGenerationError(Exception):
     """Sanitized failure category; never includes provider or research text."""
 
-    def __init__(self, category: str):
+    def __init__(self, category: str, *, diagnostics: dict[str, object] | None = None):
         self.category = category
+        self.diagnostics = diagnostics or {}
         super().__init__(f"Groq generation {category}.")
+
+
+def _safe_diagnostics(response: httpx.Response) -> dict[str, object]:
+    """Return bounded metadata only; never retain provider error messages/bodies."""
+    safe: dict[str, object] = {"http_status": response.status_code}
+    for name in ("x-request-id", "request-id"):
+        value = response.headers.get(name)
+        if value and len(value) <= 128 and all(32 <= ord(ch) < 127 for ch in value):
+            safe["request_id"] = value
+            break
+    headers = {}
+    for name in ("x-ratelimit-limit-tokens", "x-ratelimit-remaining-tokens",
+                 "x-ratelimit-reset-tokens", "retry-after"):
+        value = response.headers.get(name)
+        if value and len(value) <= 64 and all(32 <= ord(ch) < 127 for ch in value):
+            headers[name] = value
+    if headers:
+        safe["rate_headers"] = headers
+    try:
+        body = response.json()
+    except (ValueError, UnicodeError):
+        body = None
+    if isinstance(body, dict) and isinstance(body.get("error"), dict):
+        error = body["error"]
+        for field_name in ("code", "type"):
+            value = error.get(field_name)
+            if isinstance(value, str) and 0 < len(value) <= 96 and all(
+                    ch.isalnum() or ch in "._-" for ch in value):
+                safe[f"provider_{field_name}"] = value
+    return safe
 
 
 @dataclass(frozen=True)
@@ -45,15 +76,18 @@ class GroqConfig:
                 or any(not 33 <= ord(char) <= 126 for char in self.api_key)):
             raise ValueError("GROQ_API_KEY is required for the generation adapter")
         if not isinstance(self.model, str) or self.model not in SUPPORTED_MODELS:
-            raise ValueError("GROQ_MODEL must be a supported GPT-OSS model")
+            raise ValueError("GROQ_MODEL must be a supported model")
         if (isinstance(self.temperature, bool) or not isinstance(self.temperature, (int, float))
                 or not math.isfinite(self.temperature) or not 0 <= self.temperature <= 2):
             raise ValueError("GROQ_TEMPERATURE must be between 0 and 2")
         if (isinstance(self.max_completion_tokens, bool) or not isinstance(self.max_completion_tokens, int)
                 or not 1 <= self.max_completion_tokens <= 65536):
             raise ValueError("GROQ_MAX_COMPLETION_TOKENS must be between 1 and 65536")
-        if not isinstance(self.reasoning_effort, str) or self.reasoning_effort not in {"low", "medium", "high"}:
-            raise ValueError("GROQ_REASONING_EFFORT must be low, medium, or high")
+        if self.model == "qwen/qwen3.8-27b" and self.max_completion_tokens > 16384:
+            raise ValueError("GROQ_MAX_COMPLETION_TOKENS exceeds the documented Qwen maximum")
+        efforts = {"none", "default", "low", "medium", "high"} if self.model == "qwen/qwen3.8-27b" else {"low", "medium", "high"}
+        if not isinstance(self.reasoning_effort, str) or self.reasoning_effort not in efforts:
+            raise ValueError("GROQ_REASONING_EFFORT is unsupported for the configured model")
         if (not isinstance(self.structured_output_mode, str)
                 or self.structured_output_mode not in {"schema_aware", "strict", "compatibility"}):
             raise ValueError("GROQ_STRUCTURED_OUTPUT_MODE must be schema_aware, strict, or compatibility")
@@ -279,9 +313,12 @@ class GroqClient:
                 "temperature": self.config.temperature,
                 "max_completion_tokens": self.config.max_completion_tokens,
                 "reasoning_effort": self.config.reasoning_effort,
-                "include_reasoning": False,
                 "tool_choice": "none",
             }
+            if self.config.model == "qwen/qwen3.8-27b":
+                payload["reasoning_format"] = "hidden"
+            else:
+                payload["include_reasoning"] = False
             if response_schema is not None:
                 mode = self.config.structured_output_mode
                 strict = mode != "compatibility"
@@ -336,7 +373,7 @@ class GroqClient:
                     if delay is None:
                         delay = 0.25 * 2**attempt
                 else:
-                    raise GroqGenerationError("request_rejected")
+                    raise GroqGenerationError("request_rejected", diagnostics=_safe_diagnostics(response))
             if (attempt >= self.config.max_retries or delay > self.config.max_retry_delay_seconds
                     or total_delay + delay > self.config.max_total_retry_delay_seconds):
                 raise GroqGenerationError(category)

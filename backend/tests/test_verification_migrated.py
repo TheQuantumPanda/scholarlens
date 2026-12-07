@@ -4,7 +4,7 @@ import unittest
 from dataclasses import asdict
 from unittest.mock import patch
 from scholarlens.core.generation import GenerationError
-from scholarlens.core.verification import (ClaimVerification, VerificationDecision, VerificationEvidence, VerificationError, VerificationResponse, VerificationStatus, build_verification_messages, verify_claims as async_verify_claims)
+from scholarlens.core.verification import (ClaimVerification, VerificationDecision, VerificationEvidence, VerificationError, VerificationResponse, VerificationStatus, build_verification_messages, build_verification_response_schema, verify_claims as async_verify_claims)
 
 def generate_chat(*args, **kwargs):
     raise AssertionError("Provider call was not patched")
@@ -67,7 +67,7 @@ class VerificationTests(unittest.TestCase):
         )) as chat:
             result = verify_claims(claims, self.config)
         chat.assert_called_once_with(messages, self.config,
-                                     response_schema=VerificationResponse.model_json_schema(),
+                                     response_schema=build_verification_response_schema([claim.claim_key for claim in claims]),
                                      on_rate_limit=None)
         self.assertEqual(set(result), {"0:a", "0:b", "1:a"})
 
@@ -472,5 +472,5 @@ class VerificationTests(unittest.TestCase):
                 verify_claims(self.claims, config)
             self.assertIs(chat.call_args.args[1], config)
             self.assertEqual(chat.call_args.kwargs["response_schema"],
-                             VerificationResponse.model_json_schema())
+                             build_verification_response_schema([claim.claim_key for claim in self.claims]))
 

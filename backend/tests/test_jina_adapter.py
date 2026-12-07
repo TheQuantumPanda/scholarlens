@@ -20,8 +20,43 @@ from scholarlens.core.analysis import prepare_query_vectors
 KEY = "fixture-key"
 
 
+def test_v5_default_request_modes_ordering_and_identity():
+    seen = []
+
+    def handle(request):
+        body = json.loads(request.content)
+        seen.append(body)
+        data = [{"index": i, "embedding": [float(i + 1)] + [0.0] * 511}
+                for i in range(len(body["input"]))]
+        return httpx.Response(200, json={"model": "jina-ai/jina-embeddings-v5-text-small",
+                                         "data": list(reversed(data))})
+
+    async def run():
+        async with client(handle) as http:
+            embedder = JinaEmbedder(JinaEmbeddingConfig(api_key=KEY), client=http)
+            assert embedder.dimensions == 512
+            assert await embedder.embed_documents(["a", "b"]) == [
+                [1.0] + [0.0] * 511, [2.0] + [0.0] * 511]
+            assert await embedder.embed_queries(["question"]) == [[1.0] + [0.0] * 511]
+            assert "jina-embeddings-v5-text-small:dim=512" in embedder.model_id
+            assert "late_chunking" not in embedder.model_id
+            assert embedder.model_id != JinaEmbedder(config(), client=http).model_id
+    asyncio.run(run())
+    assert [body["task"] for body in seen] == ["retrieval.passage", "retrieval.query"]
+    assert all(body["model"] == "jina-embeddings-v5-text-small"
+               and body["dimensions"] == 512 and body["embedding_type"] == "float"
+               and body["normalized"] is True and body["truncate"] is False
+               and "late_chunking" not in body for body in seen)
+
+
+@pytest.mark.parametrize("dimensions", [1, 2, 3, 768, 1023])
+def test_v5_rejects_unpublished_matryoshka_dimensions(dimensions):
+    with pytest.raises(ValueError, match="unsupported for v5-text-small"):
+        JinaEmbeddingConfig(api_key=KEY, dimensions=dimensions)
+
+
 def config(**changes):
-    return replace(JinaEmbeddingConfig(api_key=KEY, dimensions=2), **changes)
+    return replace(JinaEmbeddingConfig(api_key=KEY, model="jina-embeddings-v3", dimensions=2), **changes)
 
 
 def response_for(request, *, reorder=False, usage=True):

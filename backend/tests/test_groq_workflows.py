@@ -227,7 +227,8 @@ def test_one_default_client_serves_all_research_workflows_with_strict_schemas():
         elif "results" in properties:
             payload = json.loads(body["messages"][1]["content"].split("VERIFY (untrusted JSON): ", 1)[1])
             keys = [claim["claim_key"] for paper in payload["papers"] for claim in paper["claims"]]
-            content = {"results": [{"claim_key": key, "status": "SUPPORTED", "reason": "Reviewed"} for key in keys]}
+            assert properties["results"]["required"] == keys
+            content = {"results": {key: {"status": "SUPPORTED", "reason": "Reviewed"} for key in keys}}
         elif "findings" in properties:
             content = {"findings": [{"aspect": "Methods", "classification": synthesis_class,
                 "context_differences": ["dataset"] if synthesis_class == "POTENTIAL_DISAGREEMENT" else [],
