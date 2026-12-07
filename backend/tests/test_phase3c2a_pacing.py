@@ -104,6 +104,53 @@ def test_malformed_remaining_header_fails_closed_without_waiting():
     asyncio.run(run())
 
 
+def test_partial_headers_with_sufficient_headroom_keep_61_second_fallback():
+    async def run():
+        clock = FakeClock()
+        pacer = TokenPacer(now=clock.now, sleep=clock.sleep)
+        messages = [{"role": "user", "content": "synthetic"}]
+        await pacer.reserve(messages, None, 2048)
+        await pacer.observe_headers(httpx.Response(200, headers={
+            "x-ratelimit-limit-tokens": "8000",
+            "x-ratelimit-remaining-tokens": "5000",
+            # Missing reset makes this a partial/unreliable header set.
+        }))
+        await pacer.reserve(messages, None, 2048)
+        assert clock.delays == [pytest.approx(61.0)]
+    asyncio.run(run())
+
+
+def test_partial_headers_with_insufficient_headroom_reject_without_waiting():
+    async def run():
+        clock = FakeClock()
+        pacer = TokenPacer(now=clock.now, sleep=clock.sleep)
+        await pacer.observe_headers(httpx.Response(200, headers={
+            "x-ratelimit-limit-tokens": "8000",
+            "x-ratelimit-remaining-tokens": "1000",
+        }))
+        with pytest.raises(RuntimeError, match="insufficient token headroom.*no reliable reset"):
+            await pacer.reserve([{"role": "user", "content": "synthetic"}], None, 2048)
+        assert clock.delays == []
+        assert pacer.reservations == []
+    asyncio.run(run())
+
+
+def test_complete_headers_with_malformed_reset_and_sufficient_headroom_use_fallback():
+    async def run():
+        clock = FakeClock()
+        pacer = TokenPacer(now=clock.now, sleep=clock.sleep)
+        messages = [{"role": "user", "content": "synthetic"}]
+        await pacer.reserve(messages, None, 2048)
+        await pacer.observe_headers(httpx.Response(200, headers={
+            "x-ratelimit-limit-tokens": "8000",
+            "x-ratelimit-remaining-tokens": "5000",
+            "x-ratelimit-reset-tokens": "unparseable",
+        }))
+        await pacer.reserve(messages, None, 2048)
+        assert clock.delays == [pytest.approx(61.0)]
+    asyncio.run(run())
+
+
 def test_paced_client_does_not_dispatch_until_reported_headroom_resets():
     async def run():
         clock = FakeClock()

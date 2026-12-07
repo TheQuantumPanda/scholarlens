@@ -95,22 +95,27 @@ class TokenPacer:
                                 "Provider reports insufficient token headroom with an invalid reset duration"
                             )
                         header_wait = self.header_time + reset - current + 1
-            elif "x-ratelimit-remaining-tokens" in self.headers:
+                    elif reset is None and self.reservations:
+                        # Headroom is sufficient, but without a reliable reset use
+                        # the same single-request-per-minute fallback as partial headers.
+                        header_wait = self.reservations[-1][0] + WINDOW_SECONDS - current + 1
+            else:
                 # A valid remaining count without a valid reset is still actionable:
                 # never dispatch when it explicitly says the request will not fit.
-                try:
-                    remaining = int(self.headers["x-ratelimit-remaining-tokens"])
-                except ValueError:
-                    raise RuntimeError("Malformed provider remaining-token header; quota headroom unavailable") from None
-                if remaining < 0:
-                    raise RuntimeError("Invalid provider remaining-token header; quota headroom unavailable")
-                if remaining < required:
-                    raise RuntimeError(
-                        "Provider reports insufficient token headroom and no reliable reset duration"
-                    )
-            elif self.reservations and not self.has_seen_headers:
-                # No reliable provider headers: allow only one request per minute.
-                header_wait = self.reservations[-1][0] + WINDOW_SECONDS - current + 1
+                if "x-ratelimit-remaining-tokens" in self.headers:
+                    try:
+                        remaining = int(self.headers["x-ratelimit-remaining-tokens"])
+                    except ValueError:
+                        raise RuntimeError("Malformed provider remaining-token header; quota headroom unavailable") from None
+                    if remaining < 0:
+                        raise RuntimeError("Invalid provider remaining-token header; quota headroom unavailable")
+                    if remaining < required:
+                        raise RuntimeError(
+                            "Provider reports insufficient token headroom and no reliable reset duration"
+                        )
+                if self.reservations and not self.has_seen_headers:
+                    # No complete reliable provider headers: allow one request per minute.
+                    header_wait = self.reservations[-1][0] + WINDOW_SECONDS - current + 1
             delay = max(0.0, local_wait, header_wait)
             if delay == 0:
                 self.reservations.append((current, required))
