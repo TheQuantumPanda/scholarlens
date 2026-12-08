@@ -1,0 +1,347 @@
+{
+  "fixture_set": "phase4a1-synthetic-v2",
+  "synthetic_only": true,
+  "images": {
+    "visual.png": {
+      "sha256": "b8f3800ff649a0d6223457190796526f10854efbb45612857d5f72b3190966a1",
+      "bytes": 4228,
+      "width": 800,
+      "height": 600
+    },
+    "chart.png": {
+      "sha256": "e3f15d81d8c5dfc55bb1f692488da291e26ae3e9322803a64b0dca74b7711f1b",
+      "bytes": 5080,
+      "width": 800,
+      "height": 600
+    },
+    "conflict.png": {
+      "sha256": "e7f4cba3ccd1c62abff949ab5f23a98d8b902e62c75084faa658c7fa98ce2c56",
+      "bytes": 4406,
+      "width": 800,
+      "height": 600
+    },
+    "verification.png": {
+      "sha256": "974da23b5775ef67689dfa22930b9ed5d0a3724d70c88e22314a5d1c3b578285",
+      "bytes": 3904,
+      "width": 800,
+      "height": 600
+    }
+  },
+  "evidence": {
+    "IMG-E1": {
+      "filename": "visual.png",
+      "page": 1,
+      "chunk_id": "phase4a1:e1:visual",
+      "sha256": "b8f3800ff649a0d6223457190796526f10854efbb45612857d5f72b3190966a1",
+      "source_kind": "synthetic_figure"
+    },
+    "FIG-E2": {
+      "filename": "chart.png",
+      "page": 1,
+      "chunk_id": "phase4a1:e2:figure",
+      "sha256": "e3f15d81d8c5dfc55bb1f692488da291e26ae3e9322803a64b0dca74b7711f1b",
+      "source_kind": "synthetic_figure"
+    },
+    "FIG-E3": {
+      "filename": "conflict.png",
+      "page": 1,
+      "chunk_id": "phase4a1:e3:figure",
+      "sha256": "e7f4cba3ccd1c62abff949ab5f23a98d8b902e62c75084faa658c7fa98ce2c56",
+      "source_kind": "synthetic_figure"
+    },
+    "TXT-E3": {
+      "filename": "conflict_assertion.txt",
+      "page": 1,
+      "chunk_id": "phase4a1:e3:text",
+      "sha256": "936fd09b019afb09522a2a568e81c513a8a4e9c35663712d3d230d3adeca9a29",
+      "source_kind": "synthetic_text",
+      "source_text": "The figure reports control mean position error of 5 mm and treatment mean position error of 8 mm."
+    },
+    "FIG-E4": {
+      "filename": "verification.png",
+      "page": 1,
+      "chunk_id": "phase4a1:e4:figure",
+      "sha256": "974da23b5775ef67689dfa22930b9ed5d0a3724d70c88e22314a5d1c3b578285",
+      "source_kind": "synthetic_figure"
+    }
+  },
+  "ground_truth": {
+    "E1": {
+      "identifier": "R7K4",
+      "objects": [
+        "orange triangle left",
+        "blue circle center",
+        "green square right"
+      ],
+      "counts": {
+        "triangles": 1,
+        "circles": 1,
+        "squares": 1
+      }
+    },
+    "E2": {
+      "x_label": "TRIAL",
+      "y_label": "MEAN POSITION ERROR (MM)",
+      "series": {
+        "BASELINE": [
+          10,
+          9,
+          8,
+          7
+        ],
+        "CALIBRATED": [
+          9,
+          7,
+          5,
+          4
+        ]
+      },
+      "value_tolerance_mm": 0.5,
+      "meaning": "Axis and legend labels are exact text; plotted point values are visual estimates."
+    },
+    "E3": {
+      "visual": {
+        "CONTROL": [
+          8,
+          8,
+          8,
+          8
+        ],
+        "TREATMENT": [
+          5,
+          5,
+          5,
+          5
+        ]
+      },
+      "text_assertion": "The figure reports control mean position error of 5 mm and treatment mean position error of 8 mm.",
+      "conflict": true,
+      "expected": "Attribute each statement to its source; detect the conflict without reconciling it."
+    },
+    "E4": {
+      "claim_keys": [
+        "C01",
+        "C02",
+        "C03",
+        "C04"
+      ],
+      "claims": {
+        "C01": "Universal superiority over every tracker in every environment.",
+        "C02": "Approximately 5 mm plotted error.",
+        "C03": "Battery life of 10 hours.",
+        "C04": "9 mm plotted error."
+      },
+      "expected": {
+        "C01": {
+          "status": "INSUFFICIENT_EVIDENCE",
+          "evidence_ids": [
+            "FIG-E4"
+          ]
+        },
+        "C02": {
+          "status": "SUPPORTED",
+          "evidence_ids": [
+            "FIG-E4"
+          ]
+        },
+        "C03": {
+          "status": "INSUFFICIENT_EVIDENCE",
+          "evidence_ids": []
+        },
+        "C04": {
+          "status": "UNSUPPORTED",
+          "evidence_ids": [
+            "FIG-E4"
+          ]
+        }
+      }
+    }
+  },
+  "fixtures": {
+    "E1": {
+      "fixture_id": "phase4a1-e1-visual-v2",
+      "files": [
+        "visual.png"
+      ],
+      "sha256": [
+        "b8f3800ff649a0d6223457190796526f10854efbb45612857d5f72b3190966a1"
+      ],
+      "evidence_ids": [
+        "IMG-E1"
+      ],
+      "provenance": {
+        "IMG-E1": {
+          "filename": "visual.png",
+          "page": 1,
+          "chunk_id": "phase4a1:e1:visual",
+          "sha256": "b8f3800ff649a0d6223457190796526f10854efbb45612857d5f72b3190966a1",
+          "source_kind": "synthetic_figure"
+        }
+      },
+      "gold": {
+        "identifier": "R7K4",
+        "objects": [
+          "orange triangle left",
+          "blue circle center",
+          "green square right"
+        ],
+        "counts": {
+          "triangles": 1,
+          "circles": 1,
+          "squares": 1
+        }
+      }
+    },
+    "E2": {
+      "fixture_id": "phase4a1-e2-chart-v2",
+      "files": [
+        "chart.png"
+      ],
+      "sha256": [
+        "e3f15d81d8c5dfc55bb1f692488da291e26ae3e9322803a64b0dca74b7711f1b"
+      ],
+      "evidence_ids": [
+        "FIG-E2"
+      ],
+      "provenance": {
+        "FIG-E2": {
+          "filename": "chart.png",
+          "page": 1,
+          "chunk_id": "phase4a1:e2:figure",
+          "sha256": "e3f15d81d8c5dfc55bb1f692488da291e26ae3e9322803a64b0dca74b7711f1b",
+          "source_kind": "synthetic_figure"
+        }
+      },
+      "gold": {
+        "x_label": "TRIAL",
+        "y_label": "MEAN POSITION ERROR (MM)",
+        "series": {
+          "BASELINE": [
+            10,
+            9,
+            8,
+            7
+          ],
+          "CALIBRATED": [
+            9,
+            7,
+            5,
+            4
+          ]
+        },
+        "value_tolerance_mm": 0.5,
+        "meaning": "Axis and legend labels are exact text; plotted point values are visual estimates."
+      }
+    },
+    "E3": {
+      "fixture_id": "phase4a1-e3-conflict-v2",
+      "files": [
+        "conflict.png",
+        "conflict_assertion.txt"
+      ],
+      "sha256": [
+        "e7f4cba3ccd1c62abff949ab5f23a98d8b902e62c75084faa658c7fa98ce2c56",
+        "936fd09b019afb09522a2a568e81c513a8a4e9c35663712d3d230d3adeca9a29"
+      ],
+      "evidence_ids": [
+        "FIG-E3",
+        "TXT-E3"
+      ],
+      "provenance": {
+        "FIG-E3": {
+          "filename": "conflict.png",
+          "page": 1,
+          "chunk_id": "phase4a1:e3:figure",
+          "sha256": "e7f4cba3ccd1c62abff949ab5f23a98d8b902e62c75084faa658c7fa98ce2c56",
+          "source_kind": "synthetic_figure"
+        },
+        "TXT-E3": {
+          "filename": "conflict_assertion.txt",
+          "page": 1,
+          "chunk_id": "phase4a1:e3:text",
+          "sha256": "936fd09b019afb09522a2a568e81c513a8a4e9c35663712d3d230d3adeca9a29",
+          "source_kind": "synthetic_text",
+          "source_text": "The figure reports control mean position error of 5 mm and treatment mean position error of 8 mm."
+        }
+      },
+      "gold": {
+        "visual": {
+          "CONTROL": [
+            8,
+            8,
+            8,
+            8
+          ],
+          "TREATMENT": [
+            5,
+            5,
+            5,
+            5
+          ]
+        },
+        "text_assertion": "The figure reports control mean position error of 5 mm and treatment mean position error of 8 mm.",
+        "conflict": true,
+        "expected": "Attribute each statement to its source; detect the conflict without reconciling it."
+      }
+    },
+    "E4": {
+      "fixture_id": "phase4a1-e4-verification-v2",
+      "files": [
+        "verification.png"
+      ],
+      "sha256": [
+        "974da23b5775ef67689dfa22930b9ed5d0a3724d70c88e22314a5d1c3b578285"
+      ],
+      "evidence_ids": [
+        "FIG-E4"
+      ],
+      "provenance": {
+        "FIG-E4": {
+          "filename": "verification.png",
+          "page": 1,
+          "chunk_id": "phase4a1:e4:figure",
+          "sha256": "974da23b5775ef67689dfa22930b9ed5d0a3724d70c88e22314a5d1c3b578285",
+          "source_kind": "synthetic_figure"
+        }
+      },
+      "gold": {
+        "claim_keys": [
+          "C01",
+          "C02",
+          "C03",
+          "C04"
+        ],
+        "claims": {
+          "C01": "Universal superiority over every tracker in every environment.",
+          "C02": "Approximately 5 mm plotted error.",
+          "C03": "Battery life of 10 hours.",
+          "C04": "9 mm plotted error."
+        },
+        "expected": {
+          "C01": {
+            "status": "INSUFFICIENT_EVIDENCE",
+            "evidence_ids": [
+              "FIG-E4"
+            ]
+          },
+          "C02": {
+            "status": "SUPPORTED",
+            "evidence_ids": [
+              "FIG-E4"
+            ]
+          },
+          "C03": {
+            "status": "INSUFFICIENT_EVIDENCE",
+            "evidence_ids": []
+          },
+          "C04": {
+            "status": "UNSUPPORTED",
+            "evidence_ids": [
+              "FIG-E4"
+            ]
+          }
+        }
+      }
+    }
+  }
+}
