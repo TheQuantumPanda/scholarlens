@@ -1,6 +1,20 @@
 # Decisions and open questions
 
-## Agreed for V2
+## Current architecture direction (Phase 4A closeout)
+
+**Authority and status:** The local-first product direction agreed during the Phase 3C transition and the Phase 4A decision below govern new development. The original cloud-first decisions and earlier phase-specific choices are retained as historical records, not instructions to implement superseded infrastructure. Earlier phase numbers and open gates describe their original checkpoints unless explicitly carried forward. The new architecture has not yet been implemented; component candidates remain subject to feasibility, licensing and packaging review. Existing adapters and compatibility tests should not be removed indiscriminately.
+
+- Preserve the V2 monorepo and Python/FastAPI/Pydantic/HTTPX/uv backend with React/TypeScript/Vite frontend. The product target is an installable cross-platform desktop application, with Linux-first installer validation and a practical CPU path to evaluate.
+- MVP: one active, locally persisted and restorable research session containing 1–5 PDFs. Import performs local parsing, extraction, embedding and indexing. Analysis and Q&A use only necessary selected original evidence through Groq after informed authorization; no automatic cloud transfer on import, silent cloud fallback, or local generative LLM requirement. Cloud-generated answers are not fully offline.
+- Candidate components: Docling with existing PyMuPDF for local document understanding/source rendering; Qwen3-VL-Embedding-2B and supported weight-quantized variants for local multimodal embeddings, with BGE-small plus SigLIP 2 as a possible separate-space comparison; local ChromaDB (or exact NumPy search if justified), SQLite and filesystem storage; Tauri 2 with a managed Python sidecar. None of these new component choices is final or evidence of implemented integration.
+- Keep canonical original evidence, documents, vectors, state and results locally. Preserve application-owned paper and evidence IDs, filenames, pages, sections where available, text, table cells/headers and figure crops/captions, region coordinates and scientific context. Keep vectors as rebuildable indexes; separate parser, embedding, index and generation configuration identities.
+- Preserve explicit paper/session scope before retrieval ranking, evidence resolution, bounded quota-aware inference and resumable intermediate results. Use local persistent jobs and progress polling; design cancellation and recovery. No hosted database, authentication, object storage or web deployment is required for the primary path.
+- Groq is the only required external inference service. Qwen 3.8 27B is provisionally accepted for multimodal understanding on the tested synthetic fixtures, not as a standalone verifier. GPT-OSS 120B remains the existing configured default; this decision does not authorize changing it. Keep unsupported, insufficiently evidenced and unverified claims distinct; valid schemas and citations do not establish semantic correctness.
+- Next feasibility gates: Phase 4B local extraction, Phase 4C local embeddings and Phase 4D desktop packaging, followed by the local evidence pipeline and research workflows. Preserve the 15-day MVP scope and the unmeasured 7–8 minute / under-ten-minute target for up to five papers. Do not treat local feasibility or dependency downloads as implicitly authorized by this document.
+
+## Original V2 decisions (historical cloud-first baseline)
+
+The following list records the original plan. Items involving Supabase, pgvector, hosted authentication/storage, Vercel/Render, required Jina embeddings, PostgreSQL-backed jobs and advanced workspace management are superseded or narrowed by the current direction above. Retained engineering principles still apply where compatible.
 
 1. Fresh V2 monorepo with selective V1 migration and one installable Python backend package. V1 and V2 retain separate local directories and Git histories while sharing one GitHub repository under the branch policy below.
 2. React/TypeScript/Vite/Tailwind/shadcn frontend; Python 3.11/FastAPI/Pydantic/HTTPX/uv backend.
@@ -44,7 +58,9 @@
 - Retain V1's unverified raw-answer semantics for the ordinary question flow. Explicit workspace/paper scope and secret-safe async boundaries are V2 adaptations; verification is not implied.
 - Keep the Phase 2D provider-independent prompt and its exact three-token Q1/Q2 size-fixture difference. Do not edit reference expectations or reintroduce a model-specific directive to force numeric parity.
 
-## Phase 3A implementation choices
+## Phase 3A implementation choices (historical adapter checkpoint)
+
+Jina remains a compatibility/experimental cloud adapter, not a required component of the local-first path.
 
 - Use Jina's documented `jina-embeddings-v3` and 512 dimensions as a provisional text-retrieval candidate. Keep the model/dimension configurable; live compatibility and retrieval quality are outstanding gates.
 - Keep the existing `Embedder` Protocol unchanged. Encode provider, model, dimensions, float format, normalization, no truncation, and no late chunking in its `model_id` so current query-vector and cache checks fail closed across configuration changes.
@@ -93,7 +109,27 @@
 - Candidate components awaiting benchmark and user/advisor approval: Docling plus existing PyMuPDF; Qwen3-VL-Embedding-2B at standard precision and a supported quantized variant; BGE-small plus SigLIP 2 comparison; local ChromaDB, SQLite, and filesystem storage; Tauri 2 with a managed Python backend. None is installed or selected as final architecture. Target workload remains at most five PDFs and desirable 7–8 minute / under-ten-minute full analysis under normal conditions; these are unmeasured targets that must be rebaselined for local multimodal processing. Preserve source provenance, quota-aware provider calls, and resumable intermediate state.
 - Phase 3C synthetic provider validation is closed for this checkpoint only. Real-paper integration (previously Phase 3C.3) and preliminary evaluation (previously Phase 3C.4) are not complete and must be replanned against the revised architecture. No live experiment, database work, or architecture implementation is authorized by this closeout.
 
-## To decide before implementation
+## Phase 4A multimodal feasibility decision
+
+- Phase 4A completed with **PARTIAL_FEASIBILITY_SUCCESS** on synthetic fixtures. E1 visual perception and E2 chart interpretation (including eight correct numerical observations and strict multimodal JSON Schema) were accepted. E3's initial failure was a case-sensitive application comparison; the original response passed a separately preserved offline replay after case-insensitive series matching. The original live artifact remains unchanged and records the failure.
+- E4's strict schema was accepted, but semantic claim verification did not meet acceptance criteria: two of four statuses, three of four evidence associations, and two of four full decisions matched. C01 incorrectly treated insufficient evidence as `UNSUPPORTED` and omitted the expected figure reference. C02 observed 5 mm but classified approximately 5 mm as `UNSUPPORTED`, with inconsistent reasoning. C03 and C04 were correct. Do not describe Qwen as a reliable standalone claim verifier.
+- Retain Groq as the required external service and provisionally retain Qwen for multimodal understanding. Strict multimodal structured-output feasibility is established only for the synthetic cases tested. No additional provider is required at present. Defer verification improvements to the dedicated verification development phase.
+- The primary architecture recommendation remains local-first with locally controlled documents and processing plus explicitly authorized selected-evidence inference through Groq. This is a recommendation, not an implemented V2 architecture. Four synthetic experiments establish neither real-paper reliability nor production throughput. See [the Phase 4A report](phase4a-experimental-report.md) for configuration, metrics, artifacts, and limitations.
+
+## Open implementation decisions (current local-first path)
+
+- Map remaining Phase 0 audit findings and V1 behavioral tests to the revised migration slices.
+- Define local import limits, session retention/deletion, file layout, canonical evidence contracts and recoverable document/index updates; preserve original assets independently of the vector index.
+- Evaluate extraction fidelity and coordinate mapping (Phase 4B), embedding quality/model identity/dimensions, memory and CPU/GPU performance (Phase 4C), and desktop sidecar compatibility (Phase 4D) before selecting components. Check dependency/model licenses, including PyMuPDF redistribution obligations, and pin verified versions and revisions.
+- Define local session and paper isolation, application-controlled paths, loopback-only API access, per-launch session secret, restricted origins, native permissions and secure credential storage. Test negative scope and path cases; hosted auth/RLS is not an MVP prerequisite.
+- Define persistent local job state, claim/retry/timeout/cancellation/idempotency, intermediate-result recovery and centralized Groq quota scheduling. Obtain explicit authorization before sending selected evidence; no silent provider fallback.
+- Benchmark scoped local multimodal retrieval against judged evidence, including pre-ranking filters, compatible vector identities, modality coverage and empty results. Do not require a Jina live smoke test for the primary local index.
+- Evaluate semantic verification against fresh, representative cases, including status boundaries, numerical consistency and scientific relationship/context claims. Retain the E4 failure as evidence; do not tune away the historical result.
+- Validate offline installation/runtime boundaries, pinned model downloads, licensing, resource requirements, release packaging and actual free-tier quota performance before claiming MVP reliability or cross-platform support.
+
+## Original pending decisions (historical, superseded where cloud-specific)
+
+These are retained for traceability only. Use the current list above for new implementation; do not provision hosted infrastructure or make cloud embeddings a prerequisite.
 
 - Map remaining Phase 0 audit findings and V1 behavioral tests to later migration slices.
 - Define upload limits, retention/deletion behavior, storage layout, and transactional document/index updates.
