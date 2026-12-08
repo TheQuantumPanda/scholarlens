@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from hashlib import sha256
+from pathlib import Path
 from typing import Any
 
 import streamlit as st
@@ -27,22 +29,60 @@ from scholarlens.evidence_view import (
     prepare_cross_paper_claims,
     prepare_synthesis_claims,
 )
-from scholarlens.embeddings import SentenceTransformerEmbedder
+from scholarlens.embeddings import (
+    DEFAULT_EMBEDDING_BACKEND,
+    EmbeddingConfig,
+    Qwen3VLEmbedder,
+    SentenceTransformerEmbedder,
+)
+from scholarlens.export import (
+    SessionExportBundle,
+    export_comparison_matrix_csv,
+    export_comparison_matrix_pdf,
+    export_comparison_matrix_xlsx,
+    export_cross_paper_csv,
+    export_cross_paper_markdown,
+    export_cross_paper_pdf,
+    export_evidence_csv,
+    export_evidence_markdown,
+    export_indexed_passages_csv,
+    export_paper_analysis_markdown,
+    export_paper_analysis_pdf,
+    export_qa_answer_markdown,
+    export_qa_answer_pdf,
+    export_session_report_markdown,
+    export_session_report_pdf,
+    export_synthesis_csv,
+    export_synthesis_markdown,
+    export_synthesis_pdf,
+    safe_filename,
+)
 from scholarlens.generation import (
     DEFAULT_LLM_PROVIDER,
     GenerationError,
+    GenerationResult,
+    GroqConfig,
     LLMConfig,
     configured_provider,
     generate_answer,
+    generate_multimodal_answer,
     get_llm_config,
 )
-from scholarlens.models import PageText, PaperAnalysis, RetrievalResult, TextChunk
-from scholarlens.pdf import default_paper_id, extract_pdf_pages
-from scholarlens.retrieval import SemanticRetriever
+from scholarlens.models import PageText, PageVisual, PaperAnalysis, RetrievalResult, TextChunk
+from scholarlens.pdf import (
+    default_paper_id,
+    extract_pdf_pages,
+    render_pdf_page_image,
+    render_pdf_pages,
+    visual_render_settings,
+    vqa_render_settings,
+)
+from scholarlens.retrieval import MultimodalRetriever, SemanticRetriever
 from scholarlens.synthesis import Classification, SynthesisResult, synthesize
 import scholarlens.styles as styles
 from scholarlens.ui import (
     SECTIONS,
+    normalize_markdown_for_display,
     paper_inventory,
     render_empty_state,
     render_landing_hero,
@@ -63,13 +103,24 @@ def _load_embedder() -> SentenceTransformerEmbedder:
     return SentenceTransformerEmbedder()
 
 
+@st.cache_resource(show_spinner=False)
+def _load_qwen_embedder(config: EmbeddingConfig) -> Qwen3VLEmbedder:
+    return Qwen3VLEmbedder(config)
+
+
 def _initialize_state() -> None:
     st.session_state.setdefault("workspace_uploads", [])
     st.session_state.setdefault("upload_generation", 0)
     st.session_state.setdefault("processing_failures", set())
     st.session_state.setdefault("pages", [])
     st.session_state.setdefault("chunks", [])
+    st.session_state.setdefault("page_visuals", [])
+    st.session_state.setdefault("visual_signature", None)
+    st.session_state.setdefault("vqa_page_cache", {})
     st.session_state.setdefault("retriever", None)
+    st.session_state.setdefault("qwen_retriever", None)
+    st.session_state.setdefault("qwen_index_signature", None)
+    st.session_state.setdefault("active_embedding_backend", None)
     st.session_state.setdefault("retrieval_results", [])
     st.session_state.setdefault("retrieval_question", None)
     st.session_state.setdefault("generation_result", None)
@@ -112,7 +163,12 @@ def _store_index(
 ) -> None:
     st.session_state.pages = pages
     st.session_state.chunks = chunks
+    st.session_state.page_visuals = []
+    st.session_state.visual_signature = None
+    st.session_state.vqa_page_cache = {}
     st.session_state.retriever = retriever
+    st.session_state.qwen_retriever = None
+    st.session_state.qwen_index_signature = None
     st.session_state.retrieval_results = []
     st.session_state.retrieval_question = None
     st.session_state.generation_result = None
@@ -146,25 +202,143 @@ def _index_signature(
     return (uploaded_documents, max_words, overlap_words)
 
 
-def _render_retrieval_results(
-    results: list[RetrievalResult], *, key_prefix: str = "retrieved",
+def _render_export_popover(
+    label: str,
+    options: list[tuple[str, Callable[[], bytes | str], str, str, str, bool]],
+    *,
+    key: str,
+    disabled: bool = False,
+    help_text: str | None = None,
 ) -> None:
-    st.subheader("Retrieved evidence")
-    for evidence_number, result in enumerate(results, start=1):
-        with st.container(border=True):
-            st.markdown(f"**[E{evidence_number}] · Rank {result.rank}**")
-            st.text(f"Filename: {result.source_filename}")
-            st.text(f"Paper: {result.paper_id}")
-            st.text(f"Page: {result.page_number}")
-            st.text(f"Chunk ID: {result.chunk_id}")
-            st.text(f"Cosine distance: {result.distance:.6f} (lower is closer)")
-            st.text_area(
-                "Retrieved text",
-                result.text,
-                height=180,
-                disabled=True,
-                key=f"{key_prefix}-{evidence_number}-{result.paper_id}-{result.chunk_id}",
+    """Render a compact export menu popover with deferred download buttons."""
+    with st.popover(
+        label,
+        icon=":material/download:",
+        key=key,
+        disabled=disabled,
+        help=help_text,
+    ):
+        for btn_label, data_fn, file_name, mime, dl_key, item_disabled in options:
+            st.download_button(
+                btn_label,
+                data=(b"" if item_disabled else data_fn),
+                file_name=file_name,
+                mime=mime,
+                key=dl_key,
+                on_click="ignore",
+                icon=":material/download:",
+                disabled=item_disabled,
+                width="stretch",
             )
+
+
+def _session_export_bundle(pages: list[PageText], chunks: list[TextChunk]) -> SessionExportBundle:
+    """Build a read-only snapshot of all currently available V1 session outputs."""
+    inv = paper_inventory(pages, chunks)
+    paper_names = {pid: name for pid, (name, _, _) in inv.items()}
+    cache = st.session_state.comparison_analysis_cache or {}
+    by_paper: dict[str, PaperAnalysis] = {}
+    for analysis in cache.values():
+        by_paper.setdefault(analysis.paper_id, analysis)
+    current_analysis = st.session_state.analysis_result
+    if current_analysis is not None:
+        by_paper.setdefault(current_analysis.paper_id, current_analysis)
+    ordered_analyses = [
+        by_paper[pid] for pid in paper_names if pid in by_paper
+    ] + [
+        analysis for pid, analysis in by_paper.items() if pid not in paper_names
+    ]
+    return SessionExportBundle(
+        pages=pages,
+        chunks=chunks,
+        paper_analyses=ordered_analyses,
+        comparison_matrix=st.session_state.comparison_matrix,
+        qa_result=st.session_state.generation_result,
+        qa_question=st.session_state.retrieval_question,
+        qa_evidence=st.session_state.retrieval_results or (),
+        cross_paper_result=st.session_state.cross_paper_result,
+        cross_paper_pool=st.session_state.cross_paper_pool,
+        synthesis_result=st.session_state.synthesis_result,
+        paper_names=paper_names,
+    )
+
+
+def _render_retrieval_results(
+    results: list[RetrievalResult],
+    *,
+    key_prefix: str = "retrieved",
+    export_key_prefix: str | None = None,
+    question: str | None = None,
+) -> None:
+    if export_key_prefix and results:
+        col_head, col_exp = st.columns([4, 1], vertical_alignment="center")
+        with col_head:
+            st.subheader("Retrieved evidence")
+        with col_exp:
+            stem = safe_filename(f"scholarlens-evidence-{export_key_prefix}", "csv").rsplit(".", 1)[0]
+            _render_export_popover(
+                "Export evidence",
+                [
+                    (
+                        "Download CSV",
+                        lambda r=tuple(results): export_evidence_csv(r),
+                        f"{stem}.csv",
+                        "text/csv",
+                        f"{export_key_prefix}-export-csv",
+                        False,
+                    ),
+                    (
+                        "Download Markdown",
+                        lambda r=tuple(results), q=question: export_evidence_markdown(r, question=q),
+                        f"{stem}.md",
+                        "text/markdown",
+                        f"{export_key_prefix}-export-md",
+                        False,
+                    ),
+                ],
+                key=f"{export_key_prefix}-export-popover",
+                help_text="Download retrieved passages and citation metadata",
+            )
+    else:
+        st.subheader("Retrieved evidence")
+    has_visuals = any(result.content_type == "page_image" for result in results)
+    text_number = 0
+    visual_number = 0
+    for result in results:
+        with st.container(border=True):
+            if result.content_type == "page_image":
+                visual_number += 1
+                st.markdown(f"**[V{visual_number}] · Rank {result.rank} · Visual page**")
+                st.badge("Visual · Page image", color="blue")
+                st.text(f"Filename: {result.source_filename}")
+                st.text(f"Paper: {result.paper_id}")
+                st.text(f"Page: {result.page_number}")
+                st.text(f"Visual ID: {result.chunk_id}")
+                st.text(f"Cosine distance: {result.distance:.6f} (lower is closer)")
+                if result.image_bytes is not None:
+                    st.image(
+                        result.image_bytes,
+                        caption=f"[V{visual_number}] {result.source_filename} · Page {result.page_number}",
+                    )
+                else:
+                    st.caption(result.text)
+            else:
+                text_number += 1
+                st.markdown(f"**[E{text_number}] · Rank {result.rank}**")
+                if has_visuals:
+                    st.badge("Text passage", color="gray")
+                st.text(f"Filename: {result.source_filename}")
+                st.text(f"Paper: {result.paper_id}")
+                st.text(f"Page: {result.page_number}")
+                st.text(f"Chunk ID: {result.chunk_id}")
+                st.text(f"Cosine distance: {result.distance:.6f} (lower is closer)")
+                st.text_area(
+                    "Retrieved text",
+                    result.text,
+                    height=180,
+                    disabled=True,
+                    key=f"{key_prefix}-{text_number}-{result.paper_id}-{result.chunk_id}",
+                )
 
 
 def _render_claim_evidence(
@@ -286,18 +460,63 @@ def _render_cross_paper_qa(
             st.error("Invalid cross-paper question or paper selection.")
 
     generated = st.session_state.cross_paper_result
+    pool = st.session_state.cross_paper_pool
     if generated is not None:
-        st.subheader("Evidence-backed synthesis")
+        if pool is not None:
+            col_sub, col_exp = st.columns([4, 1], vertical_alignment="center")
+            with col_sub:
+                st.subheader("Evidence-backed synthesis")
+            with col_exp:
+                stem = safe_filename(f"scholarlens-cross-paper-{generated.question}", "pdf").rsplit(".", 1)[0]
+                _render_export_popover(
+                    "Export synthesis",
+                    [
+                        (
+                            "Download PDF",
+                            lambda g=generated, p=pool, pn=dict(papers): export_cross_paper_pdf(
+                                g, p, paper_names=pn,
+                            ),
+                            f"{stem}.pdf",
+                            "application/pdf",
+                            "cross-paper-export-pdf",
+                            False,
+                        ),
+                        (
+                            "Download Markdown",
+                            lambda g=generated, p=pool, pn=dict(papers): export_cross_paper_markdown(
+                                g, p, paper_names=pn,
+                            ),
+                            f"{stem}.md",
+                            "text/markdown",
+                            "cross-paper-export-md",
+                            False,
+                        ),
+                        (
+                            "Download positions (CSV)",
+                            lambda g=generated, p=pool, pn=dict(papers): export_cross_paper_csv(
+                                g, p, paper_names=pn,
+                            ),
+                            f"{stem}-positions.csv",
+                            "text/csv",
+                            "cross-paper-export-csv",
+                            False,
+                        ),
+                    ],
+                    key="cross-paper-export-popover",
+                    help_text="Download cross-paper synthesis and verified positions",
+                )
+        else:
+            st.subheader("Evidence-backed synthesis")
         st.text(f"Cross-paper answer for: {generated.question}")
         st.caption(
             f"Generated by: {generated.provider or 'No provider call'} · "
             f"{generated.model or 'No model call (insufficient comparison evidence)'}"
         )
         with st.container(border=True):
-            st.markdown(generated.answer)
-        if isinstance(generated, CrossPaperGenerationResult):
+            st.markdown(normalize_markdown_for_display(generated.answer))
+        if isinstance(generated, CrossPaperGenerationResult) and pool is not None:
             claim_views = prepare_cross_paper_claims(
-                generated, st.session_state.cross_paper_pool,
+                generated, pool,
             )
             if claim_views:
                 st.markdown("#### Paper positions and verification")
@@ -306,7 +525,6 @@ def _render_cross_paper_qa(
                     with st.container(border=True):
                         st.text(f"{view.aspect} · Paper {view.paper_id}")
                         _render_claim_evidence(view)
-    pool = st.session_state.cross_paper_pool
     if pool is not None:
         for paper in pool.papers:
             name = f"{papers[paper.paper_id]} ({paper.paper_id})"
@@ -328,7 +546,12 @@ def _render_cross_paper_qa(
             "establish that a paper never discusses the topic. Check citations below."
         )
         with st.expander("All retained source passages"):
-            _render_retrieval_results(list(pool.evidence), key_prefix="cross-paper-evidence")
+            _render_retrieval_results(
+                list(pool.evidence),
+                key_prefix="cross-paper-evidence",
+                export_key_prefix="cross-paper-evidence" if pool.evidence else None,
+                question=pool.question,
+            )
 
 
 
@@ -400,7 +623,42 @@ def _render_consensus_disagreement(
         Classification.POTENTIAL_DISAGREEMENT: "Potential disagreement",
         Classification.INSUFFICIENT_EVIDENCE: "Insufficient evidence",
     }
-    st.caption(f"Generated by: {result.provider or 'No provider call'} · {result.model or 'No model call'}")
+    col_cap, col_exp = st.columns([4, 1], vertical_alignment="center")
+    with col_cap:
+        st.caption(f"Generated by: {result.provider or 'No provider call'} · {result.model or 'No model call'}")
+    with col_exp:
+        stem = safe_filename(f"scholarlens-consensus-{result.pool.question}", "pdf").rsplit(".", 1)[0]
+        _render_export_popover(
+            "Export synthesis",
+            [
+                (
+                    "Download PDF",
+                    lambda r=result: export_synthesis_pdf(r),
+                    f"{stem}.pdf",
+                    "application/pdf",
+                    "synthesis-export-pdf",
+                    False,
+                ),
+                (
+                    "Download Markdown",
+                    lambda r=result: export_synthesis_markdown(r),
+                    f"{stem}.md",
+                    "text/markdown",
+                    "synthesis-export-md",
+                    False,
+                ),
+                (
+                    "Download findings (CSV)",
+                    lambda r=result: export_synthesis_csv(r),
+                    f"{stem}.csv",
+                    "text/csv",
+                    "synthesis-export-csv",
+                    False,
+                ),
+            ],
+            key="synthesis-export-popover",
+            help_text="Download consensus and disagreement synthesis with citations",
+        )
     if not result.findings:
         st.info("The retained evidence did not support a cross-paper finding for this topic.")
     for finding in result.findings:
@@ -489,7 +747,42 @@ def _render_paper_analysis(
     analysis = st.session_state.analysis_result
     if analysis is None:
         return
-    st.text(f"Analysis for: {papers[analysis.paper_id]} ({analysis.paper_id})")
+    analysis_filename = papers[analysis.paper_id]
+    col_meta, col_exp = st.columns([4, 1], vertical_alignment="center")
+    with col_meta:
+        st.text(f"Analysis for: {analysis_filename} ({analysis.paper_id})")
+    with col_exp:
+        stem = safe_filename(
+            f"scholarlens-paper-analysis-{Path(analysis_filename).stem or analysis.paper_id}",
+            "pdf",
+        ).rsplit(".", 1)[0]
+        _render_export_popover(
+            "Export analysis",
+            [
+                (
+                    "Download PDF",
+                    lambda a=analysis, fn=analysis_filename: export_paper_analysis_pdf(
+                        a, source_filename=fn,
+                    ),
+                    f"{stem}.pdf",
+                    "application/pdf",
+                    "analysis-export-pdf",
+                    False,
+                ),
+                (
+                    "Download Markdown",
+                    lambda a=analysis, fn=analysis_filename: export_paper_analysis_markdown(
+                        a, source_filename=fn,
+                    ),
+                    f"{stem}.md",
+                    "text/markdown",
+                    "analysis-export-md",
+                    False,
+                ),
+            ],
+            key="analysis-export-popover",
+            help_text="Download this 11-field paper analysis with evidence citations",
+        )
     if analysis.timing is not None:
         group_detail = ""
         if analysis.timing.group_timings:
@@ -666,21 +959,56 @@ def _render_comparison_matrix(
     if matrix is None or st.session_state.comparison_matrix_paper_ids != tuple(selected_ids):
         return
 
-    col_cap, col_enlarge = st.columns([4, 1], vertical_alignment="center")
+    col_cap, col_actions = st.columns([3, 2], vertical_alignment="center")
     with col_cap:
         st.caption(
             "Descriptive comparison of extracted claims. Sentences wrap within each field; "
             "inspect each cell’s original passages below before relying on its value."
         )
-    with col_enlarge:
-        if st.button(
-            "Enlarge table",
-            icon=":material/fullscreen:",
-            key="enlarge-comparison-matrix",
-            help="Open the comparison matrix in full screen / enlarged modal view",
-            width="stretch",
-        ):
-            _render_enlarged_matrix_dialog(matrix)
+    with col_actions:
+        with st.container(horizontal=True, horizontal_alignment="right"):
+            stem = safe_filename(
+                f"scholarlens-comparison-matrix-{len(matrix.papers)}-papers",
+                "xlsx",
+            ).rsplit(".", 1)[0]
+            _render_export_popover(
+                "Export matrix",
+                [
+                    (
+                        "Download XLSX",
+                        lambda m=matrix: export_comparison_matrix_xlsx(m),
+                        f"{stem}.xlsx",
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        "comparison-export-xlsx",
+                        False,
+                    ),
+                    (
+                        "Download CSV",
+                        lambda m=matrix: export_comparison_matrix_csv(m),
+                        f"{stem}.csv",
+                        "text/csv",
+                        "comparison-export-csv",
+                        False,
+                    ),
+                    (
+                        "Download PDF",
+                        lambda m=matrix: export_comparison_matrix_pdf(m),
+                        f"{stem}.pdf",
+                        "application/pdf",
+                        "comparison-export-pdf",
+                        False,
+                    ),
+                ],
+                key="comparison-export-popover",
+                help_text="Download comparison matrix and evidence citations",
+            )
+            if st.button(
+                "Enlarge table",
+                icon=":material/fullscreen:",
+                key="enlarge-comparison-matrix",
+                help="Open the comparison matrix in full screen / enlarged modal view",
+            ):
+                _render_enlarged_matrix_dialog(matrix)
 
     _render_matrix_table(matrix)
     field_name = st.selectbox(
@@ -697,10 +1025,174 @@ def _render_comparison_matrix(
 
 
 
+def _qwen_index_signature(
+    index_signature: tuple[Any, ...] | None,
+    qwen_config: EmbeddingConfig,
+    dpi: int,
+    max_dim: int,
+) -> tuple[Any, ...]:
+    return (index_signature, qwen_config, dpi, max_dim)
+
+
+def _build_qwen_index(
+    uploaded_files: list[Any],
+    chunks: list[TextChunk],
+    index_signature: tuple[Any, ...] | None,
+    qwen_config: EmbeddingConfig,
+) -> MultimodalRetriever | None:
+    """Build or update the separate experimental Qwen index non-destructively."""
+    dpi, max_dim = visual_render_settings()
+    visual_sig = (index_signature, dpi, max_dim)
+    if st.session_state.visual_signature == visual_sig and st.session_state.page_visuals:
+        visuals: list[PageVisual] = st.session_state.page_visuals
+    else:
+        visuals = []
+        with st.status("Rendering PDF pages for visual indexing…", expanded=True) as progress:
+            for index, uploaded_file in enumerate(uploaded_files, start=1):
+                paper_id = _paper_id_for_upload(uploaded_file.name, index)
+                if paper_id in st.session_state.get("processing_failures", set()):
+                    continue
+                progress.update(label=f"Rendering {uploaded_file.name}…")
+                try:
+                    visuals.extend(
+                        render_pdf_pages(
+                            uploaded_file.getvalue(),
+                            source_filename=uploaded_file.name,
+                            paper_id=paper_id,
+                            dpi=dpi,
+                            max_dimension=max_dim,
+                        )
+                    )
+                except Exception:
+                    st.warning(f"Could not render visual pages for {uploaded_file.name}.")
+            progress.update(label=f"Rendered {len(visuals)} visual pages", state="complete", expanded=False)
+        st.session_state.page_visuals = visuals
+        st.session_state.visual_signature = visual_sig
+
+    if not chunks and not visuals:
+        st.warning("No text passages or rendered pages are available for Qwen indexing.")
+        return None
+
+    with st.status("Loading Qwen3-VL-Embedding-2B and indexing multimodal evidence…", expanded=True) as progress:
+        try:
+            embedder = _load_qwen_embedder(qwen_config)
+            retriever = MultimodalRetriever(embedder)
+            progress.update(
+                label=f"Embedding {len(chunks)} text chunks and {len(visuals)} page images…",
+            )
+            added_text, added_visual = retriever.index_multimodal(chunks, visuals)
+        except Exception as exc:
+            progress.update(label="Qwen multimodal indexing failed", state="error")
+            st.error(f"Could not build the experimental Qwen index: {exc}")
+            return None
+        progress.update(
+            label=f"Qwen multimodal index ready ({added_text} text, {added_visual} visual)",
+            state="complete",
+            expanded=False,
+        )
+    st.session_state.qwen_retriever = retriever
+    st.session_state.qwen_index_signature = _qwen_index_signature(
+        index_signature, qwen_config, dpi, max_dim,
+    )
+    return retriever
+
+
+def _resolve_vqa_page_image(result: RetrievalResult) -> bytes | None:
+    """Render a higher-res page image for Groq VQA without regenerating embeddings."""
+    dpi, max_dim = vqa_render_settings()
+    cache = st.session_state.setdefault("vqa_page_cache", {})
+    cache_key = (result.paper_id, result.page_number, dpi, max_dim)
+    if cache_key in cache:
+        return cache[cache_key]
+
+    for index, uploaded_file in enumerate(st.session_state.get("workspace_uploads", []), start=1):
+        if _paper_id_for_upload(uploaded_file.name, index) == result.paper_id:
+            try:
+                png_bytes = render_pdf_page_image(
+                    uploaded_file.getvalue(),
+                    result.page_number,
+                    dpi=dpi,
+                    max_dimension=max_dim,
+                )
+            except Exception:
+                return result.image_bytes
+            cache[cache_key] = png_bytes
+            return png_bytes
+    return result.image_bytes
+
+
+def _generate_text_or_multimodal_answer(
+    query_text: str,
+    results: list[RetrievalResult],
+    config: LLMConfig,
+    *,
+    enable_vision: bool,
+) -> GenerationResult | None:
+    """Run Groq VQA when opted in with visual evidence; otherwise keep text-only grounding."""
+    text_results = [r for r in results if r.content_type == "text"]
+    visual_results = [r for r in results if r.content_type == "page_image"]
+    if enable_vision and isinstance(config, GroqConfig) and visual_results:
+        return generate_multimodal_answer(
+            query_text,
+            text_results,
+            visual_results,
+            config=config,
+            visual_image_resolver=_resolve_vqa_page_image,
+            on_rate_limit=lambda delay: st.toast(
+                f"Groq rate limit reached. Retrying in {delay:.0f} s…",
+                icon="⏳",
+            ),
+        )
+    if not text_results and visual_results:
+        return None
+    return generate_answer(
+        query_text,
+        text_results,
+        config=config,
+        on_rate_limit=lambda delay: st.toast(
+            f"Groq rate limit reached. Retrying in {delay:.0f} s…",
+            icon="⏳",
+        ),
+    )
+
+
 def _render_single_retrieval(
-    retriever: SemanticRetriever, chunks: list[TextChunk], config: LLMConfig,
+    retriever: SemanticRetriever | MultimodalRetriever,
+    chunks: list[TextChunk],
+    config: LLMConfig,
 ) -> None:
-    st.caption("Ask questions across your research papers with verified evidence citations.")
+    is_multimodal = isinstance(retriever, MultimodalRetriever)
+    total_items = retriever.counts()["total"] if is_multimodal else len(chunks)
+    max_k = max(1, min(5, total_items))
+    st.caption(
+        "Ask questions across your research papers with verified evidence citations."
+        if not is_multimodal
+        else "Experimental multimodal retrieval (Qwen3-VL-2B): retrieves both text passages ([E#]) and rendered PDF page images ([V#])."
+    )
+    enable_groq_vqa = False
+    if is_multimodal:
+        if isinstance(config, GroqConfig):
+            enable_groq_vqa = st.checkbox(
+                "Enable Groq visual Q&A (sends up to 2 retrieved PDF page images to Groq)",
+                value=False,
+                key="enable-groq-vqa",
+                help="Opt-in: transmits up to 2 retrieved page images to Groq's external API.",
+            )
+            if enable_groq_vqa:
+                st.caption(
+                    "Privacy & verification notice: Selected PDF page images will be sent to Groq's external API. "
+                    "Visually derived claims ([V#]) are not independently verified by V1's text-only verifier."
+                )
+            else:
+                st.caption(
+                    "Visual Q&A is off: only text passages are sent to Groq. Toggle above to enable vision interpretation."
+                )
+        else:
+            st.caption(
+                "Local Ollama mode: PDF page images stay local and are never transmitted externally. "
+                "Switch LLM provider to Groq in the sidebar to opt into visual Q&A."
+            )
+
     with st.form("semantic-query", border=False):
         query_text = st.text_input(
             "Query",
@@ -712,8 +1204,8 @@ def _render_single_retrieval(
             top_k = st.number_input(
                 "Top-K results",
                 min_value=1,
-                max_value=min(5, len(chunks)),
-                value=min(5, len(chunks)),
+                max_value=max_k,
+                value=max_k,
             )
         with col_b1:
             ask_submitted = st.form_submit_button(
@@ -740,14 +1232,8 @@ def _render_single_retrieval(
             else:
                 try:
                     with st.spinner("Generating answer from retrieved evidence…"):
-                        st.session_state.generation_result = generate_answer(
-                            query_text,
-                            results,
-                            config=config,
-                            on_rate_limit=lambda delay: st.toast(
-                                f"Groq rate limit reached. Retrying in {delay:.0f} s…",
-                                icon="⏳",
-                            ),
+                        st.session_state.generation_result = _generate_text_or_multimodal_answer(
+                            query_text, results, config, enable_vision=enable_groq_vqa,
                         )
                 except GenerationError as exc:
                     st.error(str(exc))
@@ -770,6 +1256,8 @@ def _render_single_retrieval(
         return
 
     results = st.session_state.retrieval_results
+    visual_results = [r for r in results if r.content_type == "page_image"]
+    text_results = [r for r in results if r.content_type == "text"]
 
     # Answer comes first before retrieved evidence
     st.subheader("Answer from retrieved evidence")
@@ -777,37 +1265,85 @@ def _render_single_retrieval(
         f"Provider/model: {config.provider} · {config.model}. Grounded in retrieved passages below. "
         "Check each citation against its source."
     )
+    if visual_results and not (enable_groq_vqa and isinstance(config, GroqConfig)):
+        if not text_results:
+            st.info(
+                "Visual retrieval succeeded (matching PDF page images are displayed below), "
+                "but visual question answering is not active (requires Groq provider with Visual Q&A enabled)."
+            )
+        else:
+            st.info(
+                "Visual retrieval is supported (matching PDF page images are displayed below). "
+                "The text-only generation path used retrieved text passages only; enable Groq Visual Q&A above to interpret images."
+            )
     if st.button("Generate answer", key="generate-answer"):
         st.session_state.generation_result = None
         try:
             with st.spinner("Generating an answer from retrieved evidence…"):
-                st.session_state.generation_result = generate_answer(
+                st.session_state.generation_result = _generate_text_or_multimodal_answer(
                     st.session_state.retrieval_question,
                     results,
-                    config=config,
-                    on_rate_limit=lambda delay: st.toast(
-                        f"Groq rate limit reached. Retrying in {delay:.0f} s…",
-                        icon="⏳",
-                    ),
+                    config,
+                    enable_vision=enable_groq_vqa,
                 )
         except GenerationError as exc:
             st.error(str(exc))
 
     generated = st.session_state.generation_result
     if generated is not None:
-        st.text(f"Answer for: {generated.question}")
+        if getattr(generated, "vision_fallback_reason", None):
+            st.warning(
+                f"Visual Q&A fell back to text-only generation: {generated.vision_fallback_reason}"
+            )
+        if getattr(generated, "used_vision", False):
+            st.warning(
+                "Verification notice: Visually derived claims ([V#]) are generated from retrieved PDF page images "
+                "and are not independently verified by V1's text-only verifier. Inspect the [V#] page images below."
+            )
+        col_ans, col_exp = st.columns([4, 1], vertical_alignment="center")
+        with col_ans:
+            st.text(f"Answer for: {generated.question}")
+        with col_exp:
+            stem = safe_filename(f"scholarlens-answer-{generated.question}", "pdf").rsplit(".", 1)[0]
+            _render_export_popover(
+                "Export answer",
+                [
+                    (
+                        "Download PDF",
+                        lambda g=generated: export_qa_answer_pdf(g),
+                        f"{stem}.pdf",
+                        "application/pdf",
+                        "qa-export-pdf",
+                        False,
+                    ),
+                    (
+                        "Download Markdown",
+                        lambda g=generated: export_qa_answer_markdown(g),
+                        f"{stem}.md",
+                        "text/markdown",
+                        "qa-export-md",
+                        False,
+                    ),
+                ],
+                key="qa-export-popover",
+                help_text="Download this answer with cited evidence passages",
+            )
         st.caption(
             f"Generated by: {generated.provider or 'No provider call'} · "
             f"{generated.model or 'No model call (no evidence)'}"
         )
         with st.container(border=True):
-            st.markdown(generated.answer)
+            st.markdown(normalize_markdown_for_display(generated.answer))
 
     # Retrieved evidence comes below the answer
     st.divider()
     st.text(f"Retrieved for: {st.session_state.retrieval_question}")
     if results:
-        _render_retrieval_results(results)
+        _render_retrieval_results(
+            results,
+            export_key_prefix="single-retrieval",
+            question=st.session_state.retrieval_question,
+        )
     else:
         st.info("No evidence was retrieved for this question.")
 
@@ -825,11 +1361,47 @@ def _render_indexed_chunks(chunks: list[TextChunk]) -> None:
 def _render_overview(
     pages: list[PageText], chunks: list[TextChunk], config: LLMConfig,
 ) -> None:
-    col_t1, col_t2 = st.columns([4, 1])
+    col_t1, col_t2 = st.columns([3, 2], vertical_alignment="center")
     with col_t1:
         st.title("Research overview")
     with col_t2:
-        st.button("Clear workspace", on_click=_clear_workspace, key="clear-workspace")
+        bundle = _session_export_bundle(pages, chunks)
+        has_generated = bundle.has_generated_outputs()
+        has_chunks = bool(chunks)
+        with st.container(horizontal=True, horizontal_alignment="right"):
+            _render_export_popover(
+                "Export",
+                [
+                    (
+                        "Session report (PDF)",
+                        lambda b=bundle: export_session_report_pdf(b),
+                        "scholarlens-session-report.pdf",
+                        "application/pdf",
+                        "overview-export-session-pdf",
+                        not has_generated,
+                    ),
+                    (
+                        "Session report (Markdown)",
+                        lambda b=bundle: export_session_report_markdown(b),
+                        "scholarlens-session-report.md",
+                        "text/markdown",
+                        "overview-export-session-md",
+                        not has_generated,
+                    ),
+                    (
+                        "Indexed passages (CSV)",
+                        lambda c=tuple(chunks): export_indexed_passages_csv(c),
+                        "scholarlens-indexed-passages.csv",
+                        "text/csv",
+                        "overview-export-passages-csv",
+                        not has_chunks,
+                    ),
+                ],
+                key="overview-export-popover",
+                disabled=not (has_generated or has_chunks),
+                help_text="Download session research outputs or indexed passages",
+            )
+            st.button("Clear workspace", on_click=_clear_workspace, key="clear-workspace")
 
     with st.expander("Manage or add research papers", expanded=False):
         new_uploads = st.file_uploader(
@@ -949,6 +1521,36 @@ def main() -> None:
             )
             config = get_llm_config(selected_provider)
             st.caption(f"Active model: {config.model}")
+            backend_options = ("bge", "qwen")
+            default_backend = DEFAULT_EMBEDDING_BACKEND
+            try:
+                default_backend = EmbeddingConfig.from_env().backend
+            except ValueError:
+                pass
+            selected_backend = st.selectbox(
+                "Embedding backend",
+                backend_options,
+                index=backend_options.index(default_backend),
+                format_func=lambda b: (
+                    "Default · BGE-small (text)"
+                    if b == "bge"
+                    else "Experimental · Qwen3-VL-2B (multimodal)"
+                ),
+                key="embedding-backend",
+            )
+            embedding_config = EmbeddingConfig.from_env(selected_backend)
+            if selected_backend == "qwen":
+                st.caption(
+                    f"Qwen model: {embedding_config.model_name} · "
+                    f"quant={embedding_config.quantization} · "
+                    f"max_pixels={embedding_config.max_pixels}"
+                )
+                qwen_ret = st.session_state.get("qwen_retriever")
+                if qwen_ret is not None:
+                    counts = qwen_ret.counts()
+                    st.caption(
+                        f"Qwen index: {counts['text']} text, {counts['page_image']} visual pages"
+                    )
             max_words = st.number_input(
                 "Words per chunk",
                 min_value=25, max_value=1000, value=DEFAULT_CHUNK_WORDS,
@@ -958,6 +1560,12 @@ def main() -> None:
                 min_value=0, max_value=max_words - 1,
                 value=min(DEFAULT_OVERLAP_WORDS, max_words - 1),
             )
+
+    if st.session_state.active_embedding_backend not in (None, selected_backend):
+        st.session_state.retrieval_results = []
+        st.session_state.retrieval_question = None
+        st.session_state.generation_result = None
+    st.session_state.active_embedding_backend = selected_backend
 
     uploaded_files = st.session_state.workspace_uploads
     if not uploaded_files:
@@ -1039,6 +1647,15 @@ def main() -> None:
     pages = st.session_state.pages
     chunks = st.session_state.chunks
     retriever = st.session_state.retriever
+    index_signature = st.session_state.index_signature
+
+    dpi, max_dim = visual_render_settings()
+    expected_qwen_sig = _qwen_index_signature(index_signature, embedding_config, dpi, max_dim)
+    qwen_ready = (
+        selected_backend == "qwen"
+        and st.session_state.qwen_retriever is not None
+        and st.session_state.qwen_index_signature == expected_qwen_sig
+    )
 
     context = _analysis_cache_context(st.session_state.index_signature, config)
     if st.session_state.comparison_cache_context != context:
@@ -1048,31 +1665,55 @@ def main() -> None:
         st.session_state.comparison_matrix_paper_ids = None
         st.session_state.comparison_cache_context = context
 
+    if selected_backend == "qwen" and not qwen_ready and uploaded_files:
+        with st.container(border=True):
+            st.markdown("**Experimental multimodal index (Qwen3-VL-Embedding-2B)**")
+            st.caption(
+                "Build a separate Qwen multimodal index (text chunks + rendered PDF page images) "
+                "for your uploaded papers. Your existing BGE text index remains intact."
+            )
+            if st.button(
+                "Build experimental Qwen multimodal index",
+                key="build-qwen-index",
+                type="primary",
+                icon=":material/image_search:",
+            ):
+                built = _build_qwen_index(uploaded_files, chunks, index_signature, embedding_config)
+                qwen_ready = built is not None
+
     if section == "Overview":
         _render_overview(pages, chunks, config)
         return
 
-    if not pages and not chunks:
+    active_retriever = st.session_state.qwen_retriever if selected_backend == "qwen" else retriever
+
+    if selected_backend == "bge" and not pages and not chunks:
         render_empty_state(section)
         return
 
-    if retriever is None:
+    if selected_backend == "qwen" and not qwen_ready:
+        st.info(
+            "Click **Build experimental Qwen multimodal index** above to index your uploaded "
+            "papers with Qwen3-VL-Embedding-2B, or switch back to **Default · BGE-small (text)**."
+        )
+        return
+
+    if active_retriever is None:
         st.error("The index is unavailable. Return to Overview and upload the PDFs again.")
         return
 
-    index_signature = st.session_state.index_signature
     if section == "Paper analysis":
-        _render_paper_analysis(retriever, chunks, config, index_signature)
+        _render_paper_analysis(active_retriever, chunks, config, index_signature)
     elif section == "Comparison":
-        _render_comparison_matrix(retriever, chunks, config, index_signature)
+        _render_comparison_matrix(active_retriever, chunks, config, index_signature)
     elif section == "Ask papers":
         st.title("Ask papers")
-        _render_single_retrieval(retriever, chunks, config)
+        _render_single_retrieval(active_retriever, chunks, config)
         with st.expander("Ask across selected papers (structured multi-paper synthesis)", expanded=False):
-            _render_cross_paper_qa(retriever, chunks, config, index_signature)
+            _render_cross_paper_qa(active_retriever, chunks, config, index_signature)
     elif section == "Consensus & disagreement":
         st.title("Consensus & potential disagreement")
-        _render_consensus_disagreement(retriever, chunks, config, index_signature)
+        _render_consensus_disagreement(active_retriever, chunks, config, index_signature)
 
 
 

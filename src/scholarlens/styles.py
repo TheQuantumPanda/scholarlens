@@ -289,7 +289,9 @@ div[data-testid="stVerticalBlockBorderWrapper"]:hover {
 
 /* Secondary */
 .stButton > button[kind="secondary"],
-.stButton > button[data-testid="baseButton-secondary"] {
+.stButton > button[data-testid="baseButton-secondary"],
+.stDownloadButton > button,
+[data-testid="stPopover"] > button {
   background: rgba(255, 255, 255, 0.03) !important;
   border: 1px solid var(--sl-border-card) !important;
   color: var(--sl-text-2) !important;
@@ -298,10 +300,18 @@ div[data-testid="stVerticalBlockBorderWrapper"]:hover {
   transition: all 0.15s ease !important;
 }
 
-.stButton > button[kind="secondary"]:hover {
+.stButton > button[kind="secondary"]:hover,
+.stDownloadButton > button:hover,
+[data-testid="stPopover"] > button:hover {
   border-color: var(--sl-accent) !important;
   color: var(--sl-text) !important;
   background: rgba(91, 155, 213, 0.06) !important;
+}
+
+[data-testid="stPopoverBody"] {
+  background: var(--sl-bg-surface) !important;
+  border: 1px solid var(--sl-border-card) !important;
+  border-radius: var(--sl-radius-lg) !important;
 }
 
 /* Focus */
@@ -352,7 +362,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible {
   border-right: 1px solid var(--sl-border-quiet) !important;
   text-align: left !important;
   white-space: normal !important;
-  word-break: break-word !important;
+  word-break: normal !important;
   overflow-wrap: anywhere !important;
   line-height: 1.4 !important;
 }
@@ -369,7 +379,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible {
   font-size: 0.88rem !important;
   line-height: 1.6 !important;
   white-space: normal !important;
-  word-break: break-word !important;
+  word-break: normal !important;
   overflow-wrap: anywhere !important;
   vertical-align: top !important;
 }
@@ -383,8 +393,19 @@ button:focus-visible, input:focus-visible, textarea:focus-visible {
   font-weight: 600 !important;
   color: var(--sl-text) !important;
   min-width: 160px !important;
-  max-width: 200px !important;
-  background: rgba(255, 255, 255, 0.02) !important;
+  max-width: 210px !important;
+  position: sticky !important;
+  left: 0 !important;
+  z-index: 2 !important;
+}
+
+[data-testid="stTable"] th:first-child {
+  background: var(--sl-bg-raised) !important;
+  z-index: 3 !important;
+}
+
+[data-testid="stTable"] td:first-child {
+  background: var(--sl-bg-card) !important;
 }
 
 [data-testid="stTable"] td:not(:first-child),
@@ -398,6 +419,66 @@ button:focus-visible, input:focus-visible, textarea:focus-visible {
 
 [data-testid="stTable"] tr:hover td {
   background: rgba(255, 255, 255, 0.02) !important;
+}
+
+[data-testid="stTable"] tr:hover td:first-child {
+  background: var(--sl-bg-surface) !important;
+}
+
+/* ─────────────────────────────────────────────────────────
+   GENERATED MARKDOWN TABLES (Q&A / MULTIMODAL RESPONSES)
+───────────────────────────────────────────────────────── */
+[data-testid="stMarkdownContainer"] {
+  max-width: 100% !important;
+  overflow-x: auto !important;
+}
+
+[data-testid="stMarkdownContainer"] table {
+  width: 100% !important;
+  border-collapse: collapse !important;
+  margin: 0.75rem 0 !important;
+  background: var(--sl-bg-inset) !important;
+  border: 1px solid var(--sl-border-card) !important;
+  border-radius: var(--sl-radius-md) !important;
+}
+
+[data-testid="stMarkdownContainer"] th {
+  background: var(--sl-bg-raised) !important;
+  color: var(--sl-text) !important;
+  font-weight: 600 !important;
+  font-size: 0.84rem !important;
+  padding: 10px 12px !important;
+  border-bottom: 2px solid var(--sl-border-card) !important;
+  border-right: 1px solid var(--sl-border-quiet) !important;
+  text-align: left !important;
+  white-space: nowrap !important;
+}
+
+[data-testid="stMarkdownContainer"] th:last-child,
+[data-testid="stMarkdownContainer"] td:last-child {
+  border-right: none !important;
+}
+
+[data-testid="stMarkdownContainer"] td {
+  padding: 10px 12px !important;
+  border-bottom: 1px solid var(--sl-border-quiet) !important;
+  border-right: 1px solid var(--sl-border-quiet) !important;
+  color: var(--sl-text-2) !important;
+  font-size: 0.86rem !important;
+  line-height: 1.5 !important;
+  vertical-align: top !important;
+  white-space: normal !important;
+  word-break: normal !important;
+  overflow-wrap: anywhere !important;
+  min-width: 84px !important;
+}
+
+[data-testid="stMarkdownContainer"] tr:last-child td {
+  border-bottom: none !important;
+}
+
+[data-testid="stMarkdownContainer"] tr:nth-child(even) td {
+  background: rgba(255, 255, 255, 0.015) !important;
 }
 
 [data-testid="stDataFrame"] {

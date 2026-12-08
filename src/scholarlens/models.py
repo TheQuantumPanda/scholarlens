@@ -22,6 +22,19 @@ class TextChunk:
 
 
 @dataclass(frozen=True)
+class PageVisual:
+    paper_id: str
+    source_filename: str
+    page_number: int
+    visual_id: str
+    dpi: int
+    width: int
+    height: int
+    image_bytes: bytes
+    description: str
+
+
+@dataclass(frozen=True)
 class RetrievalResult:
     rank: int
     paper_id: str
@@ -30,6 +43,8 @@ class RetrievalResult:
     chunk_id: str
     text: str
     distance: float
+    content_type: str = "text"
+    image_bytes: bytes | None = None
 
 
 class AnalysisStatus(str, Enum):

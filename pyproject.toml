@@ -11,6 +11,15 @@ dependencies = [
     "pymupdf>=1.28.2",
     "sentence-transformers>=6.1.0",
     "streamlit>=1.64.0",
+    "openpyxl>=3.1.5",
+]
+
+[project.optional-dependencies]
+qwen = [
+    "accelerate>=1.16.0",
+    "bitsandbytes>=0.50.2",
+    "qwen-vl-utils>=0.0.14",
+    "torchvision>=0.29.2",
 ]
 
 [build-system]
