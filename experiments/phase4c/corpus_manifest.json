@@ -1,0 +1,647 @@
+{
+  "manifest_id": "phase4c1-source-corpus-v1",
+  "frozen_before_embedding": true,
+  "source_authority": "Original PDFs with verified SHA-256; synthetic control is fictional",
+  "source_basis": "Phase 4B corrected manifest and replay; crops reviewed in Phase 4B closeout",
+  "documents": {
+    "control-synthetic.pdf": {
+      "paper_id": "control-synthetic",
+      "sha256": "76eb8b80a100eff84e02816e03b330de06b41431fffde2a2d37f0977233dbb94",
+      "pages": 4,
+      "source_path": "artifacts/phase4b/run-001/papers/control-synthetic.pdf"
+    },
+    "unet-v1.pdf": {
+      "paper_id": "unet-v1",
+      "sha256": "a3172b2124f38e260dc2c7ed968d87c31bc94dbc19a42a7ab3dcbd7534319c44",
+      "pages": 8,
+      "source_path": "artifacts/phase4b/run-001/papers/unet-v1.pdf"
+    },
+    "resnet-cvpr2016.pdf": {
+      "paper_id": "resnet-cvpr2016",
+      "sha256": "51b5de45eb0b558b19c3affe49503cff50cb170a32de602983d6e2ec286942a7",
+      "pages": 9,
+      "source_path": "artifacts/phase4b/run-001/papers/resnet-cvpr2016.pdf"
+    },
+    "docling-techreport-v5.pdf": {
+      "paper_id": "docling-techreport-v5",
+      "sha256": "82dd470712ce8389f19f20eb9330475e2166a281f8c7990a9f1d0763d73b4d22",
+      "pages": 9,
+      "source_path": "artifacts/phase4b/run-001/papers/docling-techreport-v5.pdf"
+    }
+  },
+  "objects": [
+    {
+      "id": "control-synthetic:p1:text:795b5e288b4c",
+      "paper_id": "control-synthetic",
+      "source_filename": "control-synthetic.pdf",
+      "document_sha256": "76eb8b80a100eff84e02816e03b330de06b41431fffde2a2d37f0977233dbb94",
+      "page": 1,
+      "kind": "text",
+      "original_text": "Control passage 01: value 1 equals 1.0 mm.",
+      "source_region_pt": [
+        60.0,
+        500.475,
+        196.955,
+        510.093
+      ],
+      "representation_provenance": "manual source review of original PDF",
+      "source_note": "Exact source anchor from corrected Phase 4B manifest"
+    },
+    {
+      "id": "control-synthetic:p1:text:202a44041a50",
+      "paper_id": "control-synthetic",
+      "source_filename": "control-synthetic.pdf",
+      "document_sha256": "76eb8b80a100eff84e02816e03b330de06b41431fffde2a2d37f0977233dbb94",
+      "page": 1,
+      "kind": "text",
+      "original_text": "Control passage 05: value 5 equals 5.0 mm.",
+      "source_region_pt": [
+        60.0,
+        536.475,
+        196.955,
+        546.093
+      ],
+      "representation_provenance": "manual source review of original PDF",
+      "source_note": "Exact source anchor from corrected Phase 4B manifest"
+    },
+    {
+      "id": "control-synthetic:p1:text:8db5eb09da06",
+      "paper_id": "control-synthetic",
+      "source_filename": "control-synthetic.pdf",
+      "document_sha256": "76eb8b80a100eff84e02816e03b330de06b41431fffde2a2d37f0977233dbb94",
+      "page": 1,
+      "kind": "text",
+      "original_text": "Control passage 11: value 11 equals 11.0 mm.",
+      "source_region_pt": [
+        60.0,
+        620.475,
+        204.739,
+        630.093
+      ],
+      "representation_provenance": "manual source review of original PDF",
+      "source_note": "Exact source anchor from corrected Phase 4B manifest"
+    },
+    {
+      "id": "control-synthetic:p1:text:f0866a493e98",
+      "paper_id": "control-synthetic",
+      "source_filename": "control-synthetic.pdf",
+      "document_sha256": "76eb8b80a100eff84e02816e03b330de06b41431fffde2a2d37f0977233dbb94",
+      "page": 1,
+      "kind": "text",
+      "original_text": "Control passage 20: value 20 equals 20.0 mm.",
+      "source_region_pt": [
+        60.0,
+        701.475,
+        204.739,
+        711.093
+      ],
+      "representation_provenance": "manual source review of original PDF",
+      "source_note": "Exact source anchor from corrected Phase 4B manifest"
+    },
+    {
+      "id": "unet-v1:p1:text:ab9f9f0fa7e7",
+      "paper_id": "unet-v1",
+      "source_filename": "unet-v1.pdf",
+      "document_sha256": "a3172b2124f38e260dc2c7ed968d87c31bc94dbc19a42a7ab3dcbd7534319c44",
+      "page": 1,
+      "kind": "text",
+      "original_text": "U-Net: Convolutional Networks for Biomedical Image Segmentation",
+      "source_region_pt": [
+        141.701,
+        114.586,
+        473.83,
+        146.865
+      ],
+      "representation_provenance": "manual source review of original PDF",
+      "source_note": "Exact source anchor from corrected Phase 4B manifest"
+    },
+    {
+      "id": "unet-v1:p4:text:b00ccd345976",
+      "paper_id": "unet-v1",
+      "source_filename": "unet-v1.pdf",
+      "document_sha256": "a3172b2124f38e260dc2c7ed968d87c31bc94dbc19a42a7ab3dcbd7534319c44",
+      "page": 4,
+      "kind": "text",
+      "original_text": "The network architecture is illustrated in Figure 1.",
+      "source_region_pt": [
+        134.765,
+        204.447,
+        359.362,
+        214.41
+      ],
+      "representation_provenance": "manual source review of original PDF",
+      "source_note": "Exact source anchor from corrected Phase 4B manifest"
+    },
+    {
+      "id": "unet-v1:p4:text:b1b78a7f1766",
+      "paper_id": "unet-v1",
+      "source_filename": "unet-v1.pdf",
+      "document_sha256": "a3172b2124f38e260dc2c7ed968d87c31bc94dbc19a42a7ab3dcbd7534319c44",
+      "page": 4,
+      "kind": "text",
+      "original_text": "The contracting path follows the typical architecture of a convolutional network.",
+      "source_region_pt": [
+        134.765,
+        216.402,
+        480.656,
+        238.321
+      ],
+      "representation_provenance": "manual source review of original PDF",
+      "source_note": "Exact source anchor from corrected Phase 4B manifest"
+    },
+    {
+      "id": "unet-v1:p4:text:797b4f81f6e6",
+      "paper_id": "unet-v1",
+      "source_filename": "unet-v1.pdf",
+      "document_sha256": "a3172b2124f38e260dc2c7ed968d87c31bc94dbc19a42a7ab3dcbd7534319c44",
+      "page": 4,
+      "kind": "text",
+      "original_text": "At each downsampling step we double the number of feature channels.",
+      "source_region_pt": [
+        134.765,
+        264.223,
+        480.637,
+        286.141
+      ],
+      "representation_provenance": "manual source review of original PDF",
+      "source_note": "Exact source anchor from corrected Phase 4B manifest"
+    },
+    {
+      "id": "unet-v1:p4:text:49f64656f082",
+      "paper_id": "unet-v1",
+      "source_filename": "unet-v1.pdf",
+      "document_sha256": "a3172b2124f38e260dc2c7ed968d87c31bc94dbc19a42a7ab3dcbd7534319c44",
+      "page": 4,
+      "kind": "text",
+      "original_text": "Every step in the expansive path consists of an upsampling of the feature map",
+      "source_region_pt": [
+        134.765,
+        276.178,
+        480.637,
+        298.096
+      ],
+      "representation_provenance": "manual source review of original PDF",
+      "source_note": "Exact source anchor from corrected Phase 4B manifest"
+    },
+    {
+      "id": "resnet-cvpr2016:p1:text:614a074ee8a0",
+      "paper_id": "resnet-cvpr2016",
+      "source_filename": "resnet-cvpr2016.pdf",
+      "document_sha256": "51b5de45eb0b558b19c3affe49503cff50cb170a32de602983d6e2ec286942a7",
+      "page": 1,
+      "kind": "text",
+      "original_text": "Deep Residual Learning for Image Recognition",
+      "source_region_pt": [
+        153.448,
+        105.87,
+        441.778,
+        120.217
+      ],
+      "representation_provenance": "manual source review of original PDF",
+      "source_note": "Exact source anchor from corrected Phase 4B manifest"
+    },
+    {
+      "id": "resnet-cvpr2016:p1:text:293c295c2709",
+      "paper_id": "resnet-cvpr2016",
+      "source_filename": "resnet-cvpr2016.pdf",
+      "document_sha256": "51b5de45eb0b558b19c3affe49503cff50cb170a32de602983d6e2ec286942a7",
+      "page": 1,
+      "kind": "text",
+      "original_text": "Deeper neural networks are more difﬁcult to train.",
+      "source_region_pt": [
+        62.067,
+        246.133,
+        269.05,
+        256.095
+      ],
+      "representation_provenance": "manual source review of original PDF",
+      "source_note": "Exact source anchor from corrected Phase 4B manifest"
+    },
+    {
+      "id": "resnet-cvpr2016:p1:text:c7a2d588155e",
+      "paper_id": "resnet-cvpr2016",
+      "source_filename": "resnet-cvpr2016.pdf",
+      "document_sha256": "51b5de45eb0b558b19c3affe49503cff50cb170a32de602983d6e2ec286942a7",
+      "page": 1,
+      "kind": "text",
+      "original_text": "We present a residual learning framework to ease the training of networks",
+      "source_region_pt": [
+        50.112,
+        246.133,
+        286.365,
+        280.005
+      ],
+      "representation_provenance": "manual source review of original PDF",
+      "source_note": "Exact source anchor from corrected Phase 4B manifest"
+    },
+    {
+      "id": "resnet-cvpr2016:p1:text:a91b2885190f",
+      "paper_id": "resnet-cvpr2016",
+      "source_filename": "resnet-cvpr2016.pdf",
+      "document_sha256": "51b5de45eb0b558b19c3affe49503cff50cb170a32de602983d6e2ec286942a7",
+      "page": 1,
+      "kind": "text",
+      "original_text": "On the ImageNet dataset we evaluate residual nets with a depth of up to 152 layers",
+      "source_region_pt": [
+        50.112,
+        341.776,
+        286.364,
+        363.694
+      ],
+      "representation_provenance": "manual source review of original PDF",
+      "source_note": "Exact source anchor from corrected Phase 4B manifest"
+    },
+    {
+      "id": "resnet-cvpr2016:p2:text:8d1472df3982",
+      "paper_id": "resnet-cvpr2016",
+      "source_filename": "resnet-cvpr2016.pdf",
+      "document_sha256": "51b5de45eb0b558b19c3affe49503cff50cb170a32de602983d6e2ec286942a7",
+      "page": 2,
+      "kind": "text",
+      "original_text": "In this paper, we address the degradation problem by introducing a deep residual learning framework.",
+      "source_region_pt": [
+        50.112,
+        207.497,
+        286.365,
+        229.415
+      ],
+      "representation_provenance": "manual source review of original PDF",
+      "source_note": "Exact source anchor from corrected Phase 4B manifest"
+    },
+    {
+      "id": "resnet-cvpr2016:p3:text:7ae5f9175275",
+      "paper_id": "resnet-cvpr2016",
+      "source_filename": "resnet-cvpr2016.pdf",
+      "document_sha256": "51b5de45eb0b558b19c3affe49503cff50cb170a32de602983d6e2ec286942a7",
+      "page": 3,
+      "kind": "text",
+      "original_text": "Let us consider H(x) as an underlying mapping",
+      "source_region_pt": [
+        62.067,
+        147.644,
+        261.829,
+        157.606
+      ],
+      "representation_provenance": "manual source review of original PDF",
+      "source_note": "Exact source anchor from corrected Phase 4B manifest"
+    },
+    {
+      "id": "resnet-cvpr2016:p3:text:02423050bf6e",
+      "paper_id": "resnet-cvpr2016",
+      "source_filename": "resnet-cvpr2016.pdf",
+      "document_sha256": "51b5de45eb0b558b19c3affe49503cff50cb170a32de602983d6e2ec286942a7",
+      "page": 3,
+      "kind": "text",
+      "original_text": "The original function thus becomes F(x)+x.",
+      "source_region_pt": [
+        50.114,
+        267.197,
+        286.368,
+        289.208
+      ],
+      "representation_provenance": "manual source review of original PDF",
+      "source_note": "Exact source anchor from corrected Phase 4B manifest"
+    },
+    {
+      "id": "docling-techreport-v5:p1:text:3bb7c766f2ee",
+      "paper_id": "docling-techreport-v5",
+      "source_filename": "docling-techreport-v5.pdf",
+      "document_sha256": "82dd470712ce8389f19f20eb9330475e2166a281f8c7990a9f1d0763d73b4d22",
+      "page": 1,
+      "kind": "text",
+      "original_text": "Docling Technical Report",
+      "source_region_pt": [
+        108.0,
+        224.026,
+        399.412,
+        742.043
+      ],
+      "representation_provenance": "manual source review of original PDF",
+      "source_note": "Exact source anchor from corrected Phase 4B manifest"
+    },
+    {
+      "id": "docling-techreport-v5:p2:text:669f29dde49f",
+      "paper_id": "docling-techreport-v5",
+      "source_filename": "docling-techreport-v5.pdf",
+      "document_sha256": "82dd470712ce8389f19f20eb9330475e2166a281f8c7990a9f1d0763d73b4d22",
+      "page": 2,
+      "kind": "text",
+      "original_text": "Here is what Docling delivers today:",
+      "source_region_pt": [
+        108.0,
+        74.407,
+        253.972,
+        84.37
+      ],
+      "representation_provenance": "manual source review of original PDF",
+      "source_note": "Exact source anchor from corrected Phase 4B manifest"
+    },
+    {
+      "id": "docling-techreport-v5:p2:text:49b685ab905d",
+      "paper_id": "docling-techreport-v5",
+      "source_filename": "docling-techreport-v5.pdf",
+      "document_sha256": "82dd470712ce8389f19f20eb9330475e2166a281f8c7990a9f1d0763d73b4d22",
+      "page": 2,
+      "kind": "text",
+      "original_text": "Converts PDF documents to JSON or Markdown format, stable and lightning fast",
+      "source_region_pt": [
+        143.865,
+        95.7,
+        468.397,
+        105.663
+      ],
+      "representation_provenance": "manual source review of original PDF",
+      "source_note": "Exact source anchor from corrected Phase 4B manifest"
+    },
+    {
+      "id": "docling-techreport-v5:p2:text:7953b8c1d40e",
+      "paper_id": "docling-techreport-v5",
+      "source_filename": "docling-techreport-v5.pdf",
+      "document_sha256": "82dd470712ce8389f19f20eb9330475e2166a281f8c7990a9f1d0763d73b4d22",
+      "page": 2,
+      "kind": "text",
+      "original_text": "Understands detailed page layout, reading order, locates figures",
+      "source_region_pt": [
+        143.865,
+        110.564,
+        401.538,
+        120.527
+      ],
+      "representation_provenance": "manual source review of original PDF",
+      "source_note": "Exact source anchor from corrected Phase 4B manifest"
+    },
+    {
+      "id": "docling-techreport-v5:p2:text:177cfc5bf952",
+      "paper_id": "docling-techreport-v5",
+      "source_filename": "docling-techreport-v5.pdf",
+      "document_sha256": "82dd470712ce8389f19f20eb9330475e2166a281f8c7990a9f1d0763d73b4d22",
+      "page": 2,
+      "kind": "text",
+      "original_text": "Can leverage different accelerators (GPU, MPS, etc).",
+      "source_region_pt": [
+        143.865,
+        191.837,
+        355.411,
+        201.8
+      ],
+      "representation_provenance": "manual source review of original PDF",
+      "source_note": "Exact source anchor from corrected Phase 4B manifest"
+    },
+    {
+      "id": "docling-techreport-v5:p3:text:f9597fe2e551",
+      "paper_id": "docling-techreport-v5",
+      "source_filename": "docling-techreport-v5.pdf",
+      "document_sha256": "82dd470712ce8389f19f20eb9330475e2166a281f8c7990a9f1d0763d73b4d22",
+      "page": 3,
+      "kind": "text",
+      "original_text": "Figure 1: Sketch of Docling’s default processing pipeline.",
+      "source_region_pt": [
+        108.0,
+        220.927,
+        342.749,
+        230.89
+      ],
+      "representation_provenance": "manual source review of original PDF",
+      "source_note": "Exact source anchor from corrected Phase 4B manifest"
+    },
+    {
+      "id": "docling-techreport-v5:p4:text:917004bada3c",
+      "paper_id": "docling-techreport-v5",
+      "source_filename": "docling-techreport-v5.pdf",
+      "document_sha256": "82dd470712ce8389f19f20eb9330475e2166a281f8c7990a9f1d0763d73b4d22",
+      "page": 4,
+      "kind": "text",
+      "original_text": "The Docling pipeline feeds all table objects detected in the layout analysis to the TableFormer model",
+      "source_region_pt": [
+        108.0,
+        74.407,
+        501.513,
+        84.37
+      ],
+      "representation_provenance": "manual source review of original PDF",
+      "source_note": "Exact source anchor from corrected Phase 4B manifest"
+    },
+    {
+      "id": "docling-techreport-v5:p4:text:bfb0d8208889",
+      "paper_id": "docling-techreport-v5",
+      "source_filename": "docling-techreport-v5.pdf",
+      "document_sha256": "82dd470712ce8389f19f20eb9330475e2166a281f8c7990a9f1d0763d73b4d22",
+      "page": 4,
+      "kind": "text",
+      "original_text": "Typical tables require between 2 and 6 seconds to be processed on a standard CPU",
+      "source_region_pt": [
+        108.0,
+        107.134,
+        504.003,
+        128.006
+      ],
+      "representation_provenance": "manual source review of original PDF",
+      "source_note": "Exact source anchor from corrected Phase 4B manifest"
+    },
+    {
+      "id": "control-synthetic:p1:table:5ebd13853fab",
+      "paper_id": "control-synthetic",
+      "source_filename": "control-synthetic.pdf",
+      "document_sha256": "76eb8b80a100eff84e02816e03b330de06b41431fffde2a2d37f0977233dbb94",
+      "page": 1,
+      "kind": "table",
+      "original_text": "Condition | Value; A | 17.5 mm; B | 21.0 mm",
+      "source_region_pt": [
+        58.337,
+        158.936,
+        360.591,
+        256.955
+      ],
+      "representation_provenance": "manual source review of original PDF",
+      "source_note": "Table values manually transcribed from original PDF; parser output quarantined",
+      "asset_path": "artifacts/phase4b/evaluation-v2/run-005-normalized-r4/warm/crops/control-synthetic:p1:table1:e3b0c44298fc.png",
+      "asset_sha256": "43255e8f40b580d91a63ec7681bff03025466027d1266c4b9793b72c91fae56b",
+      "associated_caption": null
+    },
+    {
+      "id": "unet-v1:p6:table:5c8bff961b94",
+      "paper_id": "unet-v1",
+      "source_filename": "unet-v1.pdf",
+      "document_sha256": "a3172b2124f38e260dc2c7ed968d87c31bc94dbc19a42a7ab3dcbd7534319c44",
+      "page": 6,
+      "kind": "table",
+      "original_text": "Table 1 EM segmentation ranking: u-net rank 1, warping error 0.000353, Rand error 0.0382, pixel error 0.0611",
+      "source_region_pt": [
+        159.687,
+        556.312,
+        452.286,
+        663.172
+      ],
+      "representation_provenance": "manual source review of original PDF",
+      "source_note": "Table values manually transcribed from original PDF; parser output quarantined",
+      "asset_path": "artifacts/phase4b/evaluation-v2/run-005-normalized-r4/warm/crops/unet-v1:p6:table1:e3b0c44298fc.png",
+      "asset_sha256": "55fc3373b334771b4145630d816cbba1d7234236fb579ac04662eb3471f06b4e",
+      "associated_caption": "Table 1. Ranking on the EM segmentation challenge [14] (march 6th, 2015), sorted by warping error."
+    },
+    {
+      "id": "resnet-cvpr2016:p5:table:c99914374aad",
+      "paper_id": "resnet-cvpr2016",
+      "source_filename": "resnet-cvpr2016.pdf",
+      "document_sha256": "51b5de45eb0b558b19c3affe49503cff50cb170a32de602983d6e2ec286942a7",
+      "page": 5,
+      "kind": "table",
+      "original_text": "Table 2 ImageNet top-1 error, 10-crop testing: 34-layer plain 28.54%, ResNet 25.03%",
+      "source_region_pt": [
+        92.697,
+        441.657,
+        243.085,
+        480.873
+      ],
+      "representation_provenance": "manual source review of original PDF",
+      "source_note": "Table values manually transcribed from original PDF; parser output quarantined; corrects Phase 4B Table 1/Table 2 mismatch",
+      "asset_path": "artifacts/phase4b/evaluation-v2/run-005-normalized-r4/warm/crops/resnet-cvpr2016:p5:table2:e3b0c44298fc.png",
+      "asset_sha256": "2a3028e2c95a05d1748a5d99302be0f9f533609bef0c979341102213e1d3186e",
+      "associated_caption": "Figure 4. Training on ImageNet. Thin curves denote training error, and bold curves denote validation error of the center crops. Left: plain networks of 18 and 34 layers. Right: ResNets of 18 and 34 layers. In this plot, the residual networks have no extra parameter compared to their plain counterparts."
+    },
+    {
+      "id": "docling-techreport-v5:p5:table:161d5281b4b8",
+      "paper_id": "docling-techreport-v5",
+      "source_filename": "docling-techreport-v5.pdf",
+      "document_sha256": "82dd470712ce8389f19f20eb9330475e2166a281f8c7990a9f1d0763d73b4d22",
+      "page": 5,
+      "kind": "table",
+      "original_text": "Table 1 Docling runtime, Apple M3 Max, 4 threads: native 177 s and 1.27 pages/s; pypdfium 103 s and 2.18 pages/s",
+      "source_region_pt": [
+        133.463,
+        157.017,
+        478.261,
+        249.615
+      ],
+      "representation_provenance": "manual source review of original PDF",
+      "source_note": "Table values manually transcribed from original PDF; parser output quarantined",
+      "asset_path": "artifacts/phase4b/evaluation-v2/run-005-normalized-r4/warm/crops/docling-techreport-v5:p5:table1:e3b0c44298fc.png",
+      "asset_sha256": "652a5fe4d12019f5ad4aef84f29ef00fc23c10283cddc62a79877cfe0490c9c8",
+      "associated_caption": "Table 1: Runtime characteristics of Docling with the standard model pipeline and settings, on our test dataset of 225 pages, on two different systems. OCR is disabled. We show the time-to-solution (TTS), computed throughput in pages per second, and the peak memory used (resident set size) for both the Docling-native PDF backend and for the pypdfium backend, using 4 and 16 threads."
+    },
+    {
+      "id": "unet-v1:p2:figure:d15a35c539a4",
+      "paper_id": "unet-v1",
+      "source_filename": "unet-v1.pdf",
+      "document_sha256": "a3172b2124f38e260dc2c7ed968d87c31bc94dbc19a42a7ab3dcbd7534319c44",
+      "page": 2,
+      "kind": "figure",
+      "original_text": "U-Net Figure 1: contracting and expansive paths with copied feature maps",
+      "source_region_pt": [
+        135.689,
+        99.033,
+        473.079,
+        337.259
+      ],
+      "representation_provenance": "manual source review of original PDF",
+      "source_note": "Source caption and complete crop reviewed in Phase 4B closeout",
+      "asset_path": "artifacts/phase4b/evaluation-v2/run-005-normalized-r4/warm/crops/unet-v1:p2:picture1:e3b0c44298fc.png",
+      "asset_sha256": "11e2fd4c0f1ba9426cd6028c04c195b9f3698603808b667752c2b28fe3ce0761",
+      "associated_caption": "Fig. 1. U-net architecture (example for 32x32 pixels in the lowest resolution). Each blue box corresponds to a multi-channel feature map. The number of channels is denoted on top of the box. The x-y-size is provided at the lower left edge of the box. White boxes represent copied feature maps. The arrows denote the different operations."
+    },
+    {
+      "id": "unet-v1:p3:figure:1b30e5e6e7ac",
+      "paper_id": "unet-v1",
+      "source_filename": "unet-v1.pdf",
+      "document_sha256": "a3172b2124f38e260dc2c7ed968d87c31bc94dbc19a42a7ab3dcbd7534319c44",
+      "page": 3,
+      "kind": "figure",
+      "original_text": "U-Net Figure 2: overlap-tile segmentation with mirrored border input",
+      "source_region_pt": [
+        186.121,
+        115.132,
+        427.463,
+        225.989
+      ],
+      "representation_provenance": "manual source review of original PDF",
+      "source_note": "Source caption and complete crop reviewed in Phase 4B closeout",
+      "asset_path": "artifacts/phase4b/evaluation-v2/run-005-normalized-r4/warm/crops/unet-v1:p3:picture1:e3b0c44298fc.png",
+      "asset_sha256": "2f4c095a35b97a7b6253bdd989bef0e7d7d106849961017c575efaa06ea38de5",
+      "associated_caption": "Fig. 2. Overlap-tile strategy for seamless segmentation of arbitrary large images (here segmentation of neuronal structures in EM stacks). Prediction of the segmentation in the yellow area, requires image data within the blue area as input. Missing input data is extrapolated by mirroring"
+    },
+    {
+      "id": "unet-v1:p5:figure:680ef28300af",
+      "paper_id": "unet-v1",
+      "source_filename": "unet-v1.pdf",
+      "document_sha256": "a3172b2124f38e260dc2c7ed968d87c31bc94dbc19a42a7ab3dcbd7534319c44",
+      "page": 5,
+      "kind": "figure",
+      "original_text": "U-Net Figure 3: HeLa DIC image, segmentation overlay, mask and loss-weight map",
+      "source_region_pt": [
+        141.383,
+        114.747,
+        472.845,
+        187.744
+      ],
+      "representation_provenance": "manual source review of original PDF",
+      "source_note": "Source caption and complete crop reviewed in Phase 4B closeout",
+      "asset_path": "artifacts/phase4b/evaluation-v2/run-005-normalized-r4/warm/crops/unet-v1:p5:picture1:e3b0c44298fc.png",
+      "asset_sha256": "5b08558205c62334bf89ba5f9201107a1bab63d8c8f7b7fea8d6fd4c8d134f57",
+      "associated_caption": "Fig. 3. HeLa cells on glass recorded with DIC (differential interference contrast) microscopy. (a) raw image. (b) overlay with ground truth segmentation. Different colors indicate different instances of the HeLa cells. (c) generated segmentation mask (white: foreground, black: background). (d) map with a pixel-wise loss weight to force the network to learn the border pixels."
+    },
+    {
+      "id": "unet-v1:p7:figure:2d43644df3c8",
+      "paper_id": "unet-v1",
+      "source_filename": "unet-v1.pdf",
+      "document_sha256": "a3172b2124f38e260dc2c7ed968d87c31bc94dbc19a42a7ab3dcbd7534319c44",
+      "page": 7,
+      "kind": "figure",
+      "original_text": "U-Net Figure 4: ISBI cell tracking examples and segmentation results",
+      "source_region_pt": [
+        135.888,
+        114.568,
+        479.376,
+        187.625
+      ],
+      "representation_provenance": "manual source review of original PDF",
+      "source_note": "Source caption and complete crop reviewed in Phase 4B closeout",
+      "asset_path": "artifacts/phase4b/evaluation-v2/run-005-normalized-r4/warm/crops/unet-v1:p7:picture1:e3b0c44298fc.png",
+      "asset_sha256": "7ecf4d7b63c39ce4979a75e157e49c247f169a0139696185e169ea221122c017",
+      "associated_caption": "Fig. 4. Result on the ISBI cell tracking challenge. (a) part of an input image of the \"PhC-U373\" data set. (b) Segmentation result (cyan mask) with manual ground truth (yellow border) (c) input image of the \"DIC-HeLa\" data set. (d) Segmentation result (random colored masks) with manual ground truth (yellow border)."
+    },
+    {
+      "id": "resnet-cvpr2016:p2:figure:6ca3192e8a1f",
+      "paper_id": "resnet-cvpr2016",
+      "source_filename": "resnet-cvpr2016.pdf",
+      "document_sha256": "51b5de45eb0b558b19c3affe49503cff50cb170a32de602983d6e2ec286942a7",
+      "page": 2,
+      "kind": "figure",
+      "original_text": "ResNet Figure 2: residual learning building block with shortcut connection",
+      "source_region_pt": [
+        97.241,
+        79.622,
+        232.131,
+        153.963
+      ],
+      "representation_provenance": "manual source review of original PDF",
+      "source_note": "Source caption and complete crop reviewed in Phase 4B closeout",
+      "asset_path": "artifacts/phase4b/evaluation-v2/run-005-normalized-r4/warm/crops/resnet-cvpr2016:p2:picture1:e3b0c44298fc.png",
+      "asset_sha256": "f8dd8c74cb1e3d09c3f87c8a21a205f84e7cb5ab37e5cd90e0fba5241fe77299",
+      "associated_caption": "Figure 2. Residual learning: a building block."
+    },
+    {
+      "id": "docling-techreport-v5:p3:figure:76592ad87c87",
+      "paper_id": "docling-techreport-v5",
+      "source_filename": "docling-techreport-v5.pdf",
+      "document_sha256": "82dd470712ce8389f19f20eb9330475e2166a281f8c7990a9f1d0763d73b4d22",
+      "page": 3,
+      "kind": "figure",
+      "original_text": "Docling Figure 1: default document processing pipeline",
+      "source_region_pt": [
+        109.745,
+        72.54,
+        502.24,
+        210.265
+      ],
+      "representation_provenance": "manual source review of original PDF",
+      "source_note": "Source caption and complete crop reviewed in Phase 4B closeout",
+      "asset_path": "artifacts/phase4b/evaluation-v2/run-005-normalized-r4/warm/crops/docling-techreport-v5:p3:picture1:e3b0c44298fc.png",
+      "asset_sha256": "782c12e52c5bfda288b5a003766b5e21719ceb988407d33a45db92e5720740d5",
+      "associated_caption": "Figure 1: Sketch of Docling's default processing pipeline. The inner part of the model pipeline is easily customizable and extensible."
+    }
+  ],
+  "quarantine": [
+    "U-Net page 6 merged or shifted parser table cells",
+    "Phase 4B section labels are not verified headings",
+    "Model-predicted crop boxes fail strict geometry tolerance"
+  ]
+}
