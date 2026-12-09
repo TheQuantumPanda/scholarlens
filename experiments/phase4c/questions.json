@@ -1,0 +1,168 @@
+{
+  "judgment_set": "phase4c1-judgments-v1",
+  "frozen_before_embedding": true,
+  "top_k": 5,
+  "questions": [
+    {
+      "id": "T01",
+      "category": "table",
+      "question": "In the synthetic measurement table, what value is listed for condition A?",
+      "required_groups": [
+        [
+          "control-synthetic:p1:table:5ebd13853fab"
+        ]
+      ],
+      "scope_papers": [
+        "control-synthetic"
+      ]
+    },
+    {
+      "id": "T02",
+      "category": "table",
+      "question": "Which challenge submission is ranked first by warping error, and what is its reported error?",
+      "required_groups": [
+        [
+          "unet-v1:p6:table:5c8bff961b94"
+        ]
+      ],
+      "scope_papers": [
+        "unet-v1"
+      ]
+    },
+    {
+      "id": "T03",
+      "category": "table",
+      "question": "How do the 34-layer plain network and residual network compare in ImageNet top-1 error?",
+      "required_groups": [
+        [
+          "resnet-cvpr2016:p5:table:c99914374aad"
+        ]
+      ],
+      "scope_papers": [
+        "resnet-cvpr2016"
+      ]
+    },
+    {
+      "id": "T04",
+      "category": "table",
+      "question": "For four threads on Apple M3 Max, how do the two PDF backends compare in processing throughput?",
+      "required_groups": [
+        [
+          "docling-techreport-v5:p5:table:161d5281b4b8"
+        ]
+      ],
+      "scope_papers": [
+        "docling-techreport-v5"
+      ]
+    },
+    {
+      "id": "F01",
+      "category": "figure",
+      "question": "Which diagram shows a segmentation network that copies feature maps across contracting and expanding paths?",
+      "required_groups": [
+        [
+          "unet-v1:p2:figure:d15a35c539a4"
+        ]
+      ],
+      "scope_papers": [
+        "unet-v1"
+      ]
+    },
+    {
+      "id": "F02",
+      "category": "figure",
+      "question": "Which visual explains how mirroring provides context near image boundaries during tiled segmentation?",
+      "required_groups": [
+        [
+          "unet-v1:p3:figure:1b30e5e6e7ac"
+        ]
+      ],
+      "scope_papers": [
+        "unet-v1"
+      ]
+    },
+    {
+      "id": "F03",
+      "category": "figure",
+      "question": "Which diagram depicts a shortcut that adds an input to a learned residual mapping?",
+      "required_groups": [
+        [
+          "resnet-cvpr2016:p2:figure:6ca3192e8a1f"
+        ]
+      ],
+      "scope_papers": [
+        "resnet-cvpr2016"
+      ]
+    },
+    {
+      "id": "F04",
+      "category": "figure",
+      "question": "Which visual lays out the customizable stages of a document conversion pipeline?",
+      "required_groups": [
+        [
+          "docling-techreport-v5:p3:figure:76592ad87c87"
+        ]
+      ],
+      "scope_papers": [
+        "docling-techreport-v5"
+      ]
+    },
+    {
+      "id": "X01",
+      "category": "text",
+      "question": "What happens to the number of feature channels after each downsampling step in the biomedical segmentation network?",
+      "required_groups": [
+        [
+          "unet-v1:p4:text:797b4f81f6e6"
+        ]
+      ],
+      "scope_papers": [
+        "unet-v1"
+      ]
+    },
+    {
+      "id": "X02",
+      "category": "text",
+      "question": "What maximum network depth was evaluated on ImageNet in the residual learning paper?",
+      "required_groups": [
+        [
+          "resnet-cvpr2016:p1:text:a91b2885190f"
+        ]
+      ],
+      "scope_papers": [
+        "resnet-cvpr2016"
+      ]
+    },
+    {
+      "id": "X03",
+      "category": "text",
+      "question": "Which model receives detected table objects inside the document conversion pipeline?",
+      "required_groups": [
+        [
+          "docling-techreport-v5:p4:text:917004bada3c"
+        ]
+      ],
+      "scope_papers": [
+        "docling-techreport-v5"
+      ]
+    },
+    {
+      "id": "C01",
+      "category": "cross-paper",
+      "question": "How do the U-Net encoder and ResNet residual mapping each change how information flows through their networks?",
+      "required_groups": [
+        [
+          "unet-v1:p4:text:b1b78a7f1766"
+        ],
+        [
+          "resnet-cvpr2016:p3:text:02423050bf6e"
+        ]
+      ],
+      "scope_papers": [
+        "resnet-cvpr2016",
+        "unet-v1"
+      ]
+    }
+  ],
+  "judgment_rule": "Success requires at least one retrieved object from each required group; C01 requires both papers."
+}
