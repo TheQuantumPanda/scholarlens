@@ -1,126 +1,83 @@
 # RAG Pipeline Deep Dive
 
-This document details the retrieval-augmented generation (RAG) pipeline in ScholarLens, from PDF ingestion to evidence verification and UI citation rendering.
+This document details the retrieval-augmented generation (RAG) pipelines in ScholarLens V1, covering both the **default text workflow** (`BAAI/bge-small-en-v1.5`) and the **experimental multimodal workflow** (`Qwen/Qwen3-VL-Embedding-2B` + opt-in Groq VQA).
 
 ---
 
-## End-to-End Pipeline Steps
+## End-to-End Pipeline
 
 ```mermaid
 flowchart TD
-    A["1. PDF Document Upload"] --> B["2. PyMuPDF Page Text Extraction"]
+    A["1. PDF Upload (1–5 files)"] --> B["2. PyMuPDF Page Text Extraction"]
     B --> C["3. Page-Bounded Chunking (250w / 30w overlap)"]
-    C --> D["4. Provenance Metadata Tagging (paper, page, chunk)"]
-    D --> E["5. BGE-small Vector Embedding (384-dim)"]
-    E --> F["6. In-Memory ChromaDB Cosine Indexing"]
-    F --> G["7. Semantic Retrieval (Global or Paper-Scoped)"]
-    G --> H["8. Candidate Filtering & Budget Allocation"]
-    H --> I["9. Prompt Construction & Schema Formatting"]
+    C --> D["4. Provenance Tagging (paper_id, page, chunk_id)"]
+    D --> E["5a. Default: BGE-small Embedding (384-d)"]
+    E --> F["6a. In-Memory ChromaDB (SemanticRetriever)"]
+
+    A -. "Optional Qwen build" .-> R["2b. PyMuPDF Page Render (120 DPI, max 1400px)"]
+    D -.-> Q["5b. Experimental: Qwen3-VL-2B Text + Image Embedding (2048-d)"]
+    R -.-> Q
+    Q -.-> M["6b. Separate ChromaDB (MultimodalRetriever)"]
+    M -.-> MB["7b. Modality Balancing (up to 2 [V#] slots)"]
+
+    F --> G["7a. Retrieval (Global Top-K or Paper-Scoped)"]
+    G --> H["8. Candidate Filtering & Token Budget (2,000 est. tokens)"]
+    H --> I["9. Prompt Construction & JSON Schema Formatting"]
     I --> J["10. LLM Generation (Groq / Ollama)"]
-    J --> K["11. Strict Pydantic Output Validation"]
-    K --> L["12. Claim-to-Evidence Verification"]
-    L --> M["13. Application Citation Resolution & UI Rendering"]
+    MB -. "Single Q&A only" .-> J
+    J --> K["11. Strict Pydantic Validation"]
+    K --> L["12. Text Claim Verification (verify_claims)"]
+    L --> N["13. Provenance UI & PDF/MD/CSV/XLSX Exports"]
 ```
 
-### 1. PDF Text Extraction
+---
+
+### 1. PDF Text Extraction & Optional Page Rendering
 - Implemented in [`src/scholarlens/pdf.py`](../src/scholarlens/pdf.py).
-- Extracts clean page text sequentially using PyMuPDF (`fitz`).
-- Handles text-based PDFs. Generates canonical `paper_id`s derived from filenames.
+- `extract_pdf_pages` extracts embedded page text sequentially using PyMuPDF while recording `paper_id`, `source_filename`, and 1-based `page_number`.
+- When building the experimental Qwen index, `render_pdf_pages` renders each page to bounded PNG bytes (`SCHOLARLENS_VISUAL_RENDER_DPI=120`, `SCHOLARLENS_VISUAL_MAX_DIM=1400`). During opt-in Groq VQA, `render_pdf_page_image` re-renders up to 2 selected pages at higher resolution (`SCHOLARLENS_VQA_RENDER_DPI=180`, `SCHOLARLENS_VQA_MAX_DIM=1800`).
 
 ### 2. Page-Bounded Chunking
 - Implemented in [`src/scholarlens/chunking.py`](../src/scholarlens/chunking.py).
-- Uses a word-based sliding window: **250 words per chunk** with **30 words overlap**.
-- **Crucial Boundary**: Chunks never cross page boundaries. This preserves unambiguous page attribution for every chunk.
+- Word-based sliding window: default **250 words per chunk** with **30 words overlap**.
+- Chunks never cross page boundaries, ensuring exact page attribution for every chunk.
 
-### 3. Provenance Metadata Tagging
-- Each `TextChunk` records:
-  - `paper_id`: Canonical identifier of the paper.
-  - `source_filename`: Original PDF name.
-  - `page_number`: 1-based page number.
-  - `chunk_id`: Deterministic chunk identifier (e.g., `chunk-0001:p1-c1`).
-  - `text`: Verbatim chunk text.
-
-### 4. Embedding Generation
+### 3. Embedding Backends
 - Implemented in [`src/scholarlens/embeddings.py`](../src/scholarlens/embeddings.py).
-- Uses `BAAI/bge-small-en-v1.5` loaded locally via SentenceTransformers.
-- Generates 384-dimensional dense vectors normalized for cosine distance.
-- Model weights are cached locally in the user's Hugging Face cache.
+- **Default (`bge`)**: `SentenceTransformerEmbedder` wraps `BAAI/bge-small-en-v1.5` (384 dimensions, normalized embeddings).
+- **Experimental (`qwen`)**: `Qwen3VLEmbedder` wraps `Qwen/Qwen3-VL-Embedding-2B` (2048 dimensions, pinned revision `9f2f7e710d6d81056aa5c0a4f04764fec6bb7bda`). Runtime selection (`SCHOLARLENS_QWEN_QUANTIZATION=auto`) chooses 4-bit NF4 when free CUDA VRAM < 8 GiB, `bfloat16` when >= 8 GiB, or CPU `float32` when CUDA is unavailable.
 
-### 5. In-Memory Vector Indexing
+### 4. Vector Indexing & Modality Balancing
 - Implemented in [`src/scholarlens/retrieval.py`](../src/scholarlens/retrieval.py).
-- Creates an ephemeral Chroma collection configured with `hnsw:space: "cosine"`.
-- All chunks across uploaded papers are indexed with metadata tags enabling both global and paper-filtered searches.
+- `SemanticRetriever` and `MultimodalRetriever` use separate `chromadb.EphemeralClient()` collections configured with `hnsw:space: "cosine"`. BGE and Qwen embeddings are never mixed in the same collection.
+- **Modality balancing (`MultimodalRetriever._balanced_query`)**: Because text chunks routinely achieve lower cosine distances than full-page images for the same query, `MultimodalRetriever.query(..., balance_modalities=True)` reserves up to `min(2, top_k // 2)` slots for `page_image` hits using a single query embedding so relevant figures and tables are not crowded out.
+- **Structured extraction safety**: `MultimodalRetriever.query_paper` defaults to `content_types=("text",)` so structured analysis, comparison, cross-paper Q&A, and consensus workflows stay strictly text-grounded.
 
-### 6. Semantic Retrieval
-- Two retrieval access patterns:
-  - **Global Top-K Query**: Searches all indexed papers for interactive exploration.
-  - **Scoped Query (`query_paper`)**: Applies a Chroma metadata filter `{"paper_id": paper_id}` prior to nearest-neighbor search, ensuring equal opportunity and isolating individual papers.
+### 5. Candidate Filtering & Token Budgeting
+- Implemented in [`src/scholarlens/cross_paper.py`](../src/scholarlens/cross_paper.py), [`src/scholarlens/candidate_filter.py`](../src/scholarlens/candidate_filter.py), and [`src/scholarlens/budget.py`](../src/scholarlens/budget.py).
+- Cross-paper and consensus workflows retrieve up to **Top 3 candidates per paper**, filter obvious caption/reference boilerplate, merge candidates round-robin by rank (ties broken by cosine distance), and cap the retained pool at **6 chunks** within a **2,000 estimated prompt token** budget (6 bytes/token × 1.60 safety factor).
 
-### 7. Evidence Filtering & Candidate Selection
-- Implemented in [`src/scholarlens/cross_paper.py`](../src/scholarlens/cross_paper.py) and [`src/scholarlens/candidate_filter.py`](../src/scholarlens/candidate_filter.py).
-- For multi-paper cross-paper Q&A:
-  - Retrieves up to **Top 3 candidates per paper**.
-  - Merges candidates using a round-robin priority: rank-1 candidates from each paper compete first, followed by rank-2 and rank-3.
-  - Ties are broken by cosine distance.
-  - Limits final retained pool to **at most 6 chunks**.
-  - A fallback mechanism ensures balanced representation across at least two papers where possible.
-
-### 8. Prompt Construction & Token Budgets
-- Implemented in [`src/scholarlens/budget.py`](../src/scholarlens/budget.py).
-- Evaluated budget limit: **2,000 estimated prompt tokens**.
-- Token estimation heuristic: 6 bytes per token with a conservative 1.60x safety multiplier for structured schemas and framing.
-- Chunks that would breach the budget are omitted intact (no mid-sentence chunk truncation).
-- Papers are assigned request-local aliases (`P1`, `P2`), and evidence is assigned query-local IDs (`E1`, `E2`, ...).
-
-### 9. LLM Generation
+### 6. LLM Generation & Opt-In Vision
 - Implemented in [`src/scholarlens/generation.py`](../src/scholarlens/generation.py).
-- Transports:
-  - **Groq API**: OpenAI-compatible endpoint with low-variance parameters (`temperature=0.0`, `reasoning_effort="none"`).
-  - **Ollama**: Local `/api/chat` endpoint with `/no_think` directive to prevent reasoning leaks.
-- Instructions mandate evidence-only synthesis, explicit citation of evidence IDs, and abstention if evidence is insufficient.
+- **Groq**: OpenAI-compatible chat completions endpoint (`temperature=0.2`, `reasoning_effort="none"`, strict JSON schema adaptation where required, single bounded retry on HTTP 429).
+- **Groq Visual Q&A (`generate_multimodal_answer`)**: Active only in single-query Q&A when Groq is selected and the user checks **Enable Groq visual Q&A**. Sends `[E#]` text evidence plus up to 2 base64 PNG page images (`[V1]`, `[V2]`, max 4 MiB each). Falls back cleanly to text-only generation if vision fails and text evidence exists.
+- **Ollama**: Local `/api/chat` endpoint with `/no_think` instruction framing; strictly text-only in V1.
 
-### 10. Strict Pydantic Validation
-- Responses are received as structured JSON and parsed with Pydantic models configured with `extra="forbid"`.
-- Structural checks enforce:
-  - Valid paper aliases.
-  - Exact verbatim anchor strings (must be exact substrings of cited passages).
-  - Valid evidence references.
-  - Consistent null claims (a claim cannot be null while citing evidence, or vice versa).
-
-### 11. Claim-to-Evidence Verification
+### 7. Validation & Claim-to-Evidence Verification
 - Implemented in [`src/scholarlens/verification.py`](../src/scholarlens/verification.py).
-- A second, dedicated model request reviews all non-null claims against only the cited passages from that paper.
-- Each claim is classified as:
-  - `SUPPORTED`: Every material assertion is directly backed by the cited text.
-  - `UNSUPPORTED`: Material aspects are contradicted or exaggerated (e.g., speculation turned into certainty, proposal turned into implementation).
-  - `INSUFFICIENT_EVIDENCE`: Passage lacks evidence to substantiate the claim.
-- If claims are unsupported, they are suppressed or flagged in the UI.
-
-### 12. Citation Mapping & UI Rendering
-- Implemented in [`src/scholarlens/evidence_view.py`](../src/scholarlens/evidence_view.py).
-- Resolves `[E#]` references back to application-owned `RetrievalResult` objects.
-- Renders an interactive Evidence Viewer showing source PDF filename, page number, chunk ID, cosine distance, and full passage text.
+- Structured outputs are parsed with Pydantic `ConfigDict(extra="forbid", strict=True)`.
+- Non-null claims in cross-paper Q&A and consensus synthesis are audited by `verify_claims` against only their cited paper passages, combining a secondary LLM verdict (`SUPPORTED`, `UNSUPPORTED`, `INSUFFICIENT_EVIDENCE`) with deterministic local checks for uncertainty removal, proposal-to-implementation inflation, temporal upgrades, association-to-causation upgrades, and scope broadening.
+- Visually derived `[V#]` claims in single-query Groq VQA are **not** passed through `verify_claims` and display a verification notice in the UI and exports.
 
 ---
 
 ## Workflow Comparison
 
-ScholarLens provides several distinct workflows that reuse pipeline components in different sequences:
-
-| Workflow | Retrieval Scope | Candidate Limits | Generation Calls | Verification Call | Primary Output |
+| Workflow | Retrieval Scope | Candidate Limits | Generation Calls | Verification | Primary Output |
 | --- | --- | --- | --- | --- | --- |
-| **Interactive Single Q&A** | Global across all papers | Top-K (user-selected) | 1 call (free-form answer) | None (instructed grounding) | Conversational answer + citations |
-| **Structured Paper Analysis** | Single paper (`query_paper`) | 5 per field, capped at 6 unique chunks per group | 3 batched calls (1 per group) | Integrated status validation | 11-field academic extraction |
-| **Comparison Matrix** | Reuses cached analyses | N/A (deterministic transpose) | 0 calls | N/A | 11-field comparative table |
-| **Cross-Paper Q&A** | 2–5 selected papers | Top 3 per paper, max 6 chunks total | 1 call (aspect claims) | 1 batched verification call | Comparative aspects with verified claims |
-| **Consensus & Disagreement** | 2–5 selected papers | Top 3 per paper, max 6 chunks total | 1 call (finding classification) | 1 batched verification call | Consensus / Disagreement findings + context differences |
-
----
-
-## Key Principles & Critical Distinctions
-
-### Retrieval Distance is Not Confidence
-Chroma outputs cosine distance between query and chunk vectors. Lower distance indicates geometric proximity in embedding space, but **not semantic relevance or factual accuracy**. Even top-ranked chunks may be completely irrelevant to the user's question. ScholarLens instructs LLM prompts to abstain rather than fabricate answers from off-topic retrieval.
-
-### Citation Validity is Not Semantic Entailment
-A model can produce syntactically valid JSON citing `[E1]` while hallucinating or distorting what `[E1]` actually states. Syntactic validation ensures that `E1` exists and points to the correct paper, while the claim verifier performs an additional semantic check. However, because the verifier is itself an LLM call, human inspection of the raw passages via the Evidence Viewer remains essential.
+| **Single-Query Q&A (BGE)** | Global across papers | Top-K (`1–5`) | 1 text call | Grounding instructions | Answer + `[E#]` passages |
+| **Single-Query Q&A / VQA (Qwen)** | Global multimodal | Top-K (`1–5`, up to 2 `[V#]` balanced) | 1 text or opt-in Groq VQA call | Text instructions only (`[V#]` unverified) | Answer + `[E#]` text + `[V#]` page images |
+| **Structured Paper Analysis** | Single paper (`text` only) | 5 per field, max 6 unique per group | 3 batched calls | Integrated status validation | 11-field extraction |
+| **Comparison Matrix** | Reuses cached analyses | N/A (deterministic transpose) | 0 calls | Reuses analysis statuses | 11-field table + XLSX/CSV/PDF/MD |
+| **Cross-Paper Q&A** | 2–5 selected papers (`text` only) | Top 3 per paper, max 6 total | 1 call (aspect claims) | 1 batched `verify_claims` call | Verified comparative synthesis |
+| **Consensus & Disagreement** | 2–5 selected papers (`text` only) | Top 3 per paper, max 6 total | 1 call (findings) | 1 batched `verify_claims` call | Consensus / Disagreement findings |

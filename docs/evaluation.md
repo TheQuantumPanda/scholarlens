@@ -96,4 +96,28 @@ When interpreting these results, several critical limitations must be kept in mi
   - Offline evaluation parsing, diagnosis, and aggregation are implemented in [`src/scholarlens/evaluation.py`](../src/scholarlens/evaluation.py).
   - Diagnostic test cases in [`tests/test_evaluation.py`](../tests/test_evaluation.py) verify scoring logic deterministically.
 - **Local Artifacts**:
-  - Detailed evaluation run JSON files and provider audit traces are saved under `artifacts/evaluation/` (which is excluded from Git to prevent committing large runtime logs).
+  - Detailed evaluation run JSON files and provider audit traces are saved under `artifacts/evaluation/` (excluded from Git via `.gitignore`).
+
+---
+
+## Multimodal Retrieval Benchmark CLI (`scripts/benchmark_multimodal.py`)
+
+For comparing default `BAAI/bge-small-en-v1.5` text retrieval against experimental `Qwen/Qwen3-VL-Embedding-2B` multimodal retrieval (text chunks + rendered PDF page images), ScholarLens includes a reproducible CLI benchmark script:
+
+```bash
+uv run python scripts/benchmark_multimodal.py path/to/paper.pdf \
+  --query "What is the Transformer model architecture diagram?" \
+  --query "What BLEU scores does the Transformer achieve on WMT 2014 English-to-German?" \
+  --top-k 5
+```
+
+### Verified Local Execution Sample
+
+Executed on `1706.03762v7.pdf` (15 pages, 35 text chunks, 15 rendered pages at 120 DPI) on Linux (`x86_64`) with an NVIDIA GeForce RTX 4050 Laptop GPU (`SCHOLARLENS_QWEN_QUANTIZATION=auto` → 4-bit NF4):
+
+- **PDF text extraction & page rendering**: `0.70s`
+- **BGE-small indexing**: `5.15s` (query latencies: `45.7ms`, `8.1ms`)
+- **Qwen3-VL-2B multimodal indexing**: `11.34s` (query latencies: `49.4ms`, `44.0ms`)
+- **Observed modality score gap**: Relevant text chunks scored lower cosine distances (`0.2502–0.3856`) than matching `page_image` hits (`p3` at `0.3608` for the architecture diagram query; `p8` at `0.3581` for the BLEU table query), demonstrating why `MultimodalRetriever` reserves up to 2 visual slots during balanced global queries.
+
+This single-paper execution verifies script functionality and timing/distance behavior on local hardware; it is not a comprehensive accuracy benchmark. No saved seven-question benchmark log is stored in the repository.

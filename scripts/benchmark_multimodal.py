@@ -85,7 +85,7 @@ def main() -> None:
     t_bge0 = time.perf_counter()
     bge = SentenceTransformerEmbedder()
     bge_retriever = SemanticRetriever(bge)
-    bge_retriever.index_chunks(chunks)
+    bge_retriever.index(chunks)
     print(f"\nBGE-small indexed in {time.perf_counter() - t_bge0:.2f}s")
     for query in queries:
         t0 = time.perf_counter()

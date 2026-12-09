@@ -14,9 +14,13 @@ This document provides a realistic assessment of the architectural, technical, a
 - **Limitation**: Standard academic PDFs feature complex layouts: two-column text, callout boxes, headers, footers, and footnotes.
 - **Consequence**: PyMuPDF extracts text streams that occasionally interleave columns or merge footnotes with main-body sentences. This may disrupt sentence flow in retrieved chunks.
 
-### Omission of Tables, Figures, and Math
-- **Limitation**: ScholarLens focuses strictly on prose passages. Tables, charts, figures, and mathematical equations are either omitted, fragmented, or flattened into plain text strings.
-- **Consequence**: Quantitative results embedded inside complex table grids or mathematical formulas cannot be reliably extracted or compared.
+### Omission of Tables, Figures, and Math in Default Text Mode
+- **Limitation**: In the default BGE text workflow—and across all structured workflows (paper analysis, comparison matrix, cross-paper Q&A, consensus synthesis)—ScholarLens operates strictly on extracted prose passages. Tables, charts, figures, and mathematical equations are flattened or fragmented.
+- **Experimental Multimodal Caveats**: When using the optional Qwen3-VL-2B backend with opt-in Groq Visual Q&A in single-query mode:
+  - **Visual Claims Are Not Independently Verified**: `[V#]` visual claims bypass V1's text-only `verify_claims` step.
+  - **Numerical Table & Chart Errors**: Vision models can still misread dense table cells, small axis labels, or legends.
+  - **Imprecise Page-Level Citations**: Full-page visual embeddings index whole PDF pages rather than cropped figure/table regions, which can dilute small visual elements and occasionally produce incorrect `[V#]` page references.
+- **Consequence**: Quantitative results embedded in complex tables or figures still require manual verification against the rendered page images or original PDFs.
 
 ### Page-Bounded Chunking Trade-offs
 - **Limitation**: Chunks are constrained to page boundaries (250 words with 30-word overlap). Chunks never cross pages.
@@ -94,9 +98,9 @@ This document provides a realistic assessment of the architectural, technical, a
 
 ## 6. Architecture & Deployment
 
-### Ephemeral In-Memory State
-- **Limitation**: ScholarLens uses transient in-memory ChromaDB and Streamlit session state (`st.session_state`).
-- **Consequence**: Refreshing the browser, closing the tab, or restarting the server permanently wipes all uploaded PDFs, vector indices, and cached analyses. There is no persistent document storage or user account system.
+### Ephemeral In-Memory State & Single-Turn Q&A
+- **Limitation**: ScholarLens uses transient in-memory ChromaDB and Streamlit session state (`st.session_state`), and Q&A interactions are single-turn without persistent multi-turn conversation history.
+- **Consequence**: Refreshing the browser, closing the tab, or restarting the server permanently wipes all uploaded PDFs, vector indices, and cached analyses. There is no persistent document storage, conversation history, or user account system.
 
 ### Unhosted Architecture
 - **Limitation**: ScholarLens is currently designed to run locally on the user's workstation.

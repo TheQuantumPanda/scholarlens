@@ -10,40 +10,80 @@ wheels/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.tox/
+.hypothesis/
 .coverage
+.coverage.*
 htmlcov/
 
 # Virtual environments
 .venv/
+.venv*/
 venv/
+env/
 
 # Environment / secrets
 .env
 .env.*
 !.env.example
+.envrc
+.streamlit/secrets.toml
+.streamlit/*.local.toml
 
-# IDE / editor
+# IDE / editor / agent symlinks
 .vscode/
 .idea/
+.agents/
+*.swp
+*.swo
+*~
 
 # OS-generated files
 .DS_Store
+._*
+.Spotlight-V100
+.Trashes
 Thumbs.db
+Desktop.ini
 
-# ScholarLens local data
+# ScholarLens local data and research papers
+papers/
 data/papers/
 data/processed/
 data/vector_store/
-artifacts/evaluation/
 chroma_db/
 
-# Local models / model artifacts
-models/
-*.gguf
+# Generated exports and temporary evaluation artifacts
+exports/
+artifacts/
+eval_outputs/
+scholarlens-*.pdf
+scholarlens-*.md
+scholarlens-*.csv
+scholarlens-*.xlsx
+*.csv
+*.xlsx
 
-# Logs and temporary files
+# Local models, Hugging Face caches, and model artifacts
+models/
+huggingface/
+.cache/
+.hf_cache/
+*.gguf
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.onnx
+
+# Screenshots, logs, and temporary files
+screenshots/
+logs/
+debug/
 *.log
+*.png
+*.jpg
+*.jpeg
+*.webp
 tmp/
 temp/
-papers/*.pdf
-.streamlit/
