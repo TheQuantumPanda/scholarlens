@@ -1,0 +1,24 @@
+[project]
+name = "scholarlens-phase4b"
+version = "0.1.0"
+requires-python = ">=3.11,<3.12"
+dependencies = [
+    "docling-slim[cli,convert-core,feat-ocr-rapidocr-onnx,format-pdf,models-local]==2.156.0",
+    "pymupdf==1.28.2",
+    "torch==2.9.1+cpu",
+    "torchvision==0.24.1+cpu",
+    "pytest>=8,<10",
+    "psutil>=6,<8",
+]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+torchvision = { index = "pytorch-cpu" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -1,0 +1,411 @@
+{
+  "manifest_id": "phase4b-groundtruth-v1",
+  "frozen_before_docling_evaluation": true,
+  "corpus": [
+    {
+      "file": "unet-v1.pdf",
+      "edition": "1505.04597v1",
+      "url": "https://arxiv.org/pdf/1505.04597v1",
+      "expected_pages": 8,
+      "sha256": "a3172b2124f38e260dc2c7ed968d87c31bc94dbc19a42a7ab3dcbd7534319c44",
+      "passage_anchors": [
+        "U-Net: Convolutional Networks for Biomedical Image Segmentation",
+        "We present a network and training strategy",
+        "The network architecture consists of a contracting path",
+        "The contracting path follows the typical architecture",
+        "The expansive path is composed of upsampling",
+        "At each level we use 2x2 up-convolution",
+        "To allow a seamless tiling of the output segmentation",
+        "The network can be applied to different biomedical image segmentation problems"
+      ]
+    },
+    {
+      "file": "resnet-cvpr2016.pdf",
+      "edition": "CVPR 2016 open access edition",
+      "url": "https://openaccess.thecvf.com/content_cvpr_2016/papers/He_Deep_Residual_Learning_CVPR_2016_paper.pdf",
+      "expected_pages": 9,
+      "sha256": "51b5de45eb0b558b19c3affe49503cff50cb170a32de602983d6e2ec286942a7",
+      "passage_anchors": [
+        "Deep Residual Learning for Image Recognition",
+        "Deeper neural networks are more difficult to train",
+        "We present a residual learning framework",
+        "The formulation of F(x) + x can be realized",
+        "The dimensions of x and F must be equal",
+        "We adopt batch normalization",
+        "We use a weight decay of 0.0001",
+        "The residual network has 152 layers"
+      ]
+    },
+    {
+      "file": "docling-techreport-v5.pdf",
+      "edition": "2408.09869v5",
+      "url": "https://arxiv.org/pdf/2408.09869v5",
+      "expected_pages": 9,
+      "sha256": "82dd470712ce8389f19f20eb9330475e2166a281f8c7990a9f1d0763d73b4d22",
+      "passage_anchors": [
+        "Docling Technical Report",
+        "Converts PDF documents to JSON or Markdown format",
+        "Understands detailed page layout",
+        "The Docling pipeline feeds all table objects",
+        "TableFormer structure predictions are matched",
+        "Docling can also run on a GPU",
+        "The default model pipeline",
+        "The system is designed to run locally"
+      ]
+    },
+    {
+      "file": "control-synthetic.pdf",
+      "edition": "synthetic-control-v1",
+      "url": null,
+      "expected_pages": 4,
+      "sha256": "76eb8b80a100eff84e02816e03b330de06b41431fffde2a2d37f0977233dbb94",
+      "features": [
+        "20 controlled text passages",
+        "10 ordered pairs",
+        "10 known section links",
+        "one ruled 2-column table",
+        "vector two-panel chart",
+        "raster-only text on page 2",
+        "cropbox and rotation on page 3",
+        "blank page 4"
+      ]
+    }
+  ],
+  "text_ground_truth": {
+    "passages": [
+      {
+        "text": "Control passage 01: value 1 equals 1.0 mm.",
+        "page": 1,
+        "section": "Methods",
+        "critical_value": "1.0 mm"
+      },
+      {
+        "text": "Control passage 02: value 2 equals 2.0 mm.",
+        "page": 1,
+        "section": "Methods",
+        "critical_value": "2.0 mm"
+      },
+      {
+        "text": "Control passage 03: value 3 equals 3.0 mm.",
+        "page": 1,
+        "section": "Methods",
+        "critical_value": "3.0 mm"
+      },
+      {
+        "text": "Control passage 04: value 4 equals 4.0 mm.",
+        "page": 1,
+        "section": "Methods",
+        "critical_value": "4.0 mm"
+      },
+      {
+        "text": "Control passage 05: value 5 equals 5.0 mm.",
+        "page": 1,
+        "section": "Methods",
+        "critical_value": "5.0 mm"
+      },
+      {
+        "text": "Control passage 06: value 6 equals 6.0 mm.",
+        "page": 1,
+        "section": "Methods",
+        "critical_value": "6.0 mm"
+      },
+      {
+        "text": "Control passage 07: value 7 equals 7.0 mm.",
+        "page": 1,
+        "section": "Methods",
+        "critical_value": "7.0 mm"
+      },
+      {
+        "text": "Control passage 08: value 8 equals 8.0 mm.",
+        "page": 1,
+        "section": "Methods",
+        "critical_value": "8.0 mm"
+      },
+      {
+        "text": "Control passage 09: value 9 equals 9.0 mm.",
+        "page": 1,
+        "section": "Methods",
+        "critical_value": "9.0 mm"
+      },
+      {
+        "text": "Control passage 10: value 10 equals 10.0 mm.",
+        "page": 1,
+        "section": "Results",
+        "critical_value": "10.0 mm"
+      },
+      {
+        "text": "Control passage 11: value 11 equals 11.0 mm.",
+        "page": 1,
+        "section": "Results",
+        "critical_value": "11.0 mm"
+      },
+      {
+        "text": "Control passage 12: value 12 equals 12.0 mm.",
+        "page": 1,
+        "section": "Results",
+        "critical_value": "12.0 mm"
+      },
+      {
+        "text": "Control passage 13: value 13 equals 13.0 mm.",
+        "page": 1,
+        "section": "Results",
+        "critical_value": "13.0 mm"
+      },
+      {
+        "text": "Control passage 14: value 14 equals 14.0 mm.",
+        "page": 1,
+        "section": "Results",
+        "critical_value": "14.0 mm"
+      },
+      {
+        "text": "Control passage 15: value 15 equals 15.0 mm.",
+        "page": 1,
+        "section": "Results",
+        "critical_value": "15.0 mm"
+      },
+      {
+        "text": "Control passage 16: value 16 equals 16.0 mm.",
+        "page": 1,
+        "section": "Results",
+        "critical_value": "16.0 mm"
+      },
+      {
+        "text": "Control passage 17: value 17 equals 17.0 mm.",
+        "page": 1,
+        "section": "Results",
+        "critical_value": "17.0 mm"
+      },
+      {
+        "text": "Control passage 18: value 18 equals 18.0 mm.",
+        "page": 1,
+        "section": "Results",
+        "critical_value": "18.0 mm"
+      },
+      {
+        "text": "Control passage 19: value 19 equals 19.0 mm.",
+        "page": 1,
+        "section": "Results",
+        "critical_value": "19.0 mm"
+      },
+      {
+        "text": "Control passage 20: value 20 equals 20.0 mm.",
+        "page": 1,
+        "section": "Results",
+        "critical_value": "20.0 mm"
+      }
+    ],
+    "reading_order": [
+      {
+        "before": "Control passage 01: value 1 equals 1.0 mm.",
+        "after": "Control passage 02: value 2 equals 2.0 mm.",
+        "page": 1
+      },
+      {
+        "before": "Control passage 03: value 3 equals 3.0 mm.",
+        "after": "Control passage 04: value 4 equals 4.0 mm.",
+        "page": 1
+      },
+      {
+        "before": "Control passage 05: value 5 equals 5.0 mm.",
+        "after": "Control passage 06: value 6 equals 6.0 mm.",
+        "page": 1
+      },
+      {
+        "before": "Control passage 07: value 7 equals 7.0 mm.",
+        "after": "Control passage 08: value 8 equals 8.0 mm.",
+        "page": 1
+      },
+      {
+        "before": "Control passage 09: value 9 equals 9.0 mm.",
+        "after": "Control passage 10: value 10 equals 10.0 mm.",
+        "page": 1
+      },
+      {
+        "before": "Control passage 11: value 11 equals 11.0 mm.",
+        "after": "Control passage 12: value 12 equals 12.0 mm.",
+        "page": 1
+      },
+      {
+        "before": "Control passage 13: value 13 equals 13.0 mm.",
+        "after": "Control passage 14: value 14 equals 14.0 mm.",
+        "page": 1
+      },
+      {
+        "before": "Control passage 15: value 15 equals 15.0 mm.",
+        "after": "Control passage 16: value 16 equals 16.0 mm.",
+        "page": 1
+      },
+      {
+        "before": "Control passage 17: value 17 equals 17.0 mm.",
+        "after": "Control passage 18: value 18 equals 18.0 mm.",
+        "page": 1
+      },
+      {
+        "before": "Control passage 19: value 19 equals 19.0 mm.",
+        "after": "Control passage 20: value 20 equals 20.0 mm.",
+        "page": 1
+      }
+    ],
+    "section_associations": [
+      {
+        "passage": "Control passage 01: value 1 equals 1.0 mm.",
+        "section": "Methods"
+      },
+      {
+        "passage": "Control passage 02: value 2 equals 2.0 mm.",
+        "section": "Methods"
+      },
+      {
+        "passage": "Control passage 03: value 3 equals 3.0 mm.",
+        "section": "Methods"
+      },
+      {
+        "passage": "Control passage 04: value 4 equals 4.0 mm.",
+        "section": "Methods"
+      },
+      {
+        "passage": "Control passage 05: value 5 equals 5.0 mm.",
+        "section": "Methods"
+      },
+      {
+        "passage": "Control passage 06: value 6 equals 6.0 mm.",
+        "section": "Methods"
+      },
+      {
+        "passage": "Control passage 07: value 7 equals 7.0 mm.",
+        "section": "Methods"
+      },
+      {
+        "passage": "Control passage 08: value 8 equals 8.0 mm.",
+        "section": "Methods"
+      },
+      {
+        "passage": "Control passage 09: value 9 equals 9.0 mm.",
+        "section": "Methods"
+      },
+      {
+        "passage": "Control passage 10: value 10 equals 10.0 mm.",
+        "section": "Methods"
+      }
+    ]
+  },
+  "visual_ground_truth": {
+    "tables": [
+      {
+        "paper": "resnet-cvpr2016.pdf",
+        "page": 5,
+        "caption": "Table 1",
+        "style": "borderless"
+      },
+      {
+        "paper": "resnet-cvpr2016.pdf",
+        "page": 6,
+        "caption": "Table 2",
+        "style": "borderless"
+      },
+      {
+        "paper": "docling-techreport-v5.pdf",
+        "page": 5,
+        "caption": "Table 1",
+        "style": "borderless"
+      },
+      {
+        "paper": "control-synthetic.pdf",
+        "page": 1,
+        "caption": "Synthetic ruled table",
+        "style": "ruled",
+        "cells": [
+          [
+            "Condition",
+            "Value"
+          ],
+          [
+            "A",
+            "17.5 mm"
+          ],
+          [
+            "B",
+            "21.0 mm"
+          ]
+        ]
+      }
+    ],
+    "figures": [
+      {
+        "paper": "unet-v1.pdf",
+        "page": 2,
+        "caption": "Fig. 1",
+        "kind": "vector architecture"
+      },
+      {
+        "paper": "unet-v1.pdf",
+        "page": 3,
+        "caption": "Fig. 2",
+        "kind": "vector strategy"
+      },
+      {
+        "paper": "unet-v1.pdf",
+        "page": 5,
+        "caption": "Fig. 3",
+        "kind": "raster multi-panel"
+      },
+      {
+        "paper": "unet-v1.pdf",
+        "page": 7,
+        "caption": "Fig. 4",
+        "kind": "raster multi-panel"
+      },
+      {
+        "paper": "resnet-cvpr2016.pdf",
+        "page": 2,
+        "caption": "Figure 2",
+        "kind": "vector residual block"
+      },
+      {
+        "paper": "docling-techreport-v5.pdf",
+        "page": 3,
+        "caption": "Figure 1",
+        "kind": "vector pipeline"
+      },
+      {
+        "paper": "control-synthetic.pdf",
+        "page": 1,
+        "caption": "Figure 1",
+        "kind": "vector two-panel"
+      }
+    ],
+    "caption_associations": 10
+  },
+  "controls": {
+    "synthetic_expected": {
+      "paper_id": "control-synthetic",
+      "page_count": 4,
+      "raster_phrase": "Raster-only known phrase",
+      "rotated_page": 3,
+      "cropbox": [
+        36,
+        36,
+        576,
+        756
+      ],
+      "rotation_degrees": 90,
+      "blank_page": 4,
+      "coordinate_tolerance_points": 1,
+      "crop_boundary_tolerance_pixels": 2,
+      "figure_crop_dpi": 200
+    }
+  },
+  "targets": {
+    "passage_fidelity": "19/20",
+    "reading_order": "9/10",
+    "section_association": "9/10",
+    "critical_values": "100%",
+    "paper_page_attribution": "100%",
+    "table_detection": "4/4",
+    "table_cells": "19/20",
+    "figure_detection": "5/6",
+    "complete_crops": "5/6",
+    "caption_association": "9/10",
+    "invented_captions": "0"
+  }
+}
