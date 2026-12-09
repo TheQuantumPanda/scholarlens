@@ -1,0 +1,1091 @@
+{
+  "manifest_id": "phase4b-groundtruth-v2",
+  "created_after_initial_experiment": true,
+  "blind_evaluation": false,
+  "annotation_method": "Manual source review of the local original PDFs and synthetic fixture geometry. Parser outputs were not used to define expected content. This is a corrected retrospective evaluation, not a fresh blind run.",
+  "source_manifest": "ground_truth.json (preserved unchanged)",
+  "corpus": {
+    "control-synthetic.pdf": {
+      "sha256": "76eb8b80a100eff84e02816e03b330de06b41431fffde2a2d37f0977233dbb94",
+      "pages": 4
+    },
+    "unet-v1.pdf": {
+      "sha256": "a3172b2124f38e260dc2c7ed968d87c31bc94dbc19a42a7ab3dcbd7534319c44",
+      "pages": 8
+    },
+    "resnet-cvpr2016.pdf": {
+      "sha256": "51b5de45eb0b558b19c3affe49503cff50cb170a32de602983d6e2ec286942a7",
+      "pages": 9
+    },
+    "docling-techreport-v5.pdf": {
+      "sha256": "82dd470712ce8389f19f20eb9330475e2166a281f8c7990a9f1d0763d73b4d22",
+      "pages": 9
+    }
+  },
+  "text_passages": [
+    {
+      "paper": "control-synthetic.pdf",
+      "page": 1,
+      "section": "Methods",
+      "text": "Control passage 01: value 1 equals 1.0 mm.",
+      "critical": "1.0 mm"
+    },
+    {
+      "paper": "control-synthetic.pdf",
+      "page": 1,
+      "section": "Methods",
+      "text": "Control passage 02: value 2 equals 2.0 mm.",
+      "critical": "2.0 mm"
+    },
+    {
+      "paper": "control-synthetic.pdf",
+      "page": 1,
+      "section": "Methods",
+      "text": "Control passage 03: value 3 equals 3.0 mm.",
+      "critical": "3.0 mm"
+    },
+    {
+      "paper": "control-synthetic.pdf",
+      "page": 1,
+      "section": "Methods",
+      "text": "Control passage 04: value 4 equals 4.0 mm.",
+      "critical": "4.0 mm"
+    },
+    {
+      "paper": "control-synthetic.pdf",
+      "page": 1,
+      "section": "Methods",
+      "text": "Control passage 05: value 5 equals 5.0 mm.",
+      "critical": "5.0 mm"
+    },
+    {
+      "paper": "control-synthetic.pdf",
+      "page": 1,
+      "section": "Methods",
+      "text": "Control passage 06: value 6 equals 6.0 mm.",
+      "critical": "6.0 mm"
+    },
+    {
+      "paper": "control-synthetic.pdf",
+      "page": 1,
+      "section": "Methods",
+      "text": "Control passage 07: value 7 equals 7.0 mm.",
+      "critical": "7.0 mm"
+    },
+    {
+      "paper": "control-synthetic.pdf",
+      "page": 1,
+      "section": "Methods",
+      "text": "Control passage 08: value 8 equals 8.0 mm.",
+      "critical": "8.0 mm"
+    },
+    {
+      "paper": "control-synthetic.pdf",
+      "page": 1,
+      "section": "Methods",
+      "text": "Control passage 09: value 9 equals 9.0 mm.",
+      "critical": "9.0 mm"
+    },
+    {
+      "paper": "control-synthetic.pdf",
+      "page": 1,
+      "section": "Methods",
+      "text": "Control passage 10: value 10 equals 10.0 mm.",
+      "critical": "10.0 mm"
+    },
+    {
+      "paper": "control-synthetic.pdf",
+      "page": 1,
+      "section": "Results",
+      "text": "Control passage 11: value 11 equals 11.0 mm.",
+      "critical": "11.0 mm"
+    },
+    {
+      "paper": "control-synthetic.pdf",
+      "page": 1,
+      "section": "Results",
+      "text": "Control passage 12: value 12 equals 12.0 mm.",
+      "critical": "12.0 mm"
+    },
+    {
+      "paper": "control-synthetic.pdf",
+      "page": 1,
+      "section": "Results",
+      "text": "Control passage 13: value 13 equals 13.0 mm.",
+      "critical": "13.0 mm"
+    },
+    {
+      "paper": "control-synthetic.pdf",
+      "page": 1,
+      "section": "Results",
+      "text": "Control passage 14: value 14 equals 14.0 mm.",
+      "critical": "14.0 mm"
+    },
+    {
+      "paper": "control-synthetic.pdf",
+      "page": 1,
+      "section": "Results",
+      "text": "Control passage 15: value 15 equals 15.0 mm.",
+      "critical": "15.0 mm"
+    },
+    {
+      "paper": "control-synthetic.pdf",
+      "page": 1,
+      "section": "Results",
+      "text": "Control passage 16: value 16 equals 16.0 mm.",
+      "critical": "16.0 mm"
+    },
+    {
+      "paper": "control-synthetic.pdf",
+      "page": 1,
+      "section": "Results",
+      "text": "Control passage 17: value 17 equals 17.0 mm.",
+      "critical": "17.0 mm"
+    },
+    {
+      "paper": "control-synthetic.pdf",
+      "page": 1,
+      "section": "Results",
+      "text": "Control passage 18: value 18 equals 18.0 mm.",
+      "critical": "18.0 mm"
+    },
+    {
+      "paper": "control-synthetic.pdf",
+      "page": 1,
+      "section": "Results",
+      "text": "Control passage 19: value 19 equals 19.0 mm.",
+      "critical": "19.0 mm"
+    },
+    {
+      "paper": "control-synthetic.pdf",
+      "page": 1,
+      "section": "Results",
+      "text": "Control passage 20: value 20 equals 20.0 mm.",
+      "critical": "20.0 mm"
+    },
+    {
+      "paper": "unet-v1.pdf",
+      "page": 1,
+      "text": "U-Net: Convolutional Networks for Biomedical Image Segmentation"
+    },
+    {
+      "paper": "unet-v1.pdf",
+      "page": 4,
+      "text": "The network architecture is illustrated in Figure 1."
+    },
+    {
+      "paper": "unet-v1.pdf",
+      "page": 4,
+      "text": "The contracting path follows the typical architecture of a convolutional network."
+    },
+    {
+      "paper": "unet-v1.pdf",
+      "page": 4,
+      "text": "At each downsampling step we double the number of feature channels."
+    },
+    {
+      "paper": "unet-v1.pdf",
+      "page": 4,
+      "text": "Every step in the expansive path consists of an upsampling of the feature map"
+    },
+    {
+      "paper": "unet-v1.pdf",
+      "page": 2,
+      "text": "Fig. 1. U-net architecture"
+    },
+    {
+      "paper": "unet-v1.pdf",
+      "page": 3,
+      "text": "Fig. 2. Overlap-tile strategy for seamless segmentation"
+    },
+    {
+      "paper": "unet-v1.pdf",
+      "page": 5,
+      "text": "Fig. 3. HeLa cells on glass recorded with DIC"
+    },
+    {
+      "paper": "resnet-cvpr2016.pdf",
+      "page": 1,
+      "text": "Deep Residual Learning for Image Recognition"
+    },
+    {
+      "paper": "resnet-cvpr2016.pdf",
+      "page": 1,
+      "text": "Deeper neural networks are more difﬁcult to train."
+    },
+    {
+      "paper": "resnet-cvpr2016.pdf",
+      "page": 1,
+      "text": "We present a residual learning framework to ease the training of networks"
+    },
+    {
+      "paper": "resnet-cvpr2016.pdf",
+      "page": 1,
+      "text": "On the ImageNet dataset we evaluate residual nets with a depth of up to 152 layers"
+    },
+    {
+      "paper": "resnet-cvpr2016.pdf",
+      "page": 2,
+      "text": "In this paper, we address the degradation problem by introducing a deep residual learning framework."
+    },
+    {
+      "paper": "resnet-cvpr2016.pdf",
+      "page": 3,
+      "text": "Let us consider H(x) as an underlying mapping"
+    },
+    {
+      "paper": "resnet-cvpr2016.pdf",
+      "page": 3,
+      "text": "The original function thus becomes F(x)+x."
+    },
+    {
+      "paper": "resnet-cvpr2016.pdf",
+      "page": 2,
+      "text": "Figure 2. Residual learning: a building block."
+    },
+    {
+      "paper": "docling-techreport-v5.pdf",
+      "page": 1,
+      "text": "Docling Technical Report"
+    },
+    {
+      "paper": "docling-techreport-v5.pdf",
+      "page": 2,
+      "text": "Here is what Docling delivers today:"
+    },
+    {
+      "paper": "docling-techreport-v5.pdf",
+      "page": 2,
+      "text": "Converts PDF documents to JSON or Markdown format, stable and lightning fast"
+    },
+    {
+      "paper": "docling-techreport-v5.pdf",
+      "page": 2,
+      "text": "Understands detailed page layout, reading order, locates figures"
+    },
+    {
+      "paper": "docling-techreport-v5.pdf",
+      "page": 2,
+      "text": "Can leverage different accelerators (GPU, MPS, etc)."
+    },
+    {
+      "paper": "docling-techreport-v5.pdf",
+      "page": 3,
+      "text": "Figure 1: Sketch of Docling’s default processing pipeline."
+    },
+    {
+      "paper": "docling-techreport-v5.pdf",
+      "page": 4,
+      "text": "The Docling pipeline feeds all table objects detected in the layout analysis to the TableFormer model"
+    },
+    {
+      "paper": "docling-techreport-v5.pdf",
+      "page": 4,
+      "text": "Typical tables require between 2 and 6 seconds to be processed on a standard CPU"
+    }
+  ],
+  "reading_order": [
+    {
+      "paper": "control-synthetic.pdf",
+      "page": 1,
+      "before": "Control passage 01: value 1 equals 1.0 mm.",
+      "after": "Control passage 02: value 2 equals 2.0 mm."
+    },
+    {
+      "paper": "control-synthetic.pdf",
+      "page": 1,
+      "before": "Control passage 03: value 3 equals 3.0 mm.",
+      "after": "Control passage 04: value 4 equals 4.0 mm."
+    },
+    {
+      "paper": "control-synthetic.pdf",
+      "page": 1,
+      "before": "Control passage 05: value 5 equals 5.0 mm.",
+      "after": "Control passage 06: value 6 equals 6.0 mm."
+    },
+    {
+      "paper": "control-synthetic.pdf",
+      "page": 1,
+      "before": "Control passage 07: value 7 equals 7.0 mm.",
+      "after": "Control passage 08: value 8 equals 8.0 mm."
+    },
+    {
+      "paper": "control-synthetic.pdf",
+      "page": 1,
+      "before": "Control passage 09: value 9 equals 9.0 mm.",
+      "after": "Control passage 10: value 10 equals 10.0 mm."
+    },
+    {
+      "paper": "unet-v1.pdf",
+      "page": 4,
+      "before": "The contracting path follows the typical architecture of a convolutional network.",
+      "after": "At each downsampling step we double the number of feature channels."
+    },
+    {
+      "paper": "unet-v1.pdf",
+      "page": 3,
+      "before": "Fig. 2. Overlap-tile strategy for seamless segmentation",
+      "after": "One important modification in our architecture is that in the upsampling part"
+    },
+    {
+      "paper": "resnet-cvpr2016.pdf",
+      "page": 1,
+      "before": "Deeper neural networks are more difficult to train.",
+      "after": "We present a residual learning framework to ease the training of networks"
+    },
+    {
+      "paper": "resnet-cvpr2016.pdf",
+      "page": 3,
+      "before": "Let us consider H(x) as an underlying mapping",
+      "after": "with x denoting the inputs to the first of these layers."
+    },
+    {
+      "paper": "docling-techreport-v5.pdf",
+      "page": 2,
+      "before": "Converts PDF documents to JSON or Markdown format",
+      "after": "Understands detailed page layout, reading order"
+    }
+  ],
+  "tables": [
+    {
+      "paper": "control-synthetic.pdf",
+      "page": 1,
+      "caption": "Synthetic ruled table",
+      "style": "ruled",
+      "cells": [
+        [
+          "Condition",
+          "Value"
+        ],
+        [
+          "A",
+          "17.5 mm"
+        ],
+        [
+          "B",
+          "21.0 mm"
+        ]
+      ],
+      "source_cells": [
+        [
+          "Condition",
+          "Value"
+        ],
+        [
+          "A",
+          "17.5 mm"
+        ],
+        [
+          "B",
+          "21.0 mm"
+        ]
+      ],
+      "source_label": "Synthetic ruled table; no printed caption"
+    },
+    {
+      "paper": "unet-v1.pdf",
+      "page": 6,
+      "caption": "Table 1. Ranking on the EM segmentation challenge",
+      "style": "borderless",
+      "cells": [
+        [
+          "Rank",
+          "Group name",
+          "Warping Error",
+          "Rand Error",
+          "Pixel Error"
+        ],
+        [
+          "",
+          "** human values **",
+          "0.000005",
+          "0.0021",
+          "0.0010"
+        ],
+        [
+          "1.",
+          "u-net",
+          "0.000353",
+          "0.0382",
+          "0.0611"
+        ],
+        [
+          "2.",
+          "DIVE-SCI",
+          "0.000355",
+          "0.0305",
+          "0.0584"
+        ]
+      ],
+      "source_cells": [
+        [
+          "Rank",
+          "Group",
+          "Warping Error",
+          "Rand Error",
+          "Pixel Error"
+        ],
+        [
+          "Human",
+          "human values",
+          "0.000005",
+          "0.0021",
+          "0.0010"
+        ],
+        [
+          "1",
+          "u-net",
+          "0.000353",
+          "0.0382",
+          "0.0611"
+        ],
+        [
+          "2",
+          "DIVE-SCI",
+          "0.000355",
+          "0.0305",
+          "0.0584"
+        ]
+      ]
+    },
+    {
+      "paper": "resnet-cvpr2016.pdf",
+      "page": 5,
+      "caption": "Table 1. Architectures for ImageNet",
+      "style": "borderless",
+      "cells": [
+        [
+          "layer name",
+          "output size",
+          "18-layer",
+          "34-layer",
+          "50-layer",
+          "101-layer",
+          "152-layer"
+        ],
+        [
+          "conv1",
+          "112×112",
+          "7×7, 64, stride 2"
+        ]
+      ],
+      "source_cells": [
+        [
+          "",
+          "plain",
+          "ResNet"
+        ],
+        [
+          "18 layers",
+          "27.94",
+          "27.88"
+        ],
+        [
+          "34 layers",
+          "28.54",
+          "25.03"
+        ]
+      ]
+    },
+    {
+      "paper": "docling-techreport-v5.pdf",
+      "page": 5,
+      "caption": "Table 1: Runtime characteristics of Docling with the standard model pipeline",
+      "style": "borderless",
+      "cells": [
+        [
+          "system",
+          "thread budget",
+          "native TTS",
+          "pages/s",
+          "memory",
+          "pypdfium TTS",
+          "pages/s",
+          "memory"
+        ],
+        [
+          "Apple M3 Max",
+          "4",
+          "177 s",
+          "1.27",
+          "6.20 GB",
+          "103 s",
+          "2.18",
+          "2.56 GB"
+        ],
+        [
+          "Apple M3 Max",
+          "16",
+          "167 s",
+          "1.34",
+          "6.20 GB",
+          "92 s",
+          "2.45",
+          "2.45 GB"
+        ],
+        [
+          "Intel Xeon E5-2690",
+          "4",
+          "375 s",
+          "0.60",
+          "6.16 GB",
+          "239 s",
+          "0.94",
+          "2.42 GB"
+        ]
+      ],
+      "source_cells": [
+        [
+          "system",
+          "thread budget",
+          "native TTS",
+          "pages/s",
+          "memory",
+          "pypdfium TTS",
+          "pages/s",
+          "memory"
+        ],
+        [
+          "Apple M3 Max",
+          "4",
+          "177 s",
+          "1.27",
+          "6.20 GB",
+          "103 s",
+          "2.18",
+          "2.56 GB"
+        ],
+        [
+          "Apple M3 Max",
+          "16",
+          "167 s",
+          "1.34",
+          "6.20 GB",
+          "92 s",
+          "2.45",
+          "2.45 GB"
+        ],
+        [
+          "Intel Xeon E5-2690",
+          "4",
+          "375 s",
+          "0.60",
+          "6.16 GB",
+          "239 s",
+          "0.94",
+          "2.42 GB"
+        ]
+      ]
+    }
+  ],
+  "figures": [
+    {
+      "paper": "unet-v1.pdf",
+      "page": 2,
+      "caption": "Fig. 1. U-net architecture",
+      "kind": "vector architecture"
+    },
+    {
+      "paper": "unet-v1.pdf",
+      "page": 3,
+      "caption": "Fig. 2. Overlap-tile strategy",
+      "kind": "vector strategy"
+    },
+    {
+      "paper": "unet-v1.pdf",
+      "page": 5,
+      "caption": "Fig. 3. HeLa cells on glass",
+      "kind": "raster multi-panel"
+    },
+    {
+      "paper": "unet-v1.pdf",
+      "page": 7,
+      "caption": "Fig. 4. Result on the ISBI cell tracking challenge",
+      "kind": "raster multi-panel"
+    },
+    {
+      "paper": "resnet-cvpr2016.pdf",
+      "page": 2,
+      "caption": "Figure 2. Residual learning: a building block",
+      "kind": "vector residual block"
+    },
+    {
+      "paper": "docling-techreport-v5.pdf",
+      "page": 3,
+      "caption": "Figure 1: Sketch of Docling's default processing pipeline",
+      "kind": "vector pipeline"
+    }
+  ],
+  "caption_relationships": [
+    {
+      "figure_paper": "unet-v1.pdf",
+      "figure_page": 2,
+      "caption_paper": "unet-v1.pdf",
+      "caption_page": 2,
+      "caption_prefix": "Fig. 1. U-net architecture"
+    },
+    {
+      "figure_paper": "unet-v1.pdf",
+      "figure_page": 3,
+      "caption_paper": "unet-v1.pdf",
+      "caption_page": 3,
+      "caption_prefix": "Fig. 2. Overlap-tile strategy"
+    },
+    {
+      "figure_paper": "unet-v1.pdf",
+      "figure_page": 5,
+      "caption_paper": "unet-v1.pdf",
+      "caption_page": 5,
+      "caption_prefix": "Fig. 3. HeLa cells on glass"
+    },
+    {
+      "figure_paper": "unet-v1.pdf",
+      "figure_page": 7,
+      "caption_paper": "unet-v1.pdf",
+      "caption_page": 7,
+      "caption_prefix": "Fig. 4. Result on the ISBI cell tracking challenge"
+    },
+    {
+      "figure_paper": "resnet-cvpr2016.pdf",
+      "figure_page": 2,
+      "caption_paper": "resnet-cvpr2016.pdf",
+      "caption_page": 2,
+      "caption_prefix": "Figure 2. Residual learning: a building block."
+    },
+    {
+      "figure_paper": "docling-techreport-v5.pdf",
+      "figure_page": 3,
+      "caption_paper": "docling-techreport-v5.pdf",
+      "caption_page": 3,
+      "caption_prefix": "Figure 1: Sketch of Docling's default processing pipeline."
+    },
+    {
+      "figure_paper": "control-synthetic.pdf",
+      "figure_page": 1,
+      "caption_paper": "control-synthetic.pdf",
+      "caption_page": 1,
+      "caption_prefix": "Figure 1. Two-panel vector control chart."
+    },
+    {
+      "table_paper": "unet-v1.pdf",
+      "table_page": 6,
+      "caption_prefix": "Table 1. Ranking on the EM segmentation challenge"
+    },
+    {
+      "table_paper": "resnet-cvpr2016.pdf",
+      "table_page": 5,
+      "caption_prefix": "Table 1. Architectures for ImageNet"
+    },
+    {
+      "table_paper": "docling-techreport-v5.pdf",
+      "table_page": 5,
+      "caption_prefix": "Table 1: Runtime characteristics of Docling"
+    }
+  ],
+  "synthetic_geometry": {
+    "page1_table_rect_pt": [
+      60,
+      160,
+      360,
+      256
+    ],
+    "page1_vector_panel_rects_pt": [
+      [
+        60,
+        290,
+        270,
+        430
+      ],
+      [
+        310,
+        290,
+        520,
+        430
+      ]
+    ],
+    "rotated_page": 3,
+    "cropbox_pt": [
+      36,
+      36,
+      576,
+      756
+    ],
+    "rotation_degrees": 90,
+    "marker_unrotated_crop_local_rect_pt": [
+      36,
+      51,
+      208.08,
+      67.588
+    ],
+    "blank_page": 4,
+    "coordinate_tolerance_points": 1,
+    "crop_boundary_tolerance_pixels": 2
+  },
+  "targets": {
+    "text_passages": ">=19/20",
+    "reading_order": ">=9/10",
+    "section_association": ">=9/10",
+    "critical_values": "100%",
+    "page_attribution": "100%",
+    "table_detection": "4/4",
+    "table_cells": ">=19/20 meaningful cells",
+    "figure_detection": ">=5/6",
+    "caption_associations": ">=9/10",
+    "invented_caption_links": "0"
+  },
+  "evaluation_notes": {
+    "annotations_prepared_after_initial_experiment": true,
+    "not_blind": true,
+    "source_review": "Original local PDFs read directly; parser outputs not used to create expected strings or table values.",
+    "table_cells_note": "The four tables contain 6, 20, 6 and 32 source-reviewed cells, respectively; scoring uses a frozen sample of 20 meaningful cells selected from these source tables.",
+    "caption_note": "Ten explicit caption/figure relationships are listed; the control vector chart panels are separate crops but one figure caption relationship."
+  },
+  "table_cell_sample": [
+    {
+      "paper": "control-synthetic.pdf",
+      "page": 1,
+      "row": 0,
+      "column": 0,
+      "value": "Condition"
+    },
+    {
+      "paper": "control-synthetic.pdf",
+      "page": 1,
+      "row": 0,
+      "column": 1,
+      "value": "Value"
+    },
+    {
+      "paper": "control-synthetic.pdf",
+      "page": 1,
+      "row": 1,
+      "column": 0,
+      "value": "A"
+    },
+    {
+      "paper": "control-synthetic.pdf",
+      "page": 1,
+      "row": 1,
+      "column": 1,
+      "value": "17.5 mm"
+    },
+    {
+      "paper": "control-synthetic.pdf",
+      "page": 1,
+      "row": 2,
+      "column": 0,
+      "value": "B"
+    },
+    {
+      "paper": "unet-v1.pdf",
+      "page": 6,
+      "row": 0,
+      "column": 0,
+      "value": "Rank"
+    },
+    {
+      "paper": "unet-v1.pdf",
+      "page": 6,
+      "row": 1,
+      "column": 1,
+      "value": "** human values **"
+    },
+    {
+      "paper": "unet-v1.pdf",
+      "page": 6,
+      "row": 1,
+      "column": 2,
+      "value": "0.000005"
+    },
+    {
+      "paper": "unet-v1.pdf",
+      "page": 6,
+      "row": 2,
+      "column": 0,
+      "value": "1."
+    },
+    {
+      "paper": "unet-v1.pdf",
+      "page": 6,
+      "row": 2,
+      "column": 2,
+      "value": "0.000353"
+    },
+    {
+      "paper": "resnet-cvpr2016.pdf",
+      "page": 5,
+      "row": 0,
+      "column": 0,
+      "value": "layer name"
+    },
+    {
+      "paper": "resnet-cvpr2016.pdf",
+      "page": 5,
+      "row": 0,
+      "column": 1,
+      "value": "output size"
+    },
+    {
+      "paper": "resnet-cvpr2016.pdf",
+      "page": 5,
+      "row": 0,
+      "column": 2,
+      "value": "18-layer"
+    },
+    {
+      "paper": "resnet-cvpr2016.pdf",
+      "page": 5,
+      "row": 1,
+      "column": 0,
+      "value": "conv1"
+    },
+    {
+      "paper": "resnet-cvpr2016.pdf",
+      "page": 5,
+      "row": 1,
+      "column": 1,
+      "value": "112×112"
+    },
+    {
+      "paper": "docling-techreport-v5.pdf",
+      "page": 5,
+      "row": 0,
+      "column": 0,
+      "value": "CPU"
+    },
+    {
+      "paper": "docling-techreport-v5.pdf",
+      "page": 5,
+      "row": 0,
+      "column": 1,
+      "value": "Thread budget"
+    },
+    {
+      "paper": "docling-techreport-v5.pdf",
+      "page": 5,
+      "row": 0,
+      "column": 2,
+      "value": "native backend"
+    },
+    {
+      "paper": "docling-techreport-v5.pdf",
+      "page": 5,
+      "row": 1,
+      "column": 2,
+      "value": "TTS"
+    },
+    {
+      "paper": "docling-techreport-v5.pdf",
+      "page": 5,
+      "row": 1,
+      "column": 3,
+      "value": "Pages/s"
+    }
+  ],
+  "section_headings": [
+    {
+      "paper": "control-synthetic.pdf",
+      "page": 1,
+      "text": "Section: Methods",
+      "contains_passages": [
+        "Control passage 01",
+        "Control passage 02",
+        "Control passage 03",
+        "Control passage 04",
+        "Control passage 05",
+        "Control passage 06",
+        "Control passage 07",
+        "Control passage 08",
+        "Control passage 09",
+        "Control passage 10"
+      ]
+    },
+    {
+      "paper": "control-synthetic.pdf",
+      "page": 1,
+      "text": "Section: Results",
+      "contains_passages": [
+        "Control passage 11",
+        "Control passage 12",
+        "Control passage 13",
+        "Control passage 14",
+        "Control passage 15",
+        "Control passage 16",
+        "Control passage 17",
+        "Control passage 18",
+        "Control passage 19",
+        "Control passage 20"
+      ]
+    }
+  ],
+  "section_associations": [
+    {
+      "paper": "control-synthetic.pdf",
+      "page": 1,
+      "passage": "Control passage 01: value 1 equals 1.0 mm.",
+      "section": "Methods"
+    },
+    {
+      "paper": "control-synthetic.pdf",
+      "page": 1,
+      "passage": "Control passage 02: value 2 equals 2.0 mm.",
+      "section": "Methods"
+    },
+    {
+      "paper": "control-synthetic.pdf",
+      "page": 1,
+      "passage": "Control passage 03: value 3 equals 3.0 mm.",
+      "section": "Methods"
+    },
+    {
+      "paper": "control-synthetic.pdf",
+      "page": 1,
+      "passage": "Control passage 04: value 4 equals 4.0 mm.",
+      "section": "Methods"
+    },
+    {
+      "paper": "control-synthetic.pdf",
+      "page": 1,
+      "passage": "Control passage 05: value 5 equals 5.0 mm.",
+      "section": "Methods"
+    },
+    {
+      "paper": "control-synthetic.pdf",
+      "page": 1,
+      "passage": "Control passage 06: value 6 equals 6.0 mm.",
+      "section": "Methods"
+    },
+    {
+      "paper": "control-synthetic.pdf",
+      "page": 1,
+      "passage": "Control passage 07: value 7 equals 7.0 mm.",
+      "section": "Methods"
+    },
+    {
+      "paper": "control-synthetic.pdf",
+      "page": 1,
+      "passage": "Control passage 08: value 8 equals 8.0 mm.",
+      "section": "Methods"
+    },
+    {
+      "paper": "control-synthetic.pdf",
+      "page": 1,
+      "passage": "Control passage 09: value 9 equals 9.0 mm.",
+      "section": "Methods"
+    },
+    {
+      "paper": "control-synthetic.pdf",
+      "page": 1,
+      "passage": "Control passage 10: value 10 equals 10.0 mm.",
+      "section": "Methods"
+    },
+    {
+      "paper": "control-synthetic.pdf",
+      "page": 1,
+      "passage": "Control passage 11: value 11 equals 11.0 mm.",
+      "section": "Results"
+    },
+    {
+      "paper": "control-synthetic.pdf",
+      "page": 1,
+      "passage": "Control passage 12: value 12 equals 12.0 mm.",
+      "section": "Results"
+    },
+    {
+      "paper": "control-synthetic.pdf",
+      "page": 1,
+      "passage": "Control passage 13: value 13 equals 13.0 mm.",
+      "section": "Results"
+    },
+    {
+      "paper": "control-synthetic.pdf",
+      "page": 1,
+      "passage": "Control passage 14: value 14 equals 14.0 mm.",
+      "section": "Results"
+    },
+    {
+      "paper": "control-synthetic.pdf",
+      "page": 1,
+      "passage": "Control passage 15: value 15 equals 15.0 mm.",
+      "section": "Results"
+    },
+    {
+      "paper": "control-synthetic.pdf",
+      "page": 1,
+      "passage": "Control passage 16: value 16 equals 16.0 mm.",
+      "section": "Results"
+    },
+    {
+      "paper": "control-synthetic.pdf",
+      "page": 1,
+      "passage": "Control passage 17: value 17 equals 17.0 mm.",
+      "section": "Results"
+    },
+    {
+      "paper": "control-synthetic.pdf",
+      "page": 1,
+      "passage": "Control passage 18: value 18 equals 18.0 mm.",
+      "section": "Results"
+    },
+    {
+      "paper": "control-synthetic.pdf",
+      "page": 1,
+      "passage": "Control passage 19: value 19 equals 19.0 mm.",
+      "section": "Results"
+    },
+    {
+      "paper": "control-synthetic.pdf",
+      "page": 1,
+      "passage": "Control passage 20: value 20 equals 20.0 mm.",
+      "section": "Results"
+    }
+  ],
+  "table_cell_sample_method": "Five source-reviewed cells per target table, sampled in source row-major order across headers and data. Expected text and coordinates were annotated from original PDF content before scoring saved output. The retrospective sample is not blind.",
+  "critical_values": [
+    {
+      "paper": "resnet-cvpr2016.pdf",
+      "page": 1,
+      "value": "152 layers"
+    },
+    {
+      "paper": "resnet-cvpr2016.pdf",
+      "page": 1,
+      "value": "3.57% error"
+    },
+    {
+      "paper": "resnet-cvpr2016.pdf",
+      "page": 1,
+      "value": "28% relative"
+    },
+    {
+      "paper": "unet-v1.pdf",
+      "page": 6,
+      "value": "0.000353"
+    },
+    {
+      "paper": "unet-v1.pdf",
+      "page": 6,
+      "value": "0.0382"
+    },
+    {
+      "paper": "unet-v1.pdf",
+      "page": 6,
+      "value": "0.0611"
+    },
+    {
+      "paper": "docling-techreport-v5.pdf",
+      "page": 5,
+      "value": "6.20 GB"
+    },
+    {
+      "paper": "docling-techreport-v5.pdf",
+      "page": 5,
+      "value": "2.56 GB"
+    },
+    {
+      "paper": "docling-techreport-v5.pdf",
+      "page": 5,
+      "value": "1.27"
+    }
+  ]
+}
