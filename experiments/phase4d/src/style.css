@@ -1,0 +1,6 @@
+body { font: 16px system-ui, sans-serif; margin: 3rem; background: #f6f7f9; color: #172033; }
+main { max-width: 42rem; margin: auto; padding: 2rem; background: white; border-radius: 1rem; }
+button { margin: 1rem 0.5rem 0 0; padding: 0.65rem 1rem; }
+strong[data-state="ready"] { color: #147a3d; }
+strong[data-state="failed"], [role="alert"] { color: #a12222; }
+pre { padding: 1rem; background: #eef1f5; white-space: pre-wrap; }
