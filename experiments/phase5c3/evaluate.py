@@ -13,6 +13,7 @@ import threading
 import time
 from collections import Counter
 from pathlib import Path
+from run_integrity import ProtocolMismatchError, sha256_file, validate_declared_parameters, validate_run_protocol
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "backend/src"))
@@ -199,15 +200,35 @@ def main() -> int:
     parser.add_argument("--python-executable", required=True)
     parser.add_argument("--model-dir", required=True)
     parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument("--run-dir", type=Path, default=ROOT / "artifacts/phase5c3/run-002")
     args = parser.parse_args()
 
-    run_dir = ROOT / "artifacts/phase5c3/run-001"
+    lock_path = Path(__file__).resolve().parent / "future_run_lock.json"
+    lock = validate_run_protocol(ROOT, lock_path)
+    validate_declared_parameters(lock["configuration"], batch_size=args.batch_size, device="cuda")
+    model_dir = Path(args.model_dir).resolve(strict=True)
+    model_weights = model_dir / "model.safetensors"
+    if not model_weights.is_file() or sha256_file(model_weights) != lock["configuration"]["runtime"]["model_safetensors_sha256"]:
+        raise ProtocolMismatchError("model.safetensors fingerprint mismatch")
+    run_dir = args.run_dir.resolve()
+    historical_run = (ROOT / "artifacts/phase5c3/run-001").resolve()
+    if run_dir == historical_run or historical_run in run_dir.parents:
+        raise ProtocolMismatchError("refusing to execute into immutable run-001")
+    if run_dir.exists():
+        raise ProtocolMismatchError(f"run output already exists: {run_dir}")
+    source_run_dir = ROOT / "artifacts/phase5c3/run-001"
+    run_dir.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(source_run_dir / "workspace", run_dir / "workspace")
+    shutil.copy2(source_run_dir / "extraction_summary.json", run_dir / "extraction_summary.json")
     ws_dir = run_dir / "workspace"
     db_path = ws_dir / "state.sqlite3"
     asset_root = ws_dir / "assets"
 
     questions_data = json.loads((Path(__file__).resolve().parent / "questions.json").read_text(encoding="utf-8"))
-    mapping_data = json.loads((run_dir / "evidence_mapping.json").read_text(encoding="utf-8"))
+    audited_mapping_path = ROOT / "artifacts/phase5c3/retrospective-audit-001/corrected_mapping.json"
+    if not audited_mapping_path.is_file():
+        raise ProtocolMismatchError("corrected retrospective mapping is missing; run the offline audit first")
+    mapping_data = json.loads(audited_mapping_path.read_text(encoding="utf-8"))
     extraction_summary = json.loads((run_dir / "extraction_summary.json").read_text(encoding="utf-8"))
     mapped_by_qid = {q["id"]: q for q in mapping_data["questions"]}
 
@@ -221,13 +242,36 @@ def main() -> int:
     # 1) Policy C: Full uncached production run via LocalEmbeddingService.
     cfg_c = QwenRuntimeConfig(
         python_executable=Path(args.python_executable),
-        model_dir=Path(args.model_dir),
+        model_dir=model_dir,
         device="cuda",
         evidence_representation=POLICY_VERSIONS["C"],
         max_batch_size=args.batch_size,
         startup_timeout_s=120.0,
         request_timeout_s=900.0,
     )
+    declared_runtime = lock["configuration"]["runtime"]
+    actual_runtime = {
+        "model_id": cfg_c.model_id,
+        "revision": cfg_c.revision,
+        "model_safetensors_sha256": cfg_c.model_safetensors_sha256,
+        "quantization": cfg_c.quantization,
+        "compute_dtype": cfg_c.resolved_compute_dtype,
+        "attention": cfg_c.attn_implementation,
+        "dimension": cfg_c.dimension,
+        "normalized": cfg_c.normalized,
+        "min_pixels": cfg_c.min_pixels,
+        "max_pixels": cfg_c.resolved_max_pixels,
+        "max_length": cfg_c.max_length,
+        "max_text_chars": cfg_c.max_text_chars,
+        "max_image_bytes": cfg_c.max_image_bytes,
+        "cpu_threads": cfg_c.cpu_threads,
+        "query_instruction": cfg_c.query_instruction,
+        "document_instruction": cfg_c.doc_instruction,
+        "pooling": "last-attended-token-fp32-l2",
+        "implementation_version": "qwen3-vl-embedding-for-embedding-nf4-fp32norm-v1",
+    }
+    if actual_runtime != declared_runtime:
+        raise ProtocolMismatchError("embedding runtime parameters differ from frozen protocol configuration")
 
     peak_worker_rss = 0
     peak_gpu_mib = 0
@@ -517,9 +561,13 @@ def main() -> int:
                     })
                     continue
 
-                req_groups = mq["required_groups"]
-                is_mapped = mq["mapping_status"] == "extracted_correct"
-                groups_indexed = all(any(eid in indexed_eids for eid in g) for g in req_groups)
+                req_groups = [group["evidence_ids"] for group in mq["groups_by_representation"][rep_policy]]
+                is_mapped = all(bool(group) for group in req_groups)
+                indexed_group_count = sum(
+                    1 for group in req_groups
+                    if group and any(eid in indexed_eids for eid in group)
+                )
+                groups_indexed = bool(req_groups) and indexed_group_count == len(req_groups)
                 scores = score_question(ranked_full, req_groups, top5=ranked_5, top10=ranked_10)
                 per_q.append({
                     "id": qid,
@@ -527,6 +575,8 @@ def main() -> int:
                     "answerable": True,
                     "mapped": is_mapped,
                     "indexed_for_policy": groups_indexed,
+                    "indexed_group_count": indexed_group_count,
+                    "missing_index_group_count": len(req_groups) - indexed_group_count,
                     **scores,
                     "top_5_hits": [
                         {"paper_id": c.paper_id, "modality": c.modality, "evidence_id": c.evidence_id, "score": round(c.cosine_similarity, 6)}
@@ -607,14 +657,18 @@ def main() -> int:
 
     diagnostics = run_correctness_diagnostics(ws_dir, policy_configs["C"])
 
-    total_c_e2e_s = (
+    instrumented_stage_sum_s = (
         extraction_summary["total_ingestion_s"]
         + policy_metrics_perf["C"]["init_s"]
         + policy_metrics_perf["C"]["plan_s"]
         + policy_metrics_perf["C"]["embed_s"]
         + policy_metrics_perf["C"]["publish_s"]
     )
+    run_identity = f"phase5c3-{run_dir.name}-{hashlib.sha256(json.dumps(lock['configuration'], sort_keys=True, separators=(',', ':')).encode()).hexdigest()[:12]}"
     results_payload = {
+        "run_identity": run_identity,
+        "protocol_lock_sha256": sha256_file(lock_path),
+        "configuration_sha256": hashlib.sha256(json.dumps(lock["configuration"], sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
         "runtime_manifest": manifest,
         "resources": {
             "peak_worker_rss_bytes": peak_worker_rss,
@@ -624,18 +678,27 @@ def main() -> int:
             "sqlite_before_index_bytes": sqlite_before_index_bytes,
             "sqlite_after_index_bytes": sqlite_after_index_bytes,
             "assets_bytes": _dir_size_bytes(asset_root),
-            "five_paper_ingestion_plus_c_total_s": round(total_c_e2e_s, 4),
+            "instrumented_ingestion_plus_c_indexing_stage_sum_s": round(instrumented_stage_sum_s, 4),
         },
         "representation_performance": policy_metrics_perf,
         "evaluation": evaluation,
         "correctness_diagnostics": diagnostics,
     }
+    (run_dir / "mapping_used.json").write_text(json.dumps(mapping_data, indent=2) + "\n", encoding="utf-8")
     (run_dir / "evaluation_results.json").write_text(json.dumps(results_payload, indent=2) + "\n", encoding="utf-8")
     (run_dir / "full_rankings.json").write_text(json.dumps(full_rankings, indent=2) + "\n", encoding="utf-8")
     (run_dir / "query_vectors.json").write_text(
         json.dumps({k: list(v) for k, v in query_vectors.items()}, separators=(",", ":")), encoding="utf-8"
     )
-    print(json.dumps({"status": "completed", "five_paper_e2e_s": round(total_c_e2e_s, 2), "diagnostics": diagnostics}, indent=2))
+    binding_paths = ("mapping_used.json", "evaluation_results.json", "full_rankings.json", "query_vectors.json")
+    run_binding = {
+        "run_identity": run_identity,
+        "protocol_lock_sha256": sha256_file(lock_path),
+        "configuration_sha256": results_payload["configuration_sha256"],
+        "files_sha256": {name: sha256_file(run_dir / name) for name in binding_paths},
+    }
+    (run_dir / "run_binding.json").write_text(json.dumps(run_binding, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps({"status": "completed", "instrumented_ingestion_plus_c_indexing_stage_sum_s": round(instrumented_stage_sum_s, 2), "diagnostics": diagnostics}, indent=2))
     return 0
 
 

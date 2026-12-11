@@ -1,8 +1,8 @@
 # Decisions and open questions
 
-## Phase 5C.3 representation, ranking and storage policy recommendation
+## Phase 5C.3 representation, ranking and storage status
 
-Retain SQLite exact cosine retrieval (no ChromaDB or external reranker added) and recommend production **representation policy `C`** (`text_original`, `table_cells_and_crop` / `table_crop_only`, `figure_crop_only` / accepted `figure_crop_and_caption`) paired with **query-aware modality boosting (`R3`, `+0.05` on surface table/figure cues)** rather than fixed visual slot reservation (`R2`, which displaced `CP05@10`) or un-gated comparative round-robin (`R4`, which pushed single-paper comparative tables out of top-5). Strictly multi-paper-gated diversification (`R4` only when synthesis mode or `>= 2` explicit paper references apply) plus packed float32 vector BLOBs and snapshot-level asset verification caching are recommended for Phase 6 review before modifying production retrieval behavior. See [Phase 5C.3 report](phase5c3-evaluation-report.md).
+The original run-001 scores are preserved as historical measurements, but their mappings and required groups were too permissive to select a policy. Corrected source judgments were replayed retrospectively over saved rankings; the replay is not held out and establishes no winning representation or ranking policy. Keep production retrieval unchanged. `C + R3` and R3 plus strictly scoped multi-paper R4 remain candidates for a future evaluation, not measured winners. The reported SQLite profiling breakdown, packed-vector speedup, and snapshot-cache speedup are not independently verified measurements. See [Phase 5C.3 report](phase5c3-evaluation-report.md).
 
 ## Phase 5C.2 local embedding runtime and representation decision
 

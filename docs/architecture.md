@@ -2,10 +2,11 @@
 
 ## Phase 5C.3 evaluation findings and Phase 6 architecture target
 
-Phase 5C.3 evaluated the integrated five-paper (45-page, 1,562 canonical items) local pipeline (`IngestionService` -> `LocalEmbeddingService` -> `SQLiteEvidenceRetriever`) without changing production contracts. Key architectural measurements:
-- **Representation baseline:** Policy `C` (production planner) preserves full multimodal recall (`5/5` tables@5, `4/5`->`5/5` figures@5, `6/6` text@5, `100%` provenance integrity), whereas pure textual `T` fails all `25` uncaptioned figures (`validation="unresolved"`) and crop-only `V` discards structured table cell coordinates.
-- **SQLite bottleneck isolation:** Average query latency of `2.310 s` (`1,562` 2048-d vectors) is caused by per-query revalidation inside `latest_completed_on` (`1.012 s`) and per-row JSON float parsing + unit-norm coercion (`0.957 s`), while SQLite row fetch takes `0.027 s` and Python exact cosine takes `0.126 s`. Replacing ChromaDB remains unnecessary; Phase 6 optimization targets packed float32 BLOB storage and snapshot-immutable metadata caching.
-- **Canonical passage fragmentation:** `1,003 / 1,518` (`66.1%`) extracted text records are `< 50` chars, crowding visual scores and increasing index size; source-preserving logical grouping (retaining exact child `evidence_id` and bounding regions) is a deferred Phase 6 experiment. See [Phase 5C.3 report](phase5c3-evaluation-report.md).
+The original five-paper run measured local ingestion and retrieval preparation but its source mapping and required groups were too permissive to establish retrieval validity. A source-audited, retrospective replay preserves run-001 and reports corrected T/V/C × R1–R4 metrics in the [Phase 5C.3 report](phase5c3-evaluation-report.md). The replay is not held out and does not establish a winning representation or ranking policy. Production contracts remain unchanged.
+
+- **Representation and mapping:** Original C scores such as `5/5` tables and figures depended on invalidated judgments. The retrospective audit found 27 anchors with correct answer-bearing extraction, 5 source objects with incomplete structured extraction, and 7 candidate page/object matches that do not support corrected judgments. C and V cover all 32 corrected required groups; T covers 20/32.
+- **Latency and profiling:** The reported `2.3104 s` SQLite retrieval p50 is retained. The detailed per-operation profile is reported but not independently reproducible from retained files. Packed float32 storage and snapshot metadata caching remain unverified optimization candidates.
+- **Canonical passage fragmentation:** `1,003 / 1,518` (`66.1%`) text evidence records are `< 50` characters; this is a record fraction, not a token fraction. Whether source-preserving grouping improves retrieval remains unmeasured.
 
 ## Phase 5C.2 local multimodal embedding integration
 
