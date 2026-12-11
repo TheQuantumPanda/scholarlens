@@ -1,6 +1,6 @@
 # Phase 3 handoff: synthetic closeout and remaining gates
 
-**Current retrieval checkpoint:** Phase 5C.1 provides deterministic SQLite vector persistence and exact retrieval over canonical evidence using synthetic vectors. Earlier cloud-first pgvector and Chroma proposals remain historical. See [Phase 5C.1 closeout](phase5c1-implementation-report.md). Phase 5C.2 is the next task: verify the real local embedding runtime and official recipe.
+**Current retrieval checkpoint:** Phase 5C.1 provides deterministic SQLite vector persistence, coverage-validated index publication, atomic active-index replacement and exact retrieval over canonical evidence using synthetic vectors. Earlier cloud-first pgvector and Chroma proposals remain historical. See [Phase 5C.1 closeout](phase5c1-implementation-report.md). Phase 5C.2 is the next task: verify the real local embedding runtime and official recipe.
 
 **Current checkpoint:** Phase 4D desktop packaging feasibility completed with `FEASIBILITY_SUCCESS` for the bounded Linux prototype; the engineering closeout is in [the Phase 4D report](phase4d-experimental-report.md). Phase 4C local embedding feasibility remains `PARTIAL_FEASIBILITY_SUCCESS`; see [the Phase 4C report](phase4c-experimental-report.md). Phase 4B document processing also retained partial feasibility. The local-first direction in [decisions](decisions.md) and current architecture supersede earlier cloud-first implementation instructions. Phase 3 records remain historical evidence.
 

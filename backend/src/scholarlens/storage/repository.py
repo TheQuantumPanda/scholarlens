@@ -467,18 +467,29 @@ class LocalRepository:
             ).fetchone()
             return self._snapshot(updated)
 
+    def latest_completed_on(self, connection: sqlite3.Connection, workspace_id: str, document_id: str) -> CompletedExtraction:
+        """Load and verify the newest completed extraction using an existing connection/snapshot."""
+        document_row = connection.execute(
+            "SELECT * FROM documents WHERE workspace_id=? AND document_id=?",
+            (workspace_id, document_id),
+        ).fetchone()
+        if document_row is None:
+            raise NotFoundError("document not found in this workspace")
+        document = self._source_document(document_row)
+        self._verify_source_asset(connection, document)
+        row = connection.execute(
+            "SELECT * FROM snapshots WHERE workspace_id=? AND document_id=? AND status='completed' "
+            "ORDER BY completed_at DESC, created_at DESC, snapshot_id DESC LIMIT 1",
+            (workspace_id, document_id),
+        ).fetchone()
+        if row is None:
+            raise NotFoundError("no completed extraction exists for this document")
+        snapshot = self._snapshot(row)
+        return CompletedExtraction(snapshot, self._load_collection(connection, snapshot))
+
     def latest_completed(self, workspace_id: str, document_id: str) -> CompletedExtraction:
-        with self.database.connection() as connection:
-            self.get_document(workspace_id, document_id)
-            row = connection.execute(
-                "SELECT * FROM snapshots WHERE workspace_id=? AND document_id=? AND status='completed' "
-                "ORDER BY completed_at DESC, created_at DESC, snapshot_id DESC LIMIT 1",
-                (workspace_id, document_id),
-            ).fetchone()
-            if row is None:
-                raise NotFoundError("no completed extraction exists for this document")
-            snapshot = self._snapshot(row)
-            return CompletedExtraction(snapshot, self._load_collection(connection, snapshot))
+        with self.database.transaction(immediate=False) as connection:
+            return self.latest_completed_on(connection, workspace_id, document_id)
 
     def compatible_completed(self, workspace_id: str, document_id: str, *, pdf_sha256: str,
                              extraction_revision: str, pipeline_version: str,

@@ -79,10 +79,19 @@ class SQLiteDatabase:
                         FOREIGN KEY(workspace_id,document_id) REFERENCES documents(workspace_id,document_id),
                         FOREIGN KEY(workspace_id,snapshot_id,document_id) REFERENCES snapshots(workspace_id,snapshot_id,document_id)
                     );
+                    CREATE UNIQUE INDEX retrieval_indexes_active_ready
+                        ON retrieval_indexes(workspace_id,document_id,snapshot_id,config_id)
+                        WHERE state='ready';
                     CREATE TABLE retrieval_vectors (
                         workspace_id TEXT NOT NULL,index_id TEXT NOT NULL,evidence_id TEXT NOT NULL,
                         representation_id TEXT NOT NULL, modality TEXT NOT NULL,
                         source_content_sha256 TEXT NOT NULL, vector_json TEXT NOT NULL,
+                        PRIMARY KEY(workspace_id,index_id,evidence_id,representation_id),
+                        FOREIGN KEY(workspace_id,index_id) REFERENCES retrieval_indexes(workspace_id,index_id) ON DELETE CASCADE
+                    );
+                    CREATE TABLE retrieval_exclusions (
+                        workspace_id TEXT NOT NULL,index_id TEXT NOT NULL,evidence_id TEXT NOT NULL,
+                        representation_id TEXT NOT NULL,reason TEXT NOT NULL CHECK(length(trim(reason)) > 0),
                         PRIMARY KEY(workspace_id,index_id,evidence_id,representation_id),
                         FOREIGN KEY(workspace_id,index_id) REFERENCES retrieval_indexes(workspace_id,index_id) ON DELETE CASCADE
                     );
@@ -95,11 +104,17 @@ class SQLiteDatabase:
             if version == SCHEMA_VERSION:
                 required = {
                     "workspaces", "active_workspace", "documents", "snapshots", "assets",
-                    "evidence", "caption_relationships", "evidence_assets", "retrieval_indexes", "retrieval_vectors",
+                    "evidence", "caption_relationships", "evidence_assets",
+                    "retrieval_indexes", "retrieval_vectors", "retrieval_exclusions",
                 }
                 present = {row[0] for row in tables}
                 if not required.issubset(present):
                     raise UnsupportedSchemaVersion("database is missing tables required by current schema")
+                active_index = connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='index' AND name='retrieval_indexes_active_ready'"
+                ).fetchone()
+                if active_index is None:
+                    raise UnsupportedSchemaVersion("database is missing required retrieval indexes")
                 return
             connection.executescript(
                 """
