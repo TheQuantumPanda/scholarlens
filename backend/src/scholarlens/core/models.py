@@ -32,6 +32,20 @@ class RetrievalResult:
     distance: float
 
 
+@dataclass(frozen=True)
+class EvidenceRetrievalHit:
+    """Ranked reference to canonical evidence; similarity is cosine in [-1, 1]."""
+    evidence_id: str
+    rank: int
+    cosine_similarity: float
+
+
+@dataclass(frozen=True)
+class ResolvedEvidenceHit:
+    hit: EvidenceRetrievalHit
+    evidence: object
+
+
 class AnalysisStatus(str, Enum):
     SUPPORTED = "supported"
     INSUFFICIENT_EVIDENCE = "insufficient_evidence"

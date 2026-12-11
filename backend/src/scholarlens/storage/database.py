@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Iterator
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 class UnsupportedSchemaVersion(RuntimeError):
@@ -60,20 +60,46 @@ class SQLiteDatabase:
             tables = connection.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
             ).fetchall()
-            if version > SCHEMA_VERSION or (version != 0 and version != SCHEMA_VERSION):
+            if version not in (0, 1, SCHEMA_VERSION):
                 raise UnsupportedSchemaVersion(
                     f"database schema version {version} is not supported (expected {SCHEMA_VERSION})"
                 )
             if version == 0 and tables:
                 raise UnsupportedSchemaVersion("unversioned database contains application tables")
+            if version == 1:
+                connection.executescript("""
+                    BEGIN IMMEDIATE;
+                    CREATE TABLE retrieval_indexes (
+                        workspace_id TEXT NOT NULL, index_id TEXT NOT NULL,
+                        document_id TEXT NOT NULL, snapshot_id TEXT NOT NULL,
+                        config_id TEXT NOT NULL, dimension INTEGER NOT NULL CHECK(dimension > 0),
+                        state TEXT NOT NULL CHECK(state IN ('building','ready','failed')),
+                        created_at TEXT NOT NULL,
+                        PRIMARY KEY(workspace_id,index_id),
+                        FOREIGN KEY(workspace_id,document_id) REFERENCES documents(workspace_id,document_id),
+                        FOREIGN KEY(workspace_id,snapshot_id,document_id) REFERENCES snapshots(workspace_id,snapshot_id,document_id)
+                    );
+                    CREATE TABLE retrieval_vectors (
+                        workspace_id TEXT NOT NULL,index_id TEXT NOT NULL,evidence_id TEXT NOT NULL,
+                        representation_id TEXT NOT NULL, modality TEXT NOT NULL,
+                        source_content_sha256 TEXT NOT NULL, vector_json TEXT NOT NULL,
+                        PRIMARY KEY(workspace_id,index_id,evidence_id,representation_id),
+                        FOREIGN KEY(workspace_id,index_id) REFERENCES retrieval_indexes(workspace_id,index_id) ON DELETE CASCADE
+                    );
+                    CREATE INDEX retrieval_vectors_scope ON retrieval_vectors(workspace_id,modality,index_id);
+                    PRAGMA user_version=2;
+                    COMMIT;
+                """)
+                version = 2
+                tables = connection.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall()
             if version == SCHEMA_VERSION:
                 required = {
                     "workspaces", "active_workspace", "documents", "snapshots", "assets",
-                    "evidence", "caption_relationships", "evidence_assets",
+                    "evidence", "caption_relationships", "evidence_assets", "retrieval_indexes", "retrieval_vectors",
                 }
                 present = {row[0] for row in tables}
                 if not required.issubset(present):
-                    raise UnsupportedSchemaVersion("database is missing tables required by schema version 1")
+                    raise UnsupportedSchemaVersion("database is missing tables required by current schema")
                 return
             connection.executescript(
                 """
@@ -215,3 +241,5 @@ class SQLiteDatabase:
             raise
         finally:
             connection.close()
+        # A fresh database uses the original v1 DDL, then the same migration path.
+        self.initialize()
