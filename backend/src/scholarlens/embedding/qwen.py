@@ -484,6 +484,7 @@ class QwenEmbeddingAdapter:
         encoded = (json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
         if len(encoded) > MAX_REQUEST_BYTES:
             raise EmbeddingInputValidationError("embedding request exceeds size limit")
+        stdin = self._process.stdin
         deadline = time.monotonic() + timeout_s
         result: queue.Queue[BaseException | None] = queue.Queue(maxsize=1)
         def write_request() -> None:
@@ -491,7 +492,7 @@ class QwenEmbeddingAdapter:
                 view = memoryview(encoded)
                 sent = 0
                 while sent < len(view):
-                    written = self._process.stdin.write(view[sent:])
+                    written = stdin.write(view[sent:])
                     if written is None or written <= 0:
                         raise OSError("short write to embedding worker stdin")
                     sent += written
