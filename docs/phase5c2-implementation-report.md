@@ -6,7 +6,7 @@ Phase 5C.2 adds `scholarlens.embedding` (`planning.py`, `qwen.py`, `qwen_worker.
 
 - **Isolated worker execution:** `QwenEmbeddingAdapter` launches `backend/src/scholarlens/embedding/qwen_worker.py` via `subprocess.Popen` (`shell=False`, fixed CLI flags, `HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1`, `HF_DATASETS_OFFLINE=1`, `TOKENIZERS_PARALLELISM=false`, and `CUDA_VISIBLE_DEVICES=""` for CPU) using a caller-supplied `python_executable` and `model_dir` (no user paths hardcoded in production modules).
 - **Standalone worker:** `qwen_worker.py` imports only Python stdlib and the ML environment packages (`torch`, `torchvision`, `transformers`, `accelerate`, `bitsandbytes`, `qwen_vl_utils`, `numpy`, `pillow`). It duplicates original `stdout` for structured JSON-lines IPC and redirects library `stdout` to `stderr`.
-- **Lazy initialization and lifecycle:** Instantiating `QwenEmbeddingAdapter` or `LocalEmbeddingService` does not spawn a worker or load weights. The worker initializes on the first `embed_inputs` or `embed_query` (or `ensure_ready`) call, enforces startup/request timeouts including blocked stdin transmission, request/response size and stdout queue limits, and optional Linux `/proc/<pid>/status` RSS limits. Shutdown is bounded and Linux process groups are cleaned up.
+- **Lazy initialization and lifecycle:** Instantiating `QwenEmbeddingAdapter` or `LocalEmbeddingService` does not spawn a worker or load weights. The worker initializes on the first `embed_inputs` or `embed_query` (or `ensure_ready`) call, enforces startup/request timeouts including blocked stdin transmission (looping with `memoryview` so large valid requests never silently short-write), bounded stderr chunk draining (at most 200 lines, 4,096 bytes / 1,000 chars per line even on unterminated output), request/response size and stdout queue limits, and optional Linux `/proc/<pid>/status` RSS limits. Shutdown is bounded and POSIX process groups (`os.killpg`) are cleaned up.
 - **Preserved legacy contracts:** `Embedder`, `Retriever`, and `RetrievalResult` remain untouched.
 
 ## 2. Official recipe comparison and verified differences
@@ -83,16 +83,18 @@ These are local smoke measurements, not a retrieval-quality benchmark or an offi
 ## 6. Verification commands and exact counts
 
 - Original closeout: focused **70 passed**; full backend **662 passed, 1 warning, 175 subtests passed**.
-- PR #11 corrected run: `uv run --locked --offline --project backend pytest -q backend/tests/test_local_embedding.py backend/tests/test_local_retrieval.py backend/tests/test_storage.py`: **82 passed**. New controlled fake-worker cases cover runtime package and processor fingerprint changes, incompatible restarts, blocked writes, incomplete/oversized/malformed responses, output reordering and mismatch, normal shutdown, healthy-worker input errors, all-excluded plans, identity changes across batches, and legacy runtime-bound rejection. The populated v2 migration test also checks preserved canonical evidence and vector retrieval.
-- PR #11 corrected run: `uv run --locked --offline --project backend pytest -q backend/tests`: **674 passed, 1 warning, 175 subtests passed** (pre-existing Starlette `httpx` deprecation warning).
-- `git diff --check`: passed (exit code `0`).
+- PR #11 corrected run: focused **82 passed**; full backend **674 passed, 1 warning, 175 subtests passed**.
+- PR #11 final IPC verification correction:
+  - `uv run --locked --offline --project backend pytest -q backend/tests/test_local_embedding.py backend/tests/test_local_retrieval.py backend/tests/test_storage.py`: **85 passed** (22 in `test_local_embedding.py`). Added/corrected cases verify true blocked-stdin timeout (`nonreading` stops reading immediately after `init` before a 250 KB request exceeds pipe capacity) with full adapter recovery on a subsequent 250 KB request, bounded stderr memory under large unterminated stderr output, and Linux process-group cleanup of `SIGTERM`-ignoring descendant processes on both graceful close and timeout.
+  - `uv run --locked --offline --project backend pytest -q backend/tests`: **677 passed, 1 warning, 175 subtests passed** (pre-existing Starlette `httpx` deprecation warning).
+  - `git diff --check`: passed (exit code `0`).
 
 ## 7. Remaining limitations
 
 - **Platform scope:** Only Linux CUDA (RTX 4050 Laptop GPU) and Linux CPU were tested. Windows and macOS behavior, packaging, and GPU backends are untested.
 - **Environment packaging:** `backend/pyproject.toml` does not yet ship an isolated `qwen` optional dependency group because V2's `ingestion` extra pins `torch==2.9.1+cpu`; production deployment requires provisioning a dedicated Qwen Python environment (`python_executable`) and pinned local snapshot (`model_dir`).
 - **Performance & quality:** Five-paper end-to-end indexing latency, cross-paper ranking quality on real papers, and Phase 5C.3 evaluation remain unmeasured. Batching (`batch_size > 1`) uses right padding, and Phase 4C previously observed ~`0.999689` batch-vs-single cosine variance under BF16 numerics.
-- **Concurrency:** SQLite continues to use default rollback-journal locking (read transactions block writers up to timeout) and OS asset file reads are outside SQLite snapshots.
+- **Concurrency & worker lifecycle:** SQLite continues to use default rollback-journal locking (read transactions block writers up to timeout) and OS asset file reads are outside SQLite snapshots. On POSIX, `os.killpg` cleans up worker process groups, whereas Windows lacks `start_new_session` / Job Object descendant-process cleanup (Windows and macOS worker lifecycle behavior remain untested). On a timed-out blocked stdin write, `write_request` runs on a daemon thread that unblocks once worker termination closes the pipe, rather than interrupting the `write` syscall synchronously.
 - **Migration boundary:** Schema v1/v2 migration preserves original canonical evidence and vector rows, without inferring missing runtime manifests or representation provenance. The direct legacy retrieval API remains supported. `LocalEmbeddingService` requires a rebuild for runtime-bound retrieval; all-excluded plans fail explicitly without publishing an empty index.
 
 ## 8. Reproducible setup and execution

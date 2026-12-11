@@ -714,13 +714,13 @@ for raw in sys.stdin:
 
 def _controlled_worker(tmp_path: Path, mode: str = "normal") -> tuple[QwenRuntimeConfig, Path, Path]:
     model_dir = tmp_path / "model"
-    model_dir.mkdir()
+    model_dir.mkdir(parents=True)
     (model_dir / "mode.txt").write_text(mode)
     (model_dir / "version.txt").write_text("1")
     (model_dir / "processor.txt").write_text("1")
     script = tmp_path / "controlled_worker.py"
     script.write_text('''
-import json, math, sys, time
+import json, math, subprocess, sys, time
 from pathlib import Path
 model = Path(sys.argv[sys.argv.index("--model-dir") + 1])
 mode = (model / "mode.txt").read_text()
@@ -735,18 +735,38 @@ def send(data):
     sys.stdout.write(json.dumps(data) + "\\n")
     sys.stdout.flush()
 send({"ok": True, "ready": True})
-for raw in sys.stdin:
-    req = json.loads(raw)
+while True:
+    raw = sys.stdin.buffer.readline()
+    if not raw:
+        break
+    req = json.loads(raw.decode("utf-8"))
     if req["op"] == "init":
+        if (model / "spawn_descendant.txt").exists():
+            child = subprocess.Popen(
+                [sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            (model / "descendant.pid").write_text(str(child.pid))
         send({"ok": True, "manifest": manifest})
+        if mode == "nonreading":
+            # Stop reading stdin immediately after init so large requests block on the pipe.
+            time.sleep(10)
+            break
     elif req["op"] == "shutdown":
         send({"ok": True})
         break
     elif req["op"] == "embed":
+        (model / "embed_read.txt").write_text("1")
         if mode == "validation" and req["items"][0].get("text") == "INVALID":
             send({"ok": False, "error_type": "ValueError", "error": "invalid synthetic input"})
-        elif mode == "nonreading":
-            time.sleep(10)
+        elif mode == "huge_stderr":
+            chunk = b"E" * (64 * 1024)
+            for _ in range(128):
+                sys.stderr.buffer.write(chunk)
+            sys.stderr.buffer.flush()
+            sys.exit(1)
         elif mode == "incomplete":
             sys.stdout.write('{"ok": true')
             sys.stdout.flush()
@@ -808,15 +828,110 @@ def test_verified_runtime_identity_changes_with_packages_and_processor_assets(tm
     ("oversized", EmbeddingRuntimeError), ("malformed", EmbeddingRuntimeError),
 ])
 def test_worker_protocol_and_timeout_cleanup(tmp_path, mode, expected):
-    cfg, script, _ = _controlled_worker(tmp_path, mode)
+    cfg, script, model_dir = _controlled_worker(tmp_path, mode)
     with QwenEmbeddingAdapter(cfg, worker_script=script) as adapter:
         adapter.ensure_ready()
         proc = adapter._process
         started = time.monotonic()
         with pytest.raises(expected):
-            adapter.embed_query("x" * 200000 if mode == "nonreading" else "query")
+            adapter.embed_query("x" * 250000 if mode == "nonreading" else "query")
         assert time.monotonic() - started < 4
         assert proc.poll() is not None
+        if mode == "nonreading":
+            assert not (model_dir / "embed_read.txt").exists()
+
+
+def test_nonreading_worker_blocks_stdin_times_out_and_recovers(tmp_path):
+    cfg, script, model_dir = _controlled_worker(tmp_path, "nonreading")
+    with QwenEmbeddingAdapter(cfg, worker_script=script) as adapter:
+        adapter.ensure_ready()
+        first_proc = adapter._process
+        started = time.monotonic()
+        with pytest.raises(EmbeddingResourceError, match="timed out"):
+            adapter.embed_query("x" * 250000)
+        assert time.monotonic() - started < 4
+        assert first_proc.poll() is not None
+        assert adapter._process is None
+        assert not (model_dir / "embed_read.txt").exists()
+
+        # Adapter remains recoverable on a subsequent large request (> pipe capacity) once healthy.
+        (model_dir / "mode.txt").write_text("normal")
+        vec = adapter.embed_query("y" * 250000)
+        assert len(vec) == 2048
+        assert adapter._process is not None and adapter._process is not first_proc
+        assert adapter._process.poll() is None
+
+
+def test_worker_stderr_large_unterminated_line_is_bounded(tmp_path):
+    cfg, script, _ = _controlled_worker(tmp_path, "huge_stderr")
+    with QwenEmbeddingAdapter(cfg, worker_script=script) as adapter:
+        adapter.ensure_ready()
+        with pytest.raises(EmbeddingRuntimeError):
+            adapter.embed_query("trigger huge stderr")
+        assert len(adapter._stderr_lines) <= 1
+        assert all(len(line) == 1000 and line == "E" * 1000 for line in adapter._stderr_lines)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux-only process-group cleanup test")
+def test_linux_descendant_process_group_cleanup(tmp_path):
+    import os
+    import threading
+
+    def _is_alive(pid: int) -> bool:
+        stat_path = Path(f"/proc/{pid}/stat")
+        if not stat_path.exists():
+            return False
+        try:
+            content = stat_path.read_text(encoding="utf-8", errors="ignore")
+            rparen = content.rfind(")")
+            state = content[rparen + 2 : rparen + 3] if rparen != -1 else ""
+            return state != "Z"
+        except OSError:
+            return False
+
+    def _wait_dead(pid: int) -> bool:
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if not _is_alive(pid):
+                return True
+            time.sleep(0.02)
+        return not _is_alive(pid)
+
+    # 1) Graceful close cleans up SIGTERM-ignoring grandchild via process-group SIGKILL.
+    cfg, script, model_dir = _controlled_worker(tmp_path / "graceful", "normal")
+    (model_dir / "spawn_descendant.txt").write_text("1")
+    with QwenEmbeddingAdapter(cfg, worker_script=script) as adapter:
+        adapter.ensure_ready()
+        descendant_pid = int((model_dir / "descendant.pid").read_text())
+        assert _is_alive(descendant_pid)
+    assert _wait_dead(descendant_pid)
+
+    # 2) Timeout cleanup on nonreading worker terminates both worker and SIGTERM-ignoring grandchild.
+    cfg_t, script_t, model_t = _controlled_worker(tmp_path / "timeout", "nonreading")
+    (model_t / "spawn_descendant.txt").write_text("1")
+    with QwenEmbeddingAdapter(cfg_t, worker_script=script_t) as adapter:
+        adapter.ensure_ready()
+        descendant_pid_t = int((model_t / "descendant.pid").read_text())
+        assert _is_alive(descendant_pid_t)
+        with pytest.raises(EmbeddingResourceError, match="timed out"):
+            adapter.embed_query("x" * 250000)
+    assert _wait_dead(descendant_pid_t)
+
+    # 3) Unit check: _pump_stderr caps stored line count and per-line length while draining pipe.
+    read_fd, write_fd = os.pipe()
+    collected: list[str] = []
+    with os.fdopen(read_fd, "rb", buffering=0) as reader:
+        t = threading.Thread(target=QwenEmbeddingAdapter._pump_stderr, args=(reader, collected), daemon=True)
+        t.start()
+        with os.fdopen(write_fd, "wb", buffering=0) as writer:
+            writer.write(b"Z" * (512 * 1024) + b"\n")
+            for idx in range(250):
+                writer.write(f"line-{idx}\n".encode("ascii"))
+        t.join(timeout=2.0)
+        assert not t.is_alive()
+    assert len(collected) == 200
+    assert collected[0] == "Z" * 1000
+    assert collected[-1] == "line-198"
 
 
 @pytest.mark.parametrize("mode", ["reordered", "mismatched"])

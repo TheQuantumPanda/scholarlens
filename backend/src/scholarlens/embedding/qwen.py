@@ -32,6 +32,9 @@ IMPLEMENTATION_VERSION = "qwen3-vl-embedding-for-embedding-nf4-fp32norm-v1"
 _WORKER_SCRIPT = Path(__file__).with_name("qwen_worker.py")
 MAX_REQUEST_BYTES = 2 * 1024 * 1024
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+MAX_STDERR_LINES = 200
+MAX_STDERR_LINE_BYTES = 4096
+MAX_STDERR_LINE_CHARS = 1000
 REQUIRED_ASSETS = ("config.json", "preprocessor_config.json", "tokenizer_config.json", "tokenizer.json", "chat_template.jinja", "model.safetensors")
 REQUIRED_PACKAGES = ("torch", "torchvision", "transformers", "accelerate", "bitsandbytes", "qwen-vl-utils", "numpy", "pillow")
 
@@ -441,9 +444,39 @@ class QwenEmbeddingAdapter:
 
     @staticmethod
     def _pump_stderr(stream: Any, target: list[str]) -> None:
-        for line in stream:
-            if len(target) < 200:
-                target.append(line.decode("utf-8", errors="replace").rstrip()[:1000])
+        current = bytearray()
+        discarding = False
+        try:
+            fd = stream.fileno()
+            while True:
+                chunk = os.read(fd, 8192)
+                if not chunk:
+                    break
+                view = chunk
+                while view:
+                    newline = view.find(b"\n")
+                    if newline == -1:
+                        if len(target) < MAX_STDERR_LINES and not discarding:
+                            room = MAX_STDERR_LINE_BYTES - len(current)
+                            if room > 0:
+                                current.extend(view[:room])
+                            if len(view) > room or len(current) >= MAX_STDERR_LINE_BYTES:
+                                discarding = True
+                        break
+                    part = view[:newline]
+                    if len(target) < MAX_STDERR_LINES:
+                        if not discarding:
+                            room = MAX_STDERR_LINE_BYTES - len(current)
+                            if room > 0:
+                                current.extend(part[:room])
+                        target.append(current.decode("utf-8", errors="replace").rstrip()[:MAX_STDERR_LINE_CHARS])
+                    current.clear()
+                    discarding = False
+                    view = view[newline + 1 :]
+            if current and len(target) < MAX_STDERR_LINES:
+                target.append(current.decode("utf-8", errors="replace").rstrip()[:MAX_STDERR_LINE_CHARS])
+        except (OSError, ValueError):
+            pass
 
     def _request_locked(self, payload: dict[str, Any], *, timeout_s: float) -> dict[str, Any]:
         if self._process is None or self._process.stdin is None or self._process.poll() is not None:
@@ -455,7 +488,13 @@ class QwenEmbeddingAdapter:
         result: queue.Queue[BaseException | None] = queue.Queue(maxsize=1)
         def write_request() -> None:
             try:
-                self._process.stdin.write(encoded)
+                view = memoryview(encoded)
+                sent = 0
+                while sent < len(view):
+                    written = self._process.stdin.write(view[sent:])
+                    if written is None or written <= 0:
+                        raise OSError("short write to embedding worker stdin")
+                    sent += written
                 result.put_nowait(None)
             except BaseException as exc:
                 result.put_nowait(exc)
