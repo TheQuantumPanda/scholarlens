@@ -1,0 +1,550 @@
+{
+  "judgment_set": "phase5c3-dev-questions-v1",
+  "frozen_before_inference": true,
+  "separate_from_capstone": true,
+  "disclosure": "Established from original PDF inspection before extraction mapping or Qwen inference. Four PDFs were previously inspected in Phases 4B/4C; attention-v7 is newly added.",
+  "questions": [
+    {
+      "id": "TX01",
+      "category": "text",
+      "answerable": true,
+      "question": "In the Transformer encoder and decoder stacks, how many identical layers are used and what output dimension do all sub-layers produce?",
+      "scope_papers": ["attention-v7"],
+      "required_groups": [
+        [
+          {
+            "paper_id": "attention-v7",
+            "page": 3,
+            "modality": "text",
+            "expected_substrings": ["N = 6 identical layers"],
+            "source_anchor": "attention-v7 p3 Section 3.1 Encoder stack size N = 6"
+          },
+          {
+            "paper_id": "attention-v7",
+            "page": 3,
+            "modality": "text",
+            "expected_substrings": ["dmodel = 512"],
+            "source_anchor": "attention-v7 p3 Section 3.1 sub-layer output dimension dmodel = 512"
+          }
+        ]
+      ]
+    },
+    {
+      "id": "TX02",
+      "category": "text",
+      "answerable": true,
+      "question": "How many parallel attention heads and key/value projection dimensions does the Transformer use in Section 3.2.2?",
+      "scope_papers": ["attention-v7"],
+      "required_groups": [
+        [
+          {
+            "paper_id": "attention-v7",
+            "page": 5,
+            "modality": "text",
+            "expected_substrings": ["h = 8 parallel attention layers", "dk = dv = dmodel/h = 64"],
+            "source_anchor": "attention-v7 p5 Section 3.2.2 h = 8 heads, dk = dv = 64"
+          }
+        ]
+      ]
+    },
+    {
+      "id": "TX03",
+      "category": "text",
+      "answerable": true,
+      "question": "In the ImageNet evaluation of deep residual networks, what maximum layer depth was tested and what ensemble error rate did it achieve?",
+      "scope_papers": ["resnet-cvpr2016"],
+      "required_groups": [
+        [
+          {
+            "paper_id": "resnet-cvpr2016",
+            "page": 1,
+            "modality": "text",
+            "expected_substrings": ["152 layers", "3.57% error"],
+            "source_anchor": "resnet-cvpr2016 p1 Abstract 152 layers and 3.57% ensemble error"
+          }
+        ]
+      ]
+    },
+    {
+      "id": "TX04",
+      "category": "text",
+      "answerable": true,
+      "question": "In the U-Net architecture, how many convolutional layers does the network contain in total and what happens to feature channels at each downsampling step?",
+      "scope_papers": ["unet-v1"],
+      "required_groups": [
+        [
+          {
+            "paper_id": "unet-v1",
+            "page": 4,
+            "modality": "text",
+            "expected_substrings": ["double the number of feature channels", "23 convolutional layers"],
+            "source_anchor": "unet-v1 p4 Section 2 Network Architecture"
+          }
+        ]
+      ]
+    },
+    {
+      "id": "TX05",
+      "category": "text",
+      "answerable": true,
+      "question": "What low-level library powers Docling's default docling-parse PDF backend and what alternative PDF backend is offered?",
+      "scope_papers": ["docling-techreport-v5"],
+      "required_groups": [
+        [
+          {
+            "paper_id": "docling-techreport-v5",
+            "page": 3,
+            "modality": "text",
+            "expected_substrings": ["qpdf", "docling-parse", "pypdfium"],
+            "source_anchor": "docling-techreport-v5 p3 Section 3.1 PDF backends"
+          }
+        ]
+      ]
+    },
+    {
+      "id": "TX06",
+      "category": "text",
+      "answerable": true,
+      "question": "In the synthetic control document, what measurement is reported for Control passage 05?",
+      "scope_papers": ["control-synthetic"],
+      "required_groups": [
+        [
+          {
+            "paper_id": "control-synthetic",
+            "page": 1,
+            "modality": "text",
+            "expected_substrings": ["Control passage 05: value 5 equals 5.0 mm."],
+            "source_anchor": "control-synthetic p1 Control passage 05"
+          }
+        ]
+      ]
+    },
+    {
+      "id": "TB01",
+      "category": "table",
+      "answerable": true,
+      "question": "According to the layer complexity comparison table in Attention Is All You Need, what are the per-layer complexity and maximum path length of Self-Attention versus Recurrent layers?",
+      "scope_papers": ["attention-v7"],
+      "required_groups": [
+        [
+          {
+            "paper_id": "attention-v7",
+            "page": 6,
+            "modality": "table",
+            "expected_cell_substrings": ["Self-Attention", "Recurrent"],
+            "source_anchor": "attention-v7 p6 Table 1 layer complexity and path length"
+          }
+        ]
+      ]
+    },
+    {
+      "id": "TB02",
+      "category": "table",
+      "answerable": true,
+      "question": "In the WMT 2014 machine translation comparison table, what EN-DE and EN-FR BLEU scores and training FLOPs are reported for Transformer (big)?",
+      "scope_papers": ["attention-v7"],
+      "required_groups": [
+        [
+          {
+            "paper_id": "attention-v7",
+            "page": 8,
+            "modality": "table",
+            "expected_cell_substrings": ["Transformer (big)", "28.4", "41.8"],
+            "source_anchor": "attention-v7 p8 Table 2 WMT 2014 BLEU and FLOPs"
+          }
+        ]
+      ]
+    },
+    {
+      "id": "TB03",
+      "category": "table",
+      "answerable": true,
+      "question": "In the 18-layer versus 34-layer ImageNet 10-crop validation table, what top-1 error rates are reported for plain and ResNet 34-layer models?",
+      "scope_papers": ["resnet-cvpr2016"],
+      "required_groups": [
+        [
+          {
+            "paper_id": "resnet-cvpr2016",
+            "page": 5,
+            "modality": "table",
+            "expected_cell_substrings": ["28.54", "25.03"],
+            "source_anchor": "resnet-cvpr2016 p5 Table 2 (not Figure 4)"
+          }
+        ]
+      ]
+    },
+    {
+      "id": "TB04",
+      "category": "table",
+      "answerable": true,
+      "question": "In the ISBI cell tracking challenge 2015 IOU results table, what IOU scores did u-net achieve on PhC-U373 and DIC-HeLa?",
+      "scope_papers": ["unet-v1"],
+      "required_groups": [
+        [
+          {
+            "paper_id": "unet-v1",
+            "page": 7,
+            "modality": "table",
+            "expected_cell_substrings": ["0.9203", "0.7756"],
+            "source_anchor": "unet-v1 p7 Table 2 ISBI cell tracking IOU"
+          }
+        ]
+      ]
+    },
+    {
+      "id": "TB05",
+      "category": "table",
+      "answerable": true,
+      "question": "In Docling's 225-page runtime characteristics table, how do the native backend and pypdfium backend compare in time-to-solution and peak memory at 4 threads on Apple M3 Max?",
+      "scope_papers": ["docling-techreport-v5"],
+      "required_groups": [
+        [
+          {
+            "paper_id": "docling-techreport-v5",
+            "page": 5,
+            "modality": "table",
+            "expected_cell_substrings": ["Apple M3 Max", "177", "103"],
+            "source_anchor": "docling-techreport-v5 p5 Table 1 runtime characteristics"
+          }
+        ]
+      ]
+    },
+    {
+      "id": "FG01",
+      "category": "figure",
+      "answerable": true,
+      "question": "Which diagram illustrates the full Transformer encoder-decoder architecture with stacked multi-head attention, add-and-norm layers, and positional encodings?",
+      "scope_papers": ["attention-v7"],
+      "required_groups": [
+        [
+          {
+            "paper_id": "attention-v7",
+            "page": 3,
+            "modality": "figure",
+            "figure_label": "Figure 1",
+            "source_anchor": "attention-v7 p3 Figure 1 Transformer model architecture"
+          }
+        ]
+      ]
+    },
+    {
+      "id": "FG02",
+      "category": "figure",
+      "answerable": true,
+      "question": "Which two-panel schematic contrasts Scaled Dot-Product Attention on the left with parallel Multi-Head Attention on the right?",
+      "scope_papers": ["attention-v7"],
+      "required_groups": [
+        [
+          {
+            "paper_id": "attention-v7",
+            "page": 4,
+            "modality": "figure",
+            "figure_label": "Figure 2",
+            "source_anchor": "attention-v7 p4 Figure 2 Scaled Dot-Product and Multi-Head Attention"
+          }
+        ]
+      ]
+    },
+    {
+      "id": "FG03",
+      "category": "figure",
+      "answerable": true,
+      "question": "Which diagram shows a residual building block with stacked weight layers and an identity shortcut connection producing F(x) + x?",
+      "scope_papers": ["resnet-cvpr2016"],
+      "required_groups": [
+        [
+          {
+            "paper_id": "resnet-cvpr2016",
+            "page": 2,
+            "modality": "figure",
+            "figure_label": "Figure 2",
+            "source_anchor": "resnet-cvpr2016 p2 Figure 2 Residual learning building block"
+          }
+        ]
+      ]
+    },
+    {
+      "id": "FG04",
+      "category": "figure",
+      "answerable": true,
+      "question": "Which U-shaped network diagram displays contracting and expansive paths with blue multi-channel boxes and white copied feature maps?",
+      "scope_papers": ["unet-v1"],
+      "required_groups": [
+        [
+          {
+            "paper_id": "unet-v1",
+            "page": 2,
+            "modality": "figure",
+            "figure_label": "Fig. 1",
+            "source_anchor": "unet-v1 p2 Fig. 1 U-net architecture"
+          }
+        ]
+      ]
+    },
+    {
+      "id": "FG05",
+      "category": "figure",
+      "answerable": true,
+      "question": "Which pipeline flowchart illustrates Docling parsing PDF pages through layout analysis, table structure, and OCR before JSON or Markdown serialization?",
+      "scope_papers": ["docling-techreport-v5"],
+      "required_groups": [
+        [
+          {
+            "paper_id": "docling-techreport-v5",
+            "page": 3,
+            "modality": "figure",
+            "figure_label": "Figure 1",
+            "source_anchor": "docling-techreport-v5 p3 Figure 1 Docling default processing pipeline"
+          }
+        ]
+      ]
+    },
+    {
+      "id": "CP01",
+      "category": "cross-paper",
+      "answerable": true,
+      "question": "How do both the Transformer architecture and ResNet use residual or shortcut connections around learned sub-layers or weight layers?",
+      "scope_papers": ["attention-v7", "resnet-cvpr2016"],
+      "required_groups": [
+        [
+          {
+            "paper_id": "attention-v7",
+            "page": 3,
+            "modality": "text",
+            "expected_substrings": ["residual connection", "LayerNorm(x + Sublayer(x))"],
+            "source_anchor": "attention-v7 p3 residual connection around sub-layers"
+          },
+          {
+            "paper_id": "attention-v7",
+            "page": 3,
+            "modality": "figure",
+            "figure_label": "Figure 1",
+            "source_anchor": "attention-v7 p3 Figure 1 Add & Norm residual connections"
+          }
+        ],
+        [
+          {
+            "paper_id": "resnet-cvpr2016",
+            "page": 2,
+            "modality": "text",
+            "expected_substrings": ["shortcut connections", "F(x) + x", "F(x)+x"],
+            "expected_any_substring": true,
+            "source_anchor": "resnet-cvpr2016 p2 residual mapping F(x)+x and shortcut connections"
+          },
+          {
+            "paper_id": "resnet-cvpr2016",
+            "page": 3,
+            "modality": "text",
+            "expected_substrings": ["F(x)+x"],
+            "source_anchor": "resnet-cvpr2016 p3 Section 3.1 F(x)+x"
+          },
+          {
+            "paper_id": "resnet-cvpr2016",
+            "page": 2,
+            "modality": "figure",
+            "figure_label": "Figure 2",
+            "source_anchor": "resnet-cvpr2016 p2 Figure 2 residual building block"
+          }
+        ]
+      ]
+    },
+    {
+      "id": "CP02",
+      "category": "cross-paper",
+      "answerable": true,
+      "question": "Compare the quantitative evaluation metrics reported for the Transformer on WMT 2014 translation versus U-Net on ISBI segmentation challenges.",
+      "scope_papers": ["attention-v7", "unet-v1"],
+      "required_groups": [
+        [
+          {
+            "paper_id": "attention-v7",
+            "page": 8,
+            "modality": "table",
+            "expected_cell_substrings": ["28.4", "41.8"],
+            "source_anchor": "attention-v7 p8 Table 2 BLEU scores"
+          },
+          {
+            "paper_id": "attention-v7",
+            "page": 8,
+            "modality": "text",
+            "expected_substrings": ["28.4", "BLEU"],
+            "source_anchor": "attention-v7 p8 Section 6.1 WMT 2014 BLEU score"
+          }
+        ],
+        [
+          {
+            "paper_id": "unet-v1",
+            "page": 6,
+            "modality": "table",
+            "expected_cell_substrings": ["0.000353", "0.0382"],
+            "source_anchor": "unet-v1 p6 Table 1 EM segmentation warping and Rand error"
+          },
+          {
+            "paper_id": "unet-v1",
+            "page": 7,
+            "modality": "table",
+            "expected_cell_substrings": ["0.9203", "0.7756"],
+            "source_anchor": "unet-v1 p7 Table 2 ISBI cell tracking IOU"
+          },
+          {
+            "paper_id": "unet-v1",
+            "page": 6,
+            "modality": "text",
+            "expected_substrings": ["warping error", "rand-error"],
+            "source_anchor": "unet-v1 p6 Section 4 EM segmentation metrics"
+          }
+        ]
+      ]
+    },
+    {
+      "id": "CP03",
+      "category": "cross-paper",
+      "answerable": true,
+      "question": "Compare ResNet ImageNet validation error rates across depths against DocLayNet object detection mAP scores using ResNet-50 and ResNet-101 backbones.",
+      "scope_papers": ["resnet-cvpr2016", "docling-techreport-v5"],
+      "required_groups": [
+        [
+          {
+            "paper_id": "resnet-cvpr2016",
+            "page": 5,
+            "modality": "table",
+            "expected_cell_substrings": ["28.54", "25.03"],
+            "source_anchor": "resnet-cvpr2016 p5 Table 2 ImageNet validation"
+          },
+          {
+            "paper_id": "resnet-cvpr2016",
+            "page": 6,
+            "modality": "table",
+            "expected_cell_substrings": ["ResNet-50", "ResNet-101"],
+            "source_anchor": "resnet-cvpr2016 p6 Table 3/4 ResNet-50 and ResNet-101 ImageNet error"
+          }
+        ],
+        [
+          {
+            "paper_id": "docling-techreport-v5",
+            "page": 8,
+            "modality": "table",
+            "expected_cell_substrings": ["MRCNN", "FRCNN"],
+            "source_anchor": "docling-techreport-v5 p8 Table 2 DocLayNet mAP"
+          },
+          {
+            "paper_id": "docling-techreport-v5",
+            "page": 8,
+            "modality": "text",
+            "expected_substrings": ["DocLayNet", "ResNet-50", "ResNet-101"],
+            "source_anchor": "docling-techreport-v5 p8 Table 2 caption describing ResNet-50/101 backbones"
+          }
+        ]
+      ]
+    },
+    {
+      "id": "CP04",
+      "category": "cross-paper",
+      "answerable": true,
+      "question": "Contrast the microscopy cell-segmentation output visual in U-Net with the two-panel vector chart and condition measurements in the synthetic control document.",
+      "scope_papers": ["unet-v1", "control-synthetic"],
+      "required_groups": [
+        [
+          {
+            "paper_id": "unet-v1",
+            "page": 5,
+            "modality": "figure",
+            "figure_label": "Fig. 3",
+            "source_anchor": "unet-v1 p5 Fig. 3 HeLa DIC microscopy segmentation"
+          },
+          {
+            "paper_id": "unet-v1",
+            "page": 7,
+            "modality": "figure",
+            "figure_label": "Fig. 4",
+            "source_anchor": "unet-v1 p7 Fig. 4 ISBI cell tracking segmentation"
+          }
+        ],
+        [
+          {
+            "paper_id": "control-synthetic",
+            "page": 1,
+            "modality": "figure",
+            "figure_label": "Figure 1",
+            "source_anchor": "control-synthetic p1 Figure 1 two-panel vector control chart"
+          },
+          {
+            "paper_id": "control-synthetic",
+            "page": 1,
+            "modality": "table",
+            "expected_cell_substrings": ["17.5 mm", "21.0 mm"],
+            "source_anchor": "control-synthetic p1 Table 1 Condition A/B"
+          }
+        ]
+      ]
+    },
+    {
+      "id": "CP05",
+      "category": "cross-paper",
+      "answerable": true,
+      "question": "Contrast the GPU training duration reported for the big Transformer model against Docling's CPU time-to-solution and resident memory usage.",
+      "scope_papers": ["attention-v7", "docling-techreport-v5"],
+      "required_groups": [
+        [
+          {
+            "paper_id": "attention-v7",
+            "page": 8,
+            "modality": "text",
+            "expected_substrings": ["3.5 days on 8 P100 GPUs"],
+            "source_anchor": "attention-v7 p8 training time 3.5 days on 8 P100 GPUs"
+          },
+          {
+            "paper_id": "attention-v7",
+            "page": 8,
+            "modality": "table",
+            "expected_cell_substrings": ["Transformer (big)", "2.3"],
+            "source_anchor": "attention-v7 p8 Table 2 Transformer big FLOPs"
+          }
+        ],
+        [
+          {
+            "paper_id": "docling-techreport-v5",
+            "page": 5,
+            "modality": "table",
+            "expected_cell_substrings": ["Apple M3 Max", "6.20 GB", "2.56 GB"],
+            "source_anchor": "docling-techreport-v5 p5 Table 1 TTS and RSS memory"
+          },
+          {
+            "paper_id": "docling-techreport-v5",
+            "page": 4,
+            "modality": "text",
+            "expected_substrings": ["2 and 6 seconds"],
+            "source_anchor": "docling-techreport-v5 p4 TableFormer per-table CPU processing time"
+          }
+        ]
+      ]
+    },
+    {
+      "id": "UN01",
+      "category": "unanswerable",
+      "answerable": false,
+      "question": "What carbon emissions in kilograms of CO2 and electricity cost in dollars were measured for training GPT-4 in its technical report?",
+      "scope_papers": [],
+      "required_groups": [],
+      "unanswerable_reason": "GPT-4 training carbon emissions and electricity costs do not appear in any of the five corpus PDFs."
+    },
+    {
+      "id": "UN02",
+      "category": "unanswerable",
+      "answerable": false,
+      "question": "What exact F1 score did BERT-Large achieve on SQuAD v2.0 in the masked language modeling benchmark table?",
+      "scope_papers": [],
+      "required_groups": [],
+      "unanswerable_reason": "BERT-Large and SQuAD v2.0 are absent from the corpus (Attention Is All You Need includes Transformer and WSJ F1 distractors)."
+    },
+    {
+      "id": "UN03",
+      "category": "unanswerable",
+      "answerable": false,
+      "question": "What top-1 accuracy did ViT-Huge achieve on JFT-300M with 14x14 image patches in the Vision Transformer paper?",
+      "scope_papers": [],
+      "required_groups": [],
+      "unanswerable_reason": "Vision Transformer (ViT-Huge) and JFT-300M are absent from the corpus (ResNet includes ImageNet top-1 error distractors)."
+    }
+  ]
+}

@@ -1,5 +1,12 @@
 # Architecture
 
+## Phase 5C.3 evaluation findings and Phase 6 architecture target
+
+Phase 5C.3 evaluated the integrated five-paper (45-page, 1,562 canonical items) local pipeline (`IngestionService` -> `LocalEmbeddingService` -> `SQLiteEvidenceRetriever`) without changing production contracts. Key architectural measurements:
+- **Representation baseline:** Policy `C` (production planner) preserves full multimodal recall (`5/5` tables@5, `4/5`->`5/5` figures@5, `6/6` text@5, `100%` provenance integrity), whereas pure textual `T` fails all `25` uncaptioned figures (`validation="unresolved"`) and crop-only `V` discards structured table cell coordinates.
+- **SQLite bottleneck isolation:** Average query latency of `2.310 s` (`1,562` 2048-d vectors) is caused by per-query revalidation inside `latest_completed_on` (`1.012 s`) and per-row JSON float parsing + unit-norm coercion (`0.957 s`), while SQLite row fetch takes `0.027 s` and Python exact cosine takes `0.126 s`. Replacing ChromaDB remains unnecessary; Phase 6 optimization targets packed float32 BLOB storage and snapshot-immutable metadata caching.
+- **Canonical passage fragmentation:** `1,003 / 1,518` (`66.1%`) extracted text records are `< 50` chars, crowding visual scores and increasing index size; source-preserving logical grouping (retaining exact child `evidence_id` and bounding regions) is a deferred Phase 6 experiment. See [Phase 5C.3 report](phase5c3-evaluation-report.md).
+
 ## Phase 5C.2 local multimodal embedding integration
 
 `scholarlens.embedding` connects canonical evidence persistence to a real local multimodal embedding runtime without importing ML dependencies (`torch`, `transformers`, `bitsandbytes`, `qwen_vl_utils`, `PIL`) into ordinary application startup or `scholarlens.core`. `core.retrieval` adds `EmbeddingInput`, `EmbeddingOutput`, and `RepresentationProvenance` alongside the updated typed `MultimodalEmbedder` protocol, while legacy text-only `Embedder`, `Retriever`, and `RetrievalResult` remain unchanged. SQLite schema version 3 migrates v1/v2 databases by adding `retrieval_indexes.runtime_manifest_json` and `retrieval_representations`, persisting per-representation input digests, crop asset digests, accepted caption IDs, and policy metadata alongside `retrieval_vectors` and `retrieval_exclusions`.

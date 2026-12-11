@@ -1,0 +1,47 @@
+{
+  "manifest_id": "phase5c3-source-corpus-v1",
+  "frozen_before_inference": true,
+  "disclosure": "Four PDFs (control-synthetic, unet-v1, resnet-cvpr2016, docling-techreport-v5) were previously inspected in Phases 4B/4C; attention-v7 is newly added for Phase 5C.3. All 24 questions and source anchors are freshly authored from original PDFs and kept separate from capstone evaluation.",
+  "documents": [
+    {
+      "paper_id": "attention-v7",
+      "title": "Attention Is All You Need",
+      "source_filename": "1706.03762v7.pdf",
+      "source_path": "/home/mash/Projects/scholarlens/papers/1706.03762v7.pdf",
+      "sha256": "bdfaa68d8984f0dc02beaca527b76f207d99b666d31d1da728ee0728182df697",
+      "pages": 15
+    },
+    {
+      "paper_id": "resnet-cvpr2016",
+      "title": "Deep Residual Learning for Image Recognition",
+      "source_filename": "resnet-cvpr2016.pdf",
+      "source_path": "artifacts/phase4b/run-001/papers/resnet-cvpr2016.pdf",
+      "sha256": "51b5de45eb0b558b19c3affe49503cff50cb170a32de602983d6e2ec286942a7",
+      "pages": 9
+    },
+    {
+      "paper_id": "unet-v1",
+      "title": "U-Net: Convolutional Networks for Biomedical Image Segmentation",
+      "source_filename": "unet-v1.pdf",
+      "source_path": "artifacts/phase4b/run-001/papers/unet-v1.pdf",
+      "sha256": "a3172b2124f38e260dc2c7ed968d87c31bc94dbc19a42a7ab3dcbd7534319c44",
+      "pages": 8
+    },
+    {
+      "paper_id": "control-synthetic",
+      "title": "Synthetic Control: Known Geometry",
+      "source_filename": "control-synthetic.pdf",
+      "source_path": "artifacts/phase4b/run-001/papers/control-synthetic.pdf",
+      "sha256": "76eb8b80a100eff84e02816e03b330de06b41431fffde2a2d37f0977233dbb94",
+      "pages": 4
+    },
+    {
+      "paper_id": "docling-techreport-v5",
+      "title": "Docling Technical Report",
+      "source_filename": "docling-techreport-v5.pdf",
+      "source_path": "artifacts/phase4b/run-001/papers/docling-techreport-v5.pdf",
+      "sha256": "82dd470712ce8389f19f20eb9330475e2166a281f8c7990a9f1d0763d73b4d22",
+      "pages": 9
+    }
+  ]
+}

@@ -1,0 +1,40 @@
+{
+  "protocol_id": "phase5c3-frozen-protocol-v1",
+  "corpus_manifest_sha256": "65b3c897ab656272e535be14f66a5756875643a4c3108c120247a2d9e164e943",
+  "questions_sha256": "2ed8bbc567923c7d08d01829a15f73940c27c54ed71543001d6279a690bf068b",
+  "metrics_py_sha256": "46120706dd6e8628dd2e7c60da3d39abc8afdd9944b118126706718ec80efcfe",
+  "extraction_config": {
+    "pipeline_identity": "local-docling-slim-2.156.0:5aa63905f0db8391a9bef48f12ca7c0e8443b496b84d5404fe89fe13c942fb65",
+    "configuration_fingerprint": "5aa63905f0db8391a9bef48f12ca7c0e8443b496b84d5404fe89fe13c942fb65",
+    "runtime_fingerprint": "06edb5eb574b1cda107f395e2e2e51292432b8fd3208c3680a8c461cd7204a88",
+    "ocr_enabled": false,
+    "render_dpi": 200,
+    "threads": 8
+  },
+  "representation_policies": {
+    "T": "textual: text passages + serialized table cells/accepted captions + accepted figure captions; exclude unavailable textual representations",
+    "V": "visual: text passages + verified table/figure crops; exclude missing crops",
+    "C": "combined (production Phase 5C.2): text passages + serialized table cells+crops + figure crops+accepted captions"
+  },
+  "ranking_policies": {
+    "R1": "raw global cosine ranking (exact SQLiteEvidenceRetriever output)",
+    "R2": "balanced ranking with up to 2 reserved visual (table/figure) slots at top_k, text slots first, deterministic backfill",
+    "R3": "query-aware deterministic modality boost (+0.05) from surface query keywords only",
+    "R4": "paper-aware round-robin allocation for surface-comparative queries (2 rounds if >=2 papers mentioned, else 1 round across all papers), backfill by R1"
+  },
+  "provisional_gates": {
+    "known_answer_group_recall_at_5_min": 0.8,
+    "table_success_at_5_min": "4/5",
+    "figure_success_at_5_min": "4/5",
+    "cross_paper_complete_success_at_10_min": "4/5",
+    "provenance_integrity": 1.0,
+    "cross_workspace_leakage": 0
+  },
+  "question_counts": {
+    "text": 6,
+    "table": 5,
+    "figure": 5,
+    "cross-paper": 5,
+    "unanswerable": 3
+  }
+}
