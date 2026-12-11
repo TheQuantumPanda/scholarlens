@@ -1,5 +1,9 @@
 # Decisions and open questions
 
+## Phase 5C.3 representation, ranking and storage status
+
+The original run-001 scores are preserved as historical measurements, but their mappings and required groups were too permissive to select a policy. Corrected source judgments were replayed retrospectively over saved rankings; the replay is not held out and establishes no winning representation or ranking policy. Keep production retrieval unchanged. `C + R3` and R3 plus strictly scoped multi-paper R4 remain candidates for a future evaluation, not measured winners. The reported SQLite profiling breakdown, packed-vector speedup, and snapshot-cache speedup are not independently verified measurements. See [Phase 5C.3 report](phase5c3-evaluation-report.md).
+
 ## Phase 5C.2 local embedding runtime and representation decision
 
 Keep Qwen3-VL-Embedding inference isolated behind `QwenEmbeddingAdapter` in a standalone subprocess (`qwen_worker.py`) configured with an explicit `python_executable` and local `model_dir`, preserving the Phase 5B CPU-only `ingestion` lockfile and keeping ML imports out of `scholarlens.app` and `scholarlens.core`. Adopt the verified `qwen3-vl-embedding-2b-nf4-fp32norm-v1` recipe (`Qwen3VLForEmbedding` / `Qwen3VLModel`, `local_files_only=True`, `trust_remote_code=False`, `bnb-nf4-double`, `sdpa`, right padding, last attended token pooling, Float32 L2 normalization, explicit `truncation=False` rejection, no `'NULL'` fallback) and record its distinct CUDA (`bfloat16`, `max_pixels=524288`) and CPU (`float32`, `max_pixels=262144`) identities separately from unquantized upstream defaults. Bind each indexed vector in SQLite schema v3 via `retrieval_representations` and `retrieval_indexes.runtime_manifest_json`, using only canonical accepted caption relationships and repository-verified crops.

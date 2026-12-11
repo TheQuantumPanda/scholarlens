@@ -1,0 +1,63 @@
+{
+  "audit_id": "phase5c3-retrospective-audit-v1",
+  "status": "retrospective_after_ranking_inspection",
+  "independent_or_held_out": false,
+  "judgment_semantics": "Each required group is conjunctive across a question. Evidence IDs within one group are alternatives only when each independently supports the same fact. A multi-panel or multi-object requirement is represented by separate groups.",
+  "questions": [
+    {"id":"TX01","groups":[
+      {"label":"encoder stack has N=6 identical layers","alternatives":["ev_de9e364ae9f09d86fe05b668add5190254ecf3dae04e6bf47870214b63e0b165"]},
+      {"label":"decoder stack has N=6 identical layers","alternatives":["ev_44b70f467a6049ea563d45d97f936123bae7e474b1e35687a4a58f32b2cb0b21"]},
+      {"label":"all sub-layer outputs have d_model=512","alternatives":["ev_de9e364ae9f09d86fe05b668add5190254ecf3dae04e6bf47870214b63e0b165"]}
+    ],"rationale":"The encoder and decoder statements are separate source passages. Both counts and the shared output dimension are required."},
+    {"id":"TX02","groups":[{"label":"eight heads and 64-dimensional key/value projections","alternatives":["ev_b30700e50e0375c28ecec4e9938cd3a7f361415933b9e9ea9c36570e3e9d1561"]}],"rationale":"One passage states both requested values."},
+    {"id":"TX03","groups":[{"label":"152-layer maximum and 3.57% ensemble error","alternatives":["ev_22622207f5db3e7cc8703ae6faa2ab1630ad562959741437ad026aef30ab4b55"]}],"rationale":"Both answer facts are stated in the abstract passage."},
+    {"id":"TX04","groups":[{"label":"23 convolutional layers and doubling channels on downsampling","alternatives":["ev_81fe48ebf74d8e7cf136b13de38e4ffec0a05dcfa8a373298eaf4a66caa7eacb"]}],"rationale":"The architecture passage states both requested facts."},
+    {"id":"TX05","groups":[{"label":"qpdf/docling-parse default and pypdfium alternative","alternatives":["ev_0e61493cc5df79e18071d809112a383a0fb6e9bf3ec439cfe5431dffb1aecf51"]}],"rationale":"The same passage identifies the default implementation and alternative backend."},
+    {"id":"TX06","groups":[{"label":"Control passage 05 measurement","alternatives":["ev_24bf14cce3ae78895a8d9c970558becc806d5954fd78a208607a20ee40905b0c"]}],"rationale":"The exact passage is present in the saved canonical text."},
+    {"id":"TB01","groups":[{"label":"Table 1 Self-Attention and Recurrent complexity/path-length cells","alternatives":["ev_3f008b4afc67e6a4fff6edd06134809b63e27f5bb224ec2bab00e76628141902"]}],"rationale":"The exact two row labels and requested columns are checked by cell coordinates, not concatenated cell text."},
+    {"id":"TB02","groups":[{"label":"Transformer (big) EN-DE/EN-FR BLEU and EN-DE training FLOPs","alternatives":["ev_3307cf02384878ccfc346010c835a1c7e55cf14ab342249bbfe83ec70f5b38ee"]}],"rationale":"The source table and saved crop place 28.4, 41.8, and 2.3×10^19 in the Transformer (big) row under EN-DE BLEU, EN-FR BLEU, and EN-DE training FLOPs. The EN-FR FLOPs cell is blank in the source and is not inferred."},
+    {"id":"TB03","groups":[{"label":"Table 2 plain/ResNet 34-layer top-1 error cells","alternatives":["ev_eed2c1696d449f31c916274e616f19486217ea37b56d3ab7ddeebf56282d3f5b"]}],"rationale":"The correctly identified Table 2 contains the 34-layer row values 28.54 and 25.03 under plain and ResNet columns. The partial architecture table is not accepted."},
+    {"id":"TB04","groups":[{"label":"u-net (2015) PhC-U373 and DIC-HeLa IOU cells","alternatives":["ev_a80678b78dab884401c15a069d6ee5e9cc7d1a591f11af62714f988e75fe1d1a"]}],"rationale":"The exact row and both dataset columns are checked by coordinates."},
+    {"id":"TB05","groups":[{"label":"Apple M3 Max, four-thread native/pypdfium TTS and memory","alternatives":["ev_3a2e1be2a72b6b738468cd124e55b190c582e0676315f07be0f1272b6dfc0c1a"]}],"rationale":"The source crop verifies the Apple M3 Max four-thread condition and both backend TTS/RSS values. Flattened cell strings cannot establish these row/column associations, so textual-only T is unresolved; crop-backed V and C can retrieve the verified table object."},
+    {"id":"FG01","groups":[{"label":"Figure 1 full Transformer encoder-decoder architecture","alternatives":["ev_40cd11e1ec2e2a7ca8c3b9bdf9e1dafc773db4aa870ed0af89e049fb8263b7ce"]}],"rationale":"The crop bounds and pixels match Figure 1 on the cited source page."},
+    {"id":"FG02","groups":[
+      {"label":"Figure 2 left Scaled Dot-Product Attention panel","alternatives":["ev_e9380cd5221c363e751c1a19a5ba983d473c0d4a7e706bdd2a8511b588d0f6b6"]},
+      {"label":"Figure 2 right Multi-Head Attention panel","alternatives":["ev_39dcfde1b34a021f91953c6bf11ec0c5c8360b806b2d4b396e367c16ca58faaa"]}
+    ],"rationale":"The source figure has two distinct panels; both are required, and neither panel is an alternative for the other."},
+    {"id":"FG03","groups":[{"label":"ResNet Figure 2 identity shortcut building block","alternatives":["ev_e5c0290dc41fab6a5557db22d8eaffd81a4aacda1d939529972878f163c2c553"]}],"rationale":"The crop is checked against the Figure 2 source region; a page-only figure match is insufficient."},
+    {"id":"FG04","groups":[{"label":"U-Net Figure 1 contracting and expansive architecture","alternatives":["ev_94b6d132887d88b1eda3fa369815b31809bc79dbbfd82e6eea2dde17c14e818f"]}],"rationale":"The crop matches the cited architecture object and includes its contracting and expansive paths."},
+    {"id":"FG05","groups":[{"label":"Docling Figure 1 processing pipeline","alternatives":["ev_ce51e311af98d14445678cb241665d5ff72ac975d1bd7d32fdc7c499bbd6b936"]}],"rationale":"The crop matches the cited pipeline object. No unaccepted caption relationship is used."},
+    {"id":"CP01","groups":[
+      {"label":"Transformer residual connections around learned sub-layers","alternatives":["ev_de9e364ae9f09d86fe05b668add5190254ecf3dae04e6bf47870214b63e0b165","ev_40cd11e1ec2e2a7ca8c3b9bdf9e1dafc773db4aa870ed0af89e049fb8263b7ce"]},
+      {"label":"ResNet identity shortcut and F(x)+x around learned weight layers","alternatives":["ev_a505fcd4c258ce95e2ed6c7125424459adb5a798ff65efb62298e9c96bb728cc","ev_e5c0290dc41fab6a5557db22d8eaffd81a4aacda1d939529972878f163c2c553"]}
+    ],"rationale":"Evidence from both papers is conjunctive. Within each paper, the directly explanatory passage and the exact architecture figure are alternatives."},
+    {"id":"CP02","groups":[
+      {"label":"Transformer WMT 2014 BLEU results","alternatives":["ev_3307cf02384878ccfc346010c835a1c7e55cf14ab342249bbfe83ec70f5b38ee"]},
+      {"label":"U-Net ISBI cell-tracking IOU results","alternatives":["ev_a80678b78dab884401c15a069d6ee5e9cc7d1a591f11af62714f988e75fe1d1a"]}
+    ],"rationale":"Both sides of the comparison are required. The EM segmentation table and its text are excluded because they concern a different challenge, not the requested ISBI cell-tracking results."},
+    {"id":"CP03","groups":[
+      {"label":"ResNet 18/34-layer ImageNet validation table","alternatives":["ev_eed2c1696d449f31c916274e616f19486217ea37b56d3ab7ddeebf56282d3f5b"]},
+      {"label":"ResNet-50/101 ImageNet validation Table 3","alternatives":["ev_c435d12ecea7b0041c6d81e448bcc67647c60f4dc21e351dab696c9cf920cb1c"]},
+      {"label":"DocLayNet mAP values with backbone and evaluation condition","alternatives":["ev_1e568134bebe51eda2f1447700a5e9dad8f0c5aa45e41eb17a7f67a10baa7e85"]}
+    ],"rationale":"All comparison sides are required. ResNet Table 4 test results are not alternatives to validation Table 3. The DocLayNet source crop preserves the complete table, but extracted cells flatten category rows; C/V can retrieve the crop-backed object, while T is unresolved because it has no crop and the extracted cells do not prove category-to-score associations. The question does not support a broad C superiority claim."},
+    {"id":"CP04","groups":[
+      {"label":"U-Net microscopy segmentation output visual","alternatives":["ev_cf897cecf5c140bd1e7ea87960c8359e308aad2a857f29d71469ff77abee2682","ev_9deb7331b4c4580913a32eb89139d41861447e2cfd80fd977e3d5418bcbe4e0e"]},
+      {"label":"Synthetic control chart left panel","alternatives":["ev_be898565b3b587ad9a47e9f3e3a6471cc7f8657c00ecb69b9a4f2e40eb4cc1d2"]},
+      {"label":"Synthetic control chart right panel","alternatives":["ev_3f58d627fc87fb58017df04ab5efe1475e8ab4b40decb70d98a9367b158dd891"]},
+      {"label":"Synthetic control conditions A and B measurements","alternatives":["ev_393f4d319efb215ce03e9e9adb39a0d60e3b43434d20a2d634a50b534b75923b"]}
+    ],"rationale":"Either U-Net example independently supplies the requested microscopy output visual. The synthetic chart's two panels and its condition table are distinct required objects; both conditions are verified at their row/column coordinates."},
+    {"id":"CP05","groups":[
+      {"label":"Transformer big training duration on eight P100 GPUs","alternatives":["ev_86097502695778ff06056277ebefc755229aaed06eb383a5752616a00751ef14"]},
+      {"label":"Docling CPU time-to-solution and resident-memory table","alternatives":["ev_3a2e1be2a72b6b738468cd124e55b190c582e0676315f07be0f1272b6dfc0c1a"]}
+    ],"rationale":"The GPU duration and Docling CPU table are both required. The Transformer FLOPs table and unrelated per-table TableFormer processing text do not answer the stated contrast. The Docling crop supports V/C; T remains unresolved because cell strings do not preserve the measured conditions."},
+    {"id":"UN01","groups":[],"rationale":"Original corpus-backed unanswerable judgment retained."},
+    {"id":"UN02","groups":[],"rationale":"Original corpus-backed unanswerable judgment retained."},
+    {"id":"UN03","groups":[],"rationale":"Original corpus-backed unanswerable judgment retained."}
+  ],
+  "representation_overrides": {
+    "TB05": {"T": "unverified_mapping", "V": "verified_source_object", "C": "verified_source_object"},
+    "CP03": {"T": "unverified_mapping", "V": "verified_source_object", "C": "verified_source_object"},
+    "CP05": {"T": "unverified_mapping", "V": "verified_source_object", "C": "verified_source_object"}
+  },
+  "denominator_effects": "Conjunctions increase required group counts for TX01 (1 to 3), FG02 (1 to 2), CP01 (2 to 2 but now requires both papers), CP02 (2, but only relevant ISBI evidence), CP03 (2 to 3), CP04 (2 to 4), and CP05 (2 to 2, with irrelevant anchors removed). T has unresolved table mappings for TB05, CP03 and CP05; these questions remain in end-to-end answerable denominators, while measured retrieval success is reported separately only for fully indexed groups."
+}

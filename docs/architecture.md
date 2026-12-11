@@ -1,5 +1,13 @@
 # Architecture
 
+## Phase 5C.3 evaluation findings and Phase 6 architecture target
+
+The original five-paper run measured local ingestion and retrieval preparation but its source mapping and required groups were too permissive to establish retrieval validity. A source-audited, retrospective replay preserves run-001 and reports corrected T/V/C × R1–R4 metrics in the [Phase 5C.3 report](phase5c3-evaluation-report.md). The replay is not held out and does not establish a winning representation or ranking policy. Production contracts remain unchanged.
+
+- **Representation and mapping:** Original C scores such as `5/5` tables and figures depended on invalidated judgments. The retrospective audit found 27 anchors with correct answer-bearing extraction, 5 source objects with incomplete structured extraction, and 7 candidate page/object matches that do not support corrected judgments. C and V cover all 32 corrected required groups; T covers 20/32.
+- **Latency and profiling:** The reported `2.3104 s` SQLite retrieval p50 is retained. The detailed per-operation profile is reported but not independently reproducible from retained files. Packed float32 storage and snapshot metadata caching remain unverified optimization candidates.
+- **Canonical passage fragmentation:** `1,003 / 1,518` (`66.1%`) text evidence records are `< 50` characters; this is a record fraction, not a token fraction. Whether source-preserving grouping improves retrieval remains unmeasured.
+
 ## Phase 5C.2 local multimodal embedding integration
 
 `scholarlens.embedding` connects canonical evidence persistence to a real local multimodal embedding runtime without importing ML dependencies (`torch`, `transformers`, `bitsandbytes`, `qwen_vl_utils`, `PIL`) into ordinary application startup or `scholarlens.core`. `core.retrieval` adds `EmbeddingInput`, `EmbeddingOutput`, and `RepresentationProvenance` alongside the updated typed `MultimodalEmbedder` protocol, while legacy text-only `Embedder`, `Retriever`, and `RetrievalResult` remain unchanged. SQLite schema version 3 migrates v1/v2 databases by adding `retrieval_indexes.runtime_manifest_json` and `retrieval_representations`, persisting per-representation input digests, crop asset digests, accepted caption IDs, and policy metadata alongside `retrieval_vectors` and `retrieval_exclusions`.

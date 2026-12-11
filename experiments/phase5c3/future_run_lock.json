@@ -1,0 +1,115 @@
+{
+  "lock_version": "phase5c3-postcloseout-lock-v1",
+  "created_after_original_rankings_were_inspected": true,
+  "independent_or_held_out": false,
+  "provenance_note": "These fingerprints were created for future runs during retrospective closeout; they are not represented as having existed before run-001.",
+  "input_sha256": {
+    "experiments/phase5c3/corpus_manifest.json": "65b3c897ab656272e535be14f66a5756875643a4c3108c120247a2d9e164e943",
+    "experiments/phase5c3/questions.json": "2ed8bbc567923c7d08d01829a15f73940c27c54ed71543001d6279a690bf068b",
+    "experiments/phase5c3/retrospective_judgments.json": "63b69ae7dd321639c6b656bb38324827674c44697fd5ce14efd083f3f9702a8f",
+    "experiments/phase5c3/run_config.json": "99b488820dd1fb84abe363ffd7f1fbd4acc9f82a3f57368d517e9958b629f57a",
+    "experiments/phase5c3/metrics.py": "46120706dd6e8628dd2e7c60da3d39abc8afdd9944b118126706718ec80efcfe",
+    "experiments/phase5c3/policies.py": "6968dab9c01624bfa9506d32cd98e27028b0ed41c8fe7d733a8666e3f5209bb5",
+    "experiments/phase5c3/build_mapping.py": "510928ad03a36a63f99c9398e8a1f6312e2c9d69cad036b6d94220c6f9217a5f",
+    "experiments/phase5c3/audit_replay.py": "59a34df4d7d52731bd695b5aa530a2e05370c277f5ab38175a9fe8c000ba6268",
+    "experiments/phase5c3/evaluate.py": "83306c81001f34cd5510110c5bc67745f5d70088a73f00eeac94db6f3b9b5b9c",
+    "experiments/phase5c3/run_integrity.py": "57a40311970400687792247bb60503aaf50a0a736f45b3b00fc1e1d9ae448c3a",
+    "backend/src/scholarlens/core/evidence.py": "bc491db773617c40305c5e46e1d9c8fbe4bc60f15d71dea22ab8e3cad9e6137f",
+    "backend/src/scholarlens/core/retrieval.py": "9f761c495630d3427bb805155407229d56205b37f2baf37d41d08f7fb78d76d4",
+    "backend/src/scholarlens/embedding/planning.py": "f04df09dca1fdcef40346ed67b4fee780054d74bc3a16f51b38ed49d6947c126",
+    "backend/src/scholarlens/embedding/qwen.py": "ca52ae1489885b8eddf94d96973f273ff75419f41eff110392743a5f13ee6ec6",
+    "backend/src/scholarlens/embedding/qwen_worker.py": "ecbe2eb1a98d906a53a103c4050d977c687403f364abe0de6d2863b087969220",
+    "backend/src/scholarlens/storage/repository.py": "9af98b2e30cd95160f982430f3da4e4294e47ba8b810c9e517d1099fa56b982d",
+    "backend/src/scholarlens/storage/retrieval.py": "8d60f21fbd9c880b3abb778a709fef072ec53113c889916150a7529f2e51b989",
+    "backend/src/scholarlens/storage/database.py": "c475c6595cb148885cc11af42665d129bd625a310942670a5c02a56f3bffc077"
+  },
+  "configuration_path": "experiments/phase5c3/run_config.json",
+  "configuration": {
+    "config_id": "phase5c3-future-run-config-v1",
+    "device": "cuda",
+    "batch_size": 4,
+    "representations": [
+      "T",
+      "V",
+      "C"
+    ],
+    "ranking_policies": [
+      "R1",
+      "R2",
+      "R3",
+      "R4"
+    ],
+    "evaluation_depths": [
+      5,
+      10,
+      "full"
+    ],
+    "r2_visual_slots": 2,
+    "r3_modality_boost": 0.05,
+    "runtime": {
+      "model_id": "Qwen/Qwen3-VL-Embedding-2B",
+      "revision": "9f2f7e710d6d81056aa5c0a4f04764fec6bb7bda",
+      "model_safetensors_sha256": "c73fa9caeddeb3ff831d46c085a7a5708343248ca777e90f2d486964464509c1",
+      "quantization": "bnb-nf4-double",
+      "compute_dtype": "bfloat16",
+      "attention": "sdpa",
+      "dimension": 2048,
+      "normalized": true,
+      "min_pixels": 4096,
+      "max_pixels": 524288,
+      "max_length": 8192,
+      "max_text_chars": 12000,
+      "max_image_bytes": 20971520,
+      "cpu_threads": 4,
+      "query_instruction": "Retrieve relevant text passages or document page images that answer the query.",
+      "document_instruction": "Represent the user's input.",
+      "pooling": "last-attended-token-fp32-l2",
+      "implementation_version": "qwen3-vl-embedding-for-embedding-nf4-fp32norm-v1"
+    },
+    "question_source": "experiments/phase5c3/questions.json",
+    "retrospective_judgments": "experiments/phase5c3/retrospective_judgments.json",
+    "corpus_source": "experiments/phase5c3/corpus_manifest.json"
+  },
+  "corpus_manifest_path": "experiments/phase5c3/corpus_manifest.json",
+  "corpus_manifest_id": "phase5c3-source-corpus-v1",
+  "audit_manifest_path": "artifacts/phase5c3/retrospective-audit-001/audit_manifest.json",
+  "audit_manifest_sha256": "b6facc58e5b548ed9b373c5f6e1df2b6a28d96ce631233cd605c6d6db15caba5",
+  "retrospective_audit_id": "phase5c3-retrospective-audit-v1",
+  "retrospective_judgments_path": "experiments/phase5c3/retrospective_judgments.json",
+  "corrected_mapping_path": "artifacts/phase5c3/retrospective-audit-001/corrected_mapping.json",
+  "corrected_mapping_sha256": "d774b912726893e2f4d91ed6e7b70a0ef1cd6798d66c6e4eec72f4ded7b64a68",
+  "workspace_db_path": "artifacts/phase5c3/run-001/workspace/state.sqlite3",
+  "workspace_id": "eval-5paper",
+  "snapshots": [
+    {
+      "paper_id": "attention-v7",
+      "document_id": "doc_5b9683eccdd34d7c9bb4b4f34c8ff902",
+      "snapshot_id": "snap_87fa0575754a455fa668c8dd1d9a23f8",
+      "pdf_sha256": "bdfaa68d8984f0dc02beaca527b76f207d99b666d31d1da728ee0728182df697"
+    },
+    {
+      "paper_id": "resnet-cvpr2016",
+      "document_id": "doc_0293c0977e914353b65c56dce68017ac",
+      "snapshot_id": "snap_bd14aa2b3b1144a48edc398184552000",
+      "pdf_sha256": "51b5de45eb0b558b19c3affe49503cff50cb170a32de602983d6e2ec286942a7"
+    },
+    {
+      "paper_id": "unet-v1",
+      "document_id": "doc_dc89fea280bb463a98a6d812da201877",
+      "snapshot_id": "snap_adc9068b898f4767a79b8b9ac80c26d2",
+      "pdf_sha256": "a3172b2124f38e260dc2c7ed968d87c31bc94dbc19a42a7ab3dcbd7534319c44"
+    },
+    {
+      "paper_id": "control-synthetic",
+      "document_id": "doc_af20b7cbc0834919a8f879e4c9f2ab73",
+      "snapshot_id": "snap_e133a4856f7c42c0be7c20d960c420a4",
+      "pdf_sha256": "76eb8b80a100eff84e02816e03b330de06b41431fffde2a2d37f0977233dbb94"
+    },
+    {
+      "paper_id": "docling-techreport-v5",
+      "document_id": "doc_4f3c248cbee243c7a4fd865b10f4067e",
+      "snapshot_id": "snap_f885e29e4e2f4298a22e7477dc3f46a9",
+      "pdf_sha256": "82dd470712ce8389f19f20eb9330475e2166a281f8c7990a9f1d0763d73b4d22"
+    }
+  ]
+}
