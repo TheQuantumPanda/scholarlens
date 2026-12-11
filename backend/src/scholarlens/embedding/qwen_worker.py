@@ -69,7 +69,8 @@ class _QwenRuntime:
             if not candidate.is_file():
                 raise RuntimeError(f"missing required snapshot file: {name}")
 
-        actual_sha = _sha256_file(self.model_dir / "model.safetensors")
+        self.asset_sha256 = {name: _sha256_file(self.model_dir / name) for name in REQUIRED_SNAPSHOT_FILES}
+        actual_sha = self.asset_sha256["model.safetensors"]
         if actual_sha != args.expected_safetensors_sha256:
             raise RuntimeError(
                 f"model.safetensors digest mismatch: expected {args.expected_safetensors_sha256}, got {actual_sha}"
@@ -182,6 +183,7 @@ class _QwenRuntime:
             "model_type": self.model.config.model_type,
             "hidden_size": int(self.model.config.text_config.hidden_size),
             "model_safetensors_sha256": self.model_sha256,
+            "asset_sha256": self.asset_sha256,
             "device": args.device,
             "device_placement": placement,
             "quantization": "bnb-nf4-double",
@@ -343,8 +345,15 @@ def main() -> int:
             elif op == "embed":
                 if runtime is None:
                     runtime = _QwenRuntime(args)
-                vectors, max_seq = runtime.embed(request["items"], request["instruction"])
-                _send({"ok": True, "vectors": vectors, "max_sequence_length": max_seq})
+                items = request["items"]
+                identifiers = [item["identifier"] for item in items]
+                if any(not isinstance(value, str) or not value for value in identifiers) or len(set(identifiers)) != len(identifiers):
+                    raise ValueError("embedding identifiers must be unique non-empty strings")
+                vectors, max_seq = runtime.embed(items, request["instruction"])
+                _send({"ok": True, "outputs": [
+                    {"identifier": identifier, "vector": vector}
+                    for identifier, vector in zip(identifiers, vectors)
+                ], "max_sequence_length": max_seq})
             elif op == "shutdown":
                 if runtime is not None:
                     runtime.close()

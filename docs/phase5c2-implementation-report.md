@@ -6,7 +6,7 @@ Phase 5C.2 adds `scholarlens.embedding` (`planning.py`, `qwen.py`, `qwen_worker.
 
 - **Isolated worker execution:** `QwenEmbeddingAdapter` launches `backend/src/scholarlens/embedding/qwen_worker.py` via `subprocess.Popen` (`shell=False`, fixed CLI flags, `HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1`, `HF_DATASETS_OFFLINE=1`, `TOKENIZERS_PARALLELISM=false`, and `CUDA_VISIBLE_DEVICES=""` for CPU) using a caller-supplied `python_executable` and `model_dir` (no user paths hardcoded in production modules).
 - **Standalone worker:** `qwen_worker.py` imports only Python stdlib and the ML environment packages (`torch`, `torchvision`, `transformers`, `accelerate`, `bitsandbytes`, `qwen_vl_utils`, `numpy`, `pillow`). It duplicates original `stdout` for structured JSON-lines IPC and redirects library `stdout` to `stderr`.
-- **Lazy initialization and lifecycle:** Instantiating `QwenEmbeddingAdapter` or `LocalEmbeddingService` does not spawn a worker or load weights. The worker initializes on the first `embed_inputs` or `embed_query` (or `ensure_ready`) call, enforces startup/request timeouts and optional Linux `/proc/<pid>/status` RSS limits, and releases CUDA/CPU memory on `close()` or context-manager exit.
+- **Lazy initialization and lifecycle:** Instantiating `QwenEmbeddingAdapter` or `LocalEmbeddingService` does not spawn a worker or load weights. The worker initializes on the first `embed_inputs` or `embed_query` (or `ensure_ready`) call, enforces startup/request timeouts including blocked stdin transmission, request/response size and stdout queue limits, and optional Linux `/proc/<pid>/status` RSS limits. Shutdown is bounded and Linux process groups are cleaned up.
 - **Preserved legacy contracts:** `Embedder`, `Retriever`, and `RetrievalResult` remain untouched.
 
 ## 2. Official recipe comparison and verified differences
@@ -34,7 +34,7 @@ Validated environment (reused read-only via V1 `.venv` Python 3.11.16, never add
 - `numpy`: `2.4.6`
 - `pillow`: `12.3.0`
 
-Distinct `EmbeddingConfiguration` identities produced by `QwenRuntimeConfig`:
+Previously reported identities produced from **recorded requested settings only**, before the PR #11 correction; they are not independently verified runtime identities:
 - **CUDA:** `9e280c8fc5c06ad35795cccd67d2ab6811a0b3088898e90a6c52bce1468f9474` (`device="cuda"`, `compute_dtype="bfloat16"`, `max_pixels=524288`, `device_placement=["cuda:0"]`)
 - **CPU:** `ab2bac3d142b892977c18ba9e3f96554d0b2c68b87585ed0ed6294779d834c6e` (`device="cpu"`, `compute_dtype="float32"`, `max_pixels=262144`, `device_placement=["cpu"]`)
 
@@ -61,12 +61,30 @@ Executed `backend/scripts/smoke_phase5c2_local_embedding.py` against temporary S
 | `table_catalyst` (`modalities=("table",)`) | Rank `1`, `0.745455`, `0.0434 s` | Rank `1`, `0.732065`, `1.2381 s` |
 | `figure_solar` (`modalities=("figure",)`) | Rank `1`, `0.820303`, `0.0434 s` | Rank `1`, `0.801070`, `1.2013 s` |
 
-*Scope note:* These smoke runs validate real-model initialization, device/quantization placement, multimodal embedding, SQLite schema v3 persistence, repository reopen, and query resolution on a small synthetic fixture. They are **not** a retrieval-quality benchmark.
+*Scope note:* These earlier smoke runs validate real-model initialization, device/quantization placement, multimodal embedding, SQLite schema v3 persistence, repository reopen, and query resolution on a small synthetic fixture. They are **not** a retrieval-quality benchmark. Their identities must not be reused as verified runtime identities.
+
+### PR #11 corrected bounded smoke runs (11 December 2026)
+
+Ran the existing smoke script once per device, offline, against the same authorized cached Qwen revision and a fresh temporary synthetic SQLite/asset fixture, with a 240-second outer timeout per run. The script and earlier results above were retained. The initialized worker reported the actual package versions listed in section 3 and SHA-256 fingerprints of `config.json`, `preprocessor_config.json`, `tokenizer_config.json`, `tokenizer.json`, `chat_template.jinja`, and `model.safetensors`; the corrected identities bind those values plus the recipe and recorded settings.
+
+| Metric / Query | Corrected CUDA (`batch_size=2`) | Corrected CPU (`4 threads`, `batch_size=1`) |
+|---|---:|---:|
+| Verified configuration identity | `385c198b9820943d87fd3de3b289e0451cca44a60b1f9021b5b3ffc1034a4713` | `3e7184407db55ea120ac713f341bdaac1fca64f7bf16a68846f1dd34cc30529c` |
+| Model init + asset verification | `12.161 s` | `20.303 s` |
+| Index 5 multimodal items | `1.981 s` | `17.353 s` |
+| Peak sampled worker RSS | `5,142,769,664 B` | `5,892,665,344 B` |
+| GPU memory before / after exit | `1119 MiB` / `1119 MiB` | N/A |
+| `text_ocean` expected rank / top score / query time | `1` / `0.774608` / `0.0463 s` | `1` / `0.775308` / `1.1600 s` |
+| `table_catalyst` expected rank / top score / query time | `1` / `0.745455` / `0.0445 s` | `1` / `0.732065` / `1.2668 s` |
+| `figure_solar` expected rank / top score / query time | `1` / `0.820303` / `0.0441 s` | `1` / `0.801070` / `1.2060 s` |
+
+These are local smoke measurements, not a retrieval-quality benchmark or an official recipe re-comparison. The official recipe comparison and measurements in section 2 are preserved without retrospective changes.
 
 ## 6. Verification commands and exact counts
 
-- `uv run --locked --offline --project backend pytest -q backend/tests/test_local_embedding.py backend/tests/test_local_retrieval.py backend/tests/test_storage.py`: **70 passed** (includes `v1 -> v3` and `v2 -> v3` migration tests, incomplete schema v3 rejection, representation planning, caption filtering, corrupt crop failure, oversized input rejection, fake-runtime output/order/norm mismatches, mid-inference snapshot staleness, prior-index preservation on failure, no-ML-import app startup check, and subprocess IPC timeout/validation tests).
-- `uv run --locked --offline --project backend pytest -q backend/tests`: **662 passed, 1 warning, 175 subtests passed** (pre-existing Starlette `httpx` deprecation warning only).
+- Original closeout: focused **70 passed**; full backend **662 passed, 1 warning, 175 subtests passed**.
+- PR #11 corrected run: `uv run --locked --offline --project backend pytest -q backend/tests/test_local_embedding.py backend/tests/test_local_retrieval.py backend/tests/test_storage.py`: **82 passed**. New controlled fake-worker cases cover runtime package and processor fingerprint changes, incompatible restarts, blocked writes, incomplete/oversized/malformed responses, output reordering and mismatch, normal shutdown, healthy-worker input errors, all-excluded plans, identity changes across batches, and legacy runtime-bound rejection. The populated v2 migration test also checks preserved canonical evidence and vector retrieval.
+- PR #11 corrected run: `uv run --locked --offline --project backend pytest -q backend/tests`: **674 passed, 1 warning, 175 subtests passed** (pre-existing Starlette `httpx` deprecation warning).
 - `git diff --check`: passed (exit code `0`).
 
 ## 7. Remaining limitations
@@ -75,6 +93,7 @@ Executed `backend/scripts/smoke_phase5c2_local_embedding.py` against temporary S
 - **Environment packaging:** `backend/pyproject.toml` does not yet ship an isolated `qwen` optional dependency group because V2's `ingestion` extra pins `torch==2.9.1+cpu`; production deployment requires provisioning a dedicated Qwen Python environment (`python_executable`) and pinned local snapshot (`model_dir`).
 - **Performance & quality:** Five-paper end-to-end indexing latency, cross-paper ranking quality on real papers, and Phase 5C.3 evaluation remain unmeasured. Batching (`batch_size > 1`) uses right padding, and Phase 4C previously observed ~`0.999689` batch-vs-single cosine variance under BF16 numerics.
 - **Concurrency:** SQLite continues to use default rollback-journal locking (read transactions block writers up to timeout) and OS asset file reads are outside SQLite snapshots.
+- **Migration boundary:** Schema v1/v2 migration preserves original canonical evidence and vector rows, without inferring missing runtime manifests or representation provenance. The direct legacy retrieval API remains supported. `LocalEmbeddingService` requires a rebuild for runtime-bound retrieval; all-excluded plans fail explicitly without publishing an empty index.
 
 ## 8. Reproducible setup and execution
 

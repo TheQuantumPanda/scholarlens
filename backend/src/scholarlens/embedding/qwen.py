@@ -6,6 +6,7 @@ import json
 import math
 import os
 import queue
+import signal
 import subprocess
 import threading
 import time
@@ -29,6 +30,10 @@ DEFAULT_QUERY_INSTRUCTION = "Retrieve relevant text passages or document page im
 DEFAULT_DOC_INSTRUCTION = "Represent the user's input."
 IMPLEMENTATION_VERSION = "qwen3-vl-embedding-for-embedding-nf4-fp32norm-v1"
 _WORKER_SCRIPT = Path(__file__).with_name("qwen_worker.py")
+MAX_REQUEST_BYTES = 2 * 1024 * 1024
+MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+REQUIRED_ASSETS = ("config.json", "preprocessor_config.json", "tokenizer_config.json", "tokenizer.json", "chat_template.jinja", "model.safetensors")
+REQUIRED_PACKAGES = ("torch", "torchvision", "transformers", "accelerate", "bitsandbytes", "qwen-vl-utils", "numpy", "pillow")
 
 
 def _read_proc_rss_bytes(pid: int) -> int | None:
@@ -142,10 +147,12 @@ class QwenEmbeddingAdapter:
     ) -> None:
         self.config = config
         self._worker_script = worker_script or _WORKER_SCRIPT
-        self._process: subprocess.Popen[str] | None = None
+        self._process: subprocess.Popen[bytes] | None = None
         self._stdout_queue: queue.Queue[str | None] | None = None
+        self._protocol_error: str | None = None
         self._stderr_lines: list[str] = []
         self._runtime_manifest: dict[str, Any] | None = None
+        self._resolved_configuration: EmbeddingConfiguration | None = None
         self._lock = threading.Lock()
 
     def __enter__(self) -> QwenEmbeddingAdapter:
@@ -156,6 +163,16 @@ class QwenEmbeddingAdapter:
 
     @property
     def configuration(self) -> EmbeddingConfiguration:
+        if self._resolved_configuration is None:
+            raise EmbeddingRuntimeError("embedding configuration is not verified until worker initialization")
+        return self._resolved_configuration
+
+    @property
+    def recorded_configuration(self) -> EmbeddingConfiguration:
+        """Requested settings only; this identity is never used for runtime-bound vectors."""
+        return self._make_configuration(self.config.model_safetensors_sha256)
+
+    def _make_configuration(self, asset_identity: str) -> EmbeddingConfiguration:
         preprocessing = (
             f"min_pixels={self.config.min_pixels},"
             f"max_pixels={self.config.resolved_max_pixels},"
@@ -171,7 +188,7 @@ class QwenEmbeddingAdapter:
         return EmbeddingConfiguration(
             model_id=self.config.model_id,
             revision=self.config.revision,
-            runtime=f"qwen-worker|{self.config.attn_implementation}|asset={self.config.model_safetensors_sha256}",
+            runtime=f"qwen-worker|{self.config.attn_implementation}|verified={asset_identity}",
             implementation_version=IMPLEMENTATION_VERSION,
             device=self.config.device,
             quantization=self.config.quantization,
@@ -208,6 +225,7 @@ class QwenEmbeddingAdapter:
                 batch = inputs[start : start + step]
                 payload_items = [
                     {
+                        "identifier": f"{item.evidence_id}:{item.representation_id}:{item.input_sha256}",
                         "text": item.text,
                         "image_path": item.image_path,
                         "image_sha256": item.image_sha256,
@@ -218,13 +236,24 @@ class QwenEmbeddingAdapter:
                     {"op": "embed", "instruction": self.config.doc_instruction, "items": payload_items},
                     timeout_s=self.config.request_timeout_s,
                 )
-                vectors = response.get("vectors")
-                if not isinstance(vectors, list) or len(vectors) != len(batch):
+                returned = response.get("outputs")
+                if not isinstance(returned, list) or len(returned) != len(batch):
+                    self._terminate_locked(graceful=False)
                     raise EmbeddingRuntimeError("embedding worker returned mismatched batch count")
-                for item, raw_vector in zip(batch, vectors):
+                for item, result in zip(batch, returned):
+                    expected_id = f"{item.evidence_id}:{item.representation_id}:{item.input_sha256}"
+                    if not isinstance(result, dict) or result.get("identifier") != expected_id:
+                        self._terminate_locked(graceful=False)
+                        raise EmbeddingRuntimeError("embedding worker output identity or order mismatch")
+                    raw_vector = result.get("vector")
                     if not isinstance(raw_vector, list):
+                        self._terminate_locked(graceful=False)
                         raise EmbeddingRuntimeError("embedding worker returned malformed vector")
-                    vector = _validate_vector(raw_vector, self.config.dimension, self.config.normalized)
+                    try:
+                        vector = _validate_vector(raw_vector, self.config.dimension, self.config.normalized)
+                    except (ValueError, TypeError, EmbeddingRuntimeError):
+                        self._terminate_locked(graceful=False)
+                        raise
                     outputs.append(
                         EmbeddingOutput(
                             evidence_id=item.evidence_id,
@@ -247,14 +276,19 @@ class QwenEmbeddingAdapter:
                 {
                     "op": "embed",
                     "instruction": self.config.query_instruction,
-                    "items": [{"text": query, "image_path": None, "image_sha256": None}],
+                    "items": [{"identifier": "query", "text": query, "image_path": None, "image_sha256": None}],
                 },
                 timeout_s=self.config.request_timeout_s,
             )
-            vectors = response.get("vectors")
-            if not isinstance(vectors, list) or len(vectors) != 1 or not isinstance(vectors[0], list):
+            returned = response.get("outputs")
+            if not isinstance(returned, list) or len(returned) != 1 or not isinstance(returned[0], dict) or returned[0].get("identifier") != "query" or not isinstance(returned[0].get("vector"), list):
+                self._terminate_locked(graceful=False)
                 raise EmbeddingRuntimeError("embedding worker returned malformed query vector")
-            return _validate_vector(vectors[0], self.config.dimension, self.config.normalized)
+            try:
+                return _validate_vector(returned[0]["vector"], self.config.dimension, self.config.normalized)
+            except (ValueError, TypeError, EmbeddingRuntimeError):
+                self._terminate_locked(graceful=False)
+                raise
 
     def close(self) -> None:
         with self._lock:
@@ -291,7 +325,8 @@ class QwenEmbeddingAdapter:
         if not self._worker_script.is_file():
             raise EmbeddingRuntimeError(f"embedding worker script not found: {self._worker_script}")
 
-        env = dict(os.environ)
+        inherited = ("PATH", "HOME", "TMPDIR", "LD_LIBRARY_PATH", "CUDA_VISIBLE_DEVICES", "CUDA_HOME", "HF_HOME", "XDG_CACHE_HOME", "SYSTEMROOT", "WINDIR")
+        env = {name: os.environ[name] for name in inherited if name in os.environ}
         env["HF_HUB_OFFLINE"] = "1"
         env["TRANSFORMERS_OFFLINE"] = "1"
         env["HF_DATASETS_OFFLINE"] = "1"
@@ -332,16 +367,15 @@ class QwenEmbeddingAdapter:
         ]
 
         self._stderr_lines = []
-        self._stdout_queue = queue.Queue()
+        self._stdout_queue = queue.Queue(maxsize=2)
+        self._protocol_error = None
         popen_kwargs: dict[str, Any] = {"start_new_session": True} if os.name == "posix" else {}
         self._process = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            bufsize=1,
+            bufsize=0,
             env=env,
             **popen_kwargs,
         )
@@ -350,48 +384,100 @@ class QwenEmbeddingAdapter:
 
         try:
             hello = self._read_response_locked(timeout_s=self.config.startup_timeout_s)
-            if not hello.get("ready"):
+            if hello.get("ready") is not True:
                 raise EmbeddingRuntimeError("embedding worker failed startup handshake")
             init_resp = self._request_locked({"op": "init"}, timeout_s=self.config.startup_timeout_s)
             manifest = init_resp.get("manifest")
             if not isinstance(manifest, dict):
                 raise EmbeddingRuntimeError("embedding worker did not return runtime manifest")
             self._verify_manifest(manifest)
+            identity_data = {"packages": manifest["packages"], "assets": manifest["asset_sha256"],
+                             "recipe_id": manifest["recipe_id"], "pooling": manifest["pooling"]}
+            digest = hashlib.sha256(json.dumps(identity_data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            resolved = self._make_configuration(digest)
+            if self._resolved_configuration is not None and self._resolved_configuration.identity != resolved.identity:
+                raise EmbeddingRuntimeError("embedding worker restarted with incompatible runtime identity")
+            self._resolved_configuration = resolved
             self._runtime_manifest = manifest
             return dict(manifest)
         except Exception:
             self._terminate_locked(graceful=False)
             raise
 
-    @staticmethod
-    def _pump_stdout(stream: Any, target: queue.Queue[str | None]) -> None:
+    def _pump_stdout(self, stream: Any, target: queue.Queue[str | None]) -> None:
+        def fail(message: str) -> None:
+            if self._stdout_queue is target:
+                self._protocol_error = message
         try:
-            for line in stream:
-                target.put(line)
+            pending = bytearray()
+            while True:
+                chunk = os.read(stream.fileno(), 8192)
+                if not chunk:
+                    break
+                pending.extend(chunk)
+                if len(pending) > MAX_RESPONSE_BYTES and b"\n" not in pending:
+                    fail("embedding worker response exceeds size limit")
+                    break
+                while b"\n" in pending:
+                    line, _, remainder = pending.partition(b"\n")
+                    pending = bytearray(remainder)
+                    if len(line) > MAX_RESPONSE_BYTES:
+                        fail("embedding worker response exceeds size limit")
+                        return
+                    try:
+                        target.put_nowait(line.decode("utf-8"))
+                    except (queue.Full, UnicodeError):
+                        fail("embedding worker stdout overflow or invalid UTF-8")
+                        return
+            if pending:
+                fail("embedding worker returned incomplete response")
+        except (OSError, ValueError):
+            pass
         finally:
-            target.put(None)
+            try:
+                target.put_nowait(None)
+            except queue.Full:
+                fail("embedding worker stdout overflow")
 
     @staticmethod
     def _pump_stderr(stream: Any, target: list[str]) -> None:
         for line in stream:
             if len(target) < 200:
-                target.append(line.rstrip())
+                target.append(line.decode("utf-8", errors="replace").rstrip()[:1000])
 
     def _request_locked(self, payload: dict[str, Any], *, timeout_s: float) -> dict[str, Any]:
         if self._process is None or self._process.stdin is None or self._process.poll() is not None:
             raise EmbeddingRuntimeError("embedding worker process is not running")
-        try:
-            self._process.stdin.write(json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + "\n")
-            self._process.stdin.flush()
-        except OSError as exc:
-            self._terminate_locked(graceful=False)
-            raise EmbeddingRuntimeError(f"failed writing to embedding worker: {exc}") from exc
-        return self._read_response_locked(timeout_s=timeout_s)
-
-    def _read_response_locked(self, *, timeout_s: float) -> dict[str, Any]:
-        assert self._process is not None and self._stdout_queue is not None
+        encoded = (json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
+        if len(encoded) > MAX_REQUEST_BYTES:
+            raise EmbeddingInputValidationError("embedding request exceeds size limit")
         deadline = time.monotonic() + timeout_s
+        result: queue.Queue[BaseException | None] = queue.Queue(maxsize=1)
+        def write_request() -> None:
+            try:
+                self._process.stdin.write(encoded)
+                result.put_nowait(None)
+            except BaseException as exc:
+                result.put_nowait(exc)
+        threading.Thread(target=write_request, daemon=True).start()
+        try:
+            write_result = result.get(timeout=max(0, deadline - time.monotonic()))
+        except queue.Empty:
+            self._terminate_locked(graceful=False)
+            raise EmbeddingResourceError(f"embedding worker timed out after {timeout_s:.1f}s")
+        if write_result is not None:
+            self._terminate_locked(graceful=False)
+            raise EmbeddingRuntimeError(f"failed writing to embedding worker: {write_result}") from write_result
+        return self._read_response_locked(timeout_s=timeout_s, deadline=deadline, allow_input_error=payload.get("op") == "embed")
+
+    def _read_response_locked(self, *, timeout_s: float, deadline: float | None = None, allow_input_error: bool = False) -> dict[str, Any]:
+        assert self._process is not None and self._stdout_queue is not None
+        deadline = deadline if deadline is not None else time.monotonic() + timeout_s
         while True:
+            if self._protocol_error is not None:
+                detail = self._protocol_error
+                self._terminate_locked(graceful=False)
+                raise EmbeddingRuntimeError(detail)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 self._terminate_locked(graceful=False)
@@ -407,25 +493,37 @@ class QwenEmbeddingAdapter:
                 line = self._stdout_queue.get(timeout=min(0.2, remaining))
             except queue.Empty:
                 if self._process.poll() is not None:
+                    returncode = self._process.returncode
                     detail = "; ".join(self._stderr_lines[-5:])
+                    self._terminate_locked(graceful=False)
                     raise EmbeddingRuntimeError(
-                        f"embedding worker exited unexpectedly (code={self._process.returncode}): {detail}"
+                        f"embedding worker exited unexpectedly (code={returncode}): {detail}"
                     )
                 continue
             if line is None:
                 detail = "; ".join(self._stderr_lines[-5:])
+                self._terminate_locked(graceful=False)
                 raise EmbeddingRuntimeError(f"embedding worker closed stdout unexpectedly: {detail}")
             try:
                 response = json.loads(line)
             except ValueError as exc:
+                self._terminate_locked(graceful=False)
                 raise EmbeddingRuntimeError("embedding worker returned malformed JSON") from exc
             if not isinstance(response, dict):
+                self._terminate_locked(graceful=False)
                 raise EmbeddingRuntimeError("embedding worker response must be a JSON object")
-            if not response.get("ok"):
+            if response.get("ok") is not True:
+                if response.get("ok") is not False:
+                    self._terminate_locked(graceful=False)
+                    raise EmbeddingRuntimeError("embedding worker returned malformed status")
                 err_type = response.get("error_type", "RuntimeError")
                 err_msg = response.get("error", "unknown worker error")
-                if err_type == "ValueError":
+                if not isinstance(err_type, str) or not isinstance(err_msg, str):
+                    self._terminate_locked(graceful=False)
+                    raise EmbeddingRuntimeError("embedding worker returned malformed error")
+                if err_type == "ValueError" and allow_input_error:
                     raise EmbeddingInputValidationError(err_msg)
+                self._terminate_locked(graceful=False)
                 raise EmbeddingRuntimeError(f"{err_type}: {err_msg}")
             return response
 
@@ -447,7 +545,18 @@ class QwenEmbeddingAdapter:
             manifest.get("max_pixels") == self.config.resolved_max_pixels,
             manifest.get("max_length") == self.config.max_length,
             manifest.get("truncation") is False,
-            isinstance(manifest.get("packages"), dict) and bool(manifest.get("packages")),
+            manifest.get("recipe_id") == "qwen3-vl-embedding-2b-nf4-fp32norm-v1",
+            manifest.get("pooling") == "last_attention_mask_1_fp32_l2",
+            isinstance(manifest.get("packages"), dict) and all(
+                isinstance(manifest["packages"].get(name), str) and manifest["packages"][name]
+                for name in REQUIRED_PACKAGES
+            ),
+            isinstance(manifest.get("asset_sha256"), dict) and all(
+                isinstance(manifest["asset_sha256"].get(name), str)
+                and len(manifest["asset_sha256"][name]) == 64
+                and all(c in "0123456789abcdef" for c in manifest["asset_sha256"][name])
+                for name in REQUIRED_ASSETS
+            ),
         )
         if not all(checks):
             raise EmbeddingRuntimeError(f"embedding runtime verification failed: {manifest}")
@@ -463,27 +572,55 @@ class QwenEmbeddingAdapter:
         proc = self._process
         if proc is None:
             return
+        group_id = proc.pid if os.name == "posix" else None
         try:
             if graceful and proc.poll() is None and proc.stdin is not None:
+                done: queue.Queue[bool] = queue.Queue(maxsize=1)
+                def shutdown_write() -> None:
+                    try:
+                        proc.stdin.write(b'{"op":"shutdown"}\n')
+                        done.put_nowait(True)
+                    except (OSError, ValueError):
+                        done.put_nowait(False)
+                threading.Thread(target=shutdown_write, daemon=True).start()
                 try:
-                    proc.stdin.write('{"op":"shutdown"}\n')
-                    proc.stdin.flush()
-                    proc.wait(timeout=5)
-                except (OSError, subprocess.TimeoutExpired):
+                    if done.get(timeout=1.0):
+                        proc.wait(timeout=2.0)
+                except (queue.Empty, subprocess.TimeoutExpired):
                     pass
             if proc.poll() is None:
-                proc.terminate()
+                if os.name == "posix":
+                    try:
+                        os.killpg(proc.pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                else:
+                    proc.terminate()
                 try:
-                    proc.wait(timeout=5)
+                    proc.wait(timeout=1.0)
                 except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=5)
+                    if os.name == "posix":
+                        try:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                    else:
+                        proc.kill()
+                    try:
+                        proc.wait(timeout=1.0)
+                    except subprocess.TimeoutExpired:
+                        pass
+            if group_id is not None:
+                try:
+                    os.killpg(group_id, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
         finally:
             for stream in (proc.stdin, proc.stdout, proc.stderr):
                 if stream is not None:
                     try:
                         stream.close()
-                    except OSError:
+                    except (OSError, ValueError):
                         pass
             self._process = None
             self._stdout_queue = None

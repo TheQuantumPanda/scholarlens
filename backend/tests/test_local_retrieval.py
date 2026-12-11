@@ -130,12 +130,22 @@ def test_migration_from_populated_v1_and_repeated_initialization(system):
 def test_migration_from_v2_to_v3(system):
     repo, path, root = system
     document, snapshot, evidence = published(repo, "w", "paper")
+    SQLiteEvidenceRetriever(repo).index(
+        "w", document.document_id, snapshot.snapshot_id, config(),
+        [(evidence.evidence_id, "original", (1, 0))],
+        coverage=single_coverage(evidence.evidence_id), index_id="migrated-vector",
+    )
     with sqlite3.connect(path) as db:
         db.execute("DROP TABLE retrieval_representations")
         db.execute("ALTER TABLE retrieval_indexes DROP COLUMN runtime_manifest_json")
         db.execute("PRAGMA user_version=2")
     reopened = LocalRepository(SQLiteDatabase(path), AssetStore(root))
     reopened.initialize()
+    assert reopened.latest_completed("w", document.document_id).collection.evidence == (evidence,)
+    engine = SQLiteEvidenceRetriever(reopened)
+    assert engine.query("w", (1, 0), config(), index_id="migrated-vector")[0].evidence == evidence
+    with pytest.raises(PersistenceValidationError, match="requires rebuilding"):
+        engine.query("w", (1, 0), config(), index_id="migrated-vector", require_runtime_bound=True)
     with reopened.database.connection() as db:
         assert db.execute("PRAGMA user_version").fetchone()[0] == 3
         cols = {row[1] for row in db.execute("PRAGMA table_info(retrieval_indexes)").fetchall()}
@@ -723,3 +733,19 @@ def test_index_transaction_rolls_back_on_failure(system):
         assert db.execute("SELECT count(*) FROM retrieval_vectors WHERE index_id='failed'").fetchone()[0] == 0
         assert db.execute("SELECT count(*) FROM retrieval_exclusions WHERE index_id='failed'").fetchone()[0] == 0
     assert engine.query("w", (1, 0), cfg) == ()
+
+
+def test_legacy_index_preserves_evidence_but_requires_rebuild_for_runtime_bound_query(system):
+    repo, _, _ = system
+    doc, snapshot, evidence = published(repo, "w", "legacy-runtime")
+    engine = SQLiteEvidenceRetriever(repo)
+    cfg = config()
+    engine.index("w", doc.document_id, snapshot.snapshot_id, cfg,
+                 [(evidence.evidence_id, "text", (1, 0))],
+                 coverage=single_coverage(evidence.evidence_id, "text"), index_id="legacy-runtime-index")
+    assert engine.query("w", (1, 0), cfg, index_id="legacy-runtime-index")[0].evidence == evidence
+    with pytest.raises(PersistenceValidationError, match="requires rebuilding"):
+        engine.query("w", (1, 0), cfg, index_id="legacy-runtime-index", require_runtime_bound=True)
+    assert engine.query("w", (1, 0), cfg, require_runtime_bound=True) == ()
+    with pytest.raises(PersistenceValidationError, match="incompatible"):
+        engine.query("w", (1, 0), replace(cfg, runtime="different verified environment"), index_id="legacy-runtime-index")

@@ -234,6 +234,7 @@ class SQLiteEvidenceRetriever:
         paper_ids: Sequence[str] | None = None,
         modalities: Sequence[str] | None = None,
         index_id: str | None = None,
+        require_runtime_bound: bool = False,
     ) -> tuple[ResolvedEvidenceHit, ...]:
         if (
             not workspace_id
@@ -255,6 +256,13 @@ class SQLiteEvidenceRetriever:
             "JOIN documents d ON d.workspace_id=i.workspace_id AND d.document_id=i.document_id "
             "WHERE i.workspace_id=? AND i.config_id=? AND i.dimension=? AND i.state='ready'"
         )
+        if require_runtime_bound:
+            sql += (
+                " AND i.runtime_manifest_json IS NOT NULL"
+                " AND EXISTS (SELECT 1 FROM retrieval_representations p WHERE"
+                " p.workspace_id=v.workspace_id AND p.index_id=v.index_id"
+                " AND p.evidence_id=v.evidence_id AND p.representation_id=v.representation_id)"
+            )
         if index_id is not None:
             sql += " AND i.index_id=?"
             args.append(index_id)
@@ -271,7 +279,7 @@ class SQLiteEvidenceRetriever:
             selected = None
             if index_id is not None:
                 selected = db.execute(
-                    "SELECT document_id,snapshot_id,config_id,dimension,state "
+                    "SELECT document_id,snapshot_id,config_id,dimension,state,runtime_manifest_json "
                     "FROM retrieval_indexes WHERE workspace_id=? AND index_id=?",
                     (workspace_id, index_id),
                 ).fetchone()
@@ -283,6 +291,15 @@ class SQLiteEvidenceRetriever:
                     "ready",
                 ):
                     raise PersistenceValidationError("index configuration or state is incompatible")
+                if require_runtime_bound:
+                    if selected["runtime_manifest_json"] is None or db.execute(
+                        "SELECT 1 FROM retrieval_vectors v WHERE v.workspace_id=? AND v.index_id=? "
+                        "AND NOT EXISTS (SELECT 1 FROM retrieval_representations p WHERE "
+                        "p.workspace_id=v.workspace_id AND p.index_id=v.index_id "
+                        "AND p.evidence_id=v.evidence_id AND p.representation_id=v.representation_id) LIMIT 1",
+                        (workspace_id, index_id),
+                    ).fetchone() is not None:
+                        raise PersistenceValidationError("legacy index requires rebuilding for runtime-bound retrieval")
 
             if paper_ids is not None:
                 found = {

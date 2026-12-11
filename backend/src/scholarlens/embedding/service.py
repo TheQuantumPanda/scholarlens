@@ -75,16 +75,26 @@ class LocalEmbeddingService:
             self.repository, completed, max_text_chars=self.max_text_chars
         )
         inputs = tuple(item.embedding_input for item in plan.items)
+        if not inputs:
+            raise EmbeddingRuntimeError("indexing plan excludes every representation; no runtime-bound index was published")
 
         outputs: list[EmbeddingOutput] = []
+        resolved_identity: str | None = None
         if inputs:
             if batch_size is None:
                 outputs.extend(self.embedder.embed_inputs(inputs))
+                resolved_identity = self.embedder.configuration.identity
             else:
                 for start in range(0, len(inputs), batch_size):
                     outputs.extend(self.embedder.embed_inputs(inputs[start : start + batch_size]))
+                    batch_identity = self.embedder.configuration.identity
+                    if resolved_identity is not None and batch_identity != resolved_identity:
+                        raise EmbeddingRuntimeError("embedding runtime identity changed across batches")
+                    resolved_identity = batch_identity
 
         config = self.embedder.configuration
+        if resolved_identity != config.identity:
+            raise EmbeddingRuntimeError("embedding runtime identity changed before index publication")
         if len(outputs) != len(inputs):
             raise EmbeddingRuntimeError(
                 f"embedder returned {len(outputs)} vectors for {len(inputs)} expected inputs"
@@ -101,7 +111,7 @@ class LocalEmbeddingService:
             vector = _validate_output_vector(output.vector, config)
             records.append((output.evidence_id, output.representation_id, vector))
 
-        runtime_manifest = self.embedder.runtime_manifest if inputs else None
+        runtime_manifest = self.embedder.runtime_manifest
         published_id = self.retriever.index(
             workspace_id,
             document_id,
@@ -142,6 +152,8 @@ class LocalEmbeddingService:
         raw_vector = self.embedder.embed_query(query_text)
         config = self.embedder.configuration
         query_vector = _validate_output_vector(raw_vector, config)
+        if config.identity != self.embedder.configuration.identity:
+            raise EmbeddingRuntimeError("embedding runtime identity changed during query")
         return self.retriever.query(
             workspace_id,
             query_vector,
@@ -150,4 +162,5 @@ class LocalEmbeddingService:
             paper_ids=paper_ids,
             modalities=modalities,
             index_id=index_id,
+            require_runtime_bound=True,
         )

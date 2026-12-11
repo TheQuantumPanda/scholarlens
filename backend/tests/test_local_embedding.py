@@ -7,6 +7,7 @@ import math
 import struct
 import subprocess
 import sys
+import time
 import zlib
 from dataclasses import replace
 from pathlib import Path
@@ -246,7 +247,7 @@ def test_app_import_does_not_load_ml_runtime(tmp_path):
         "cfg = QwenRuntimeConfig(python_executable=Path('/nonexistent/python'), model_dir=Path('/nonexistent/model'))\n"
         "adapter = QwenEmbeddingAdapter(cfg)\n"
         "loaded = sorted(m for m in ('torch', 'transformers', 'bitsandbytes', 'qwen_vl_utils', 'PIL') if m in sys.modules)\n"
-        "print(json.dumps({'loaded': loaded, 'identity_len': len(adapter.configuration.identity)}))\n"
+        "print(json.dumps({'loaded': loaded, 'identity_len': len(adapter.recorded_configuration.identity)}))\n"
     )
     proc = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=True)
     result = json.loads(proc.stdout)
@@ -567,7 +568,7 @@ def test_end_to_end_index_reopen_provenance_and_config_separation(env):
     # CPU vs CUDA configuration separation.
     cuda_cfg = QwenRuntimeConfig(python_executable=Path(sys.executable), model_dir=db_path.parent, device="cuda")
     cpu_cfg = QwenRuntimeConfig(python_executable=Path(sys.executable), model_dir=db_path.parent, device="cpu")
-    assert QwenEmbeddingAdapter(cuda_cfg).configuration.identity != QwenEmbeddingAdapter(cpu_cfg).configuration.identity
+    assert QwenEmbeddingAdapter(cuda_cfg).recorded_configuration.identity != QwenEmbeddingAdapter(cpu_cfg).recorded_configuration.identity
 
     cuda_service = LocalEmbeddingService(reopened, reopened_retriever, FakeMultimodalEmbedder(cfg=fake_config(device="cuda")))
     assert cuda_service.query("w", "figure diagram") == ()
@@ -638,7 +639,10 @@ for raw in sys.stdin:
             "max_pixels": 262144,
             "max_length": 8192,
             "truncation": False,
-            "packages": {{"torch": "2.14.0+cu130"}},
+            "recipe_id": "qwen3-vl-embedding-2b-nf4-fp32norm-v1",
+            "pooling": "last_attention_mask_1_fp32_l2",
+            "asset_sha256": {{name: "{'a' * 64}" for name in ("config.json", "preprocessor_config.json", "tokenizer_config.json", "tokenizer.json", "chat_template.jinja", "model.safetensors")}},
+            "packages": {{name: "2.14.0+cu130" for name in ("torch", "torchvision", "transformers", "accelerate", "bitsandbytes", "qwen-vl-utils", "numpy", "pillow")}},
         }}
         sys.stdout.write(json.dumps({{"ok": True, "manifest": manifest}}) + "\\n")
         sys.stdout.flush()
@@ -651,7 +655,7 @@ for raw in sys.stdin:
         else:
             val = 1.0 / math.sqrt(2048)
             vec = [val] * 2048
-        sys.stdout.write(json.dumps({{"ok": True, "vectors": [vec for _ in items], "max_sequence_length": 12}}) + "\\n")
+        sys.stdout.write(json.dumps({{"ok": True, "outputs": [{{"identifier": item["identifier"], "vector": vec}} for item in items], "max_sequence_length": 12}}) + "\\n")
         sys.stdout.flush()
     elif op == "shutdown":
         sys.stdout.write(json.dumps({{"ok": True}}) + "\\n")
@@ -706,3 +710,175 @@ for raw in sys.stdin:
     with QwenEmbeddingAdapter(bad_pkg_cfg, worker_script=fake_worker) as adapter:
         with pytest.raises(EmbeddingRuntimeError, match="package torch mismatch"):
             adapter.embed_query("hello")
+
+
+def _controlled_worker(tmp_path: Path, mode: str = "normal") -> tuple[QwenRuntimeConfig, Path, Path]:
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    (model_dir / "mode.txt").write_text(mode)
+    (model_dir / "version.txt").write_text("1")
+    (model_dir / "processor.txt").write_text("1")
+    script = tmp_path / "controlled_worker.py"
+    script.write_text('''
+import json, math, sys, time
+from pathlib import Path
+model = Path(sys.argv[sys.argv.index("--model-dir") + 1])
+mode = (model / "mode.txt").read_text()
+version = (model / "version.txt").read_text()
+processor = (model / "processor.txt").read_text()
+assets = {name: "a" * 64 for name in ("config.json", "preprocessor_config.json", "tokenizer_config.json", "tokenizer.json", "chat_template.jinja", "model.safetensors")}
+assets["preprocessor_config.json"] = processor * 64
+packages = {name: "1" for name in ("torch", "torchvision", "transformers", "accelerate", "bitsandbytes", "qwen-vl-utils", "numpy", "pillow")}
+packages["torch"] = version
+manifest = {"recipe_id": "qwen3-vl-embedding-2b-nf4-fp32norm-v1", "pooling": "last_attention_mask_1_fp32_l2", "model_type": "qwen3_vl", "hidden_size": 2048, "model_safetensors_sha256": "a" * 64, "asset_sha256": assets, "packages": packages, "device": "cpu", "device_placement": ["cpu"], "quantization": "bnb-nf4-double", "quantized_linear_modules": 300, "ordinary_linear_modules": 0, "compute_dtype": "float32", "attn_implementation": "sdpa", "padding_side": "right", "min_pixels": 4096, "max_pixels": 262144, "max_length": 8192, "truncation": False}
+def send(data):
+    sys.stdout.write(json.dumps(data) + "\\n")
+    sys.stdout.flush()
+send({"ok": True, "ready": True})
+for raw in sys.stdin:
+    req = json.loads(raw)
+    if req["op"] == "init":
+        send({"ok": True, "manifest": manifest})
+    elif req["op"] == "shutdown":
+        send({"ok": True})
+        break
+    elif req["op"] == "embed":
+        if mode == "validation" and req["items"][0].get("text") == "INVALID":
+            send({"ok": False, "error_type": "ValueError", "error": "invalid synthetic input"})
+        elif mode == "nonreading":
+            time.sleep(10)
+        elif mode == "incomplete":
+            sys.stdout.write('{"ok": true')
+            sys.stdout.flush()
+            break
+        elif mode == "oversized":
+            sys.stdout.write('{"ok":"' + 'x' * (2 * 1024 * 1024 + 1))
+            sys.stdout.flush()
+            time.sleep(10)
+        elif mode == "malformed":
+            sys.stdout.write('not json\\n')
+            sys.stdout.flush()
+        else:
+            ids = [item["identifier"] for item in req["items"]]
+            if mode == "reordered":
+                ids.reverse()
+            if mode == "mismatched":
+                ids[0] = "wrong"
+            vector = [1.0 / math.sqrt(2048)] * 2048
+            send({"ok": True, "outputs": [{"identifier": key, "vector": vector} for key in ids]})
+'''.lstrip(), encoding="utf-8")
+    cfg = QwenRuntimeConfig(python_executable=Path(sys.executable), model_dir=model_dir,
+                            device="cpu", model_safetensors_sha256="a" * 64,
+                            request_timeout_s=0.3, startup_timeout_s=3.0, max_text_chars=300000)
+    return cfg, script, model_dir
+
+
+def test_verified_runtime_identity_changes_with_packages_and_processor_assets(tmp_path):
+    cfg, script, model = _controlled_worker(tmp_path)
+    with QwenEmbeddingAdapter(cfg, worker_script=script) as adapter:
+        with pytest.raises(EmbeddingRuntimeError, match="not verified"):
+            _ = adapter.configuration
+        adapter.ensure_ready()
+        first = adapter.configuration.identity
+        assert first == adapter.configuration.identity
+        assert adapter.recorded_configuration.identity != first
+        (model / "version.txt").write_text("2")
+        adapter._process.kill()
+        adapter._process.wait(timeout=2)
+        with pytest.raises(EmbeddingRuntimeError, match="incompatible runtime identity"):
+            adapter.embed_query("again")
+    (model / "version.txt").write_text("1")
+    with QwenEmbeddingAdapter(cfg, worker_script=script) as adapter:
+        adapter.ensure_ready()
+        assert adapter.configuration.identity == first
+    (model / "version.txt").write_text("2")
+    with QwenEmbeddingAdapter(cfg, worker_script=script) as adapter:
+        adapter.ensure_ready()
+        assert adapter.configuration.identity != first
+        package_changed = adapter.configuration.identity
+    (model / "version.txt").write_text("1")
+    (model / "processor.txt").write_text("2")
+    with QwenEmbeddingAdapter(cfg, worker_script=script) as adapter:
+        adapter.ensure_ready()
+        assert adapter.configuration.identity not in (first, package_changed)
+
+
+@pytest.mark.parametrize("mode,expected", [
+    ("nonreading", EmbeddingResourceError), ("incomplete", EmbeddingRuntimeError),
+    ("oversized", EmbeddingRuntimeError), ("malformed", EmbeddingRuntimeError),
+])
+def test_worker_protocol_and_timeout_cleanup(tmp_path, mode, expected):
+    cfg, script, _ = _controlled_worker(tmp_path, mode)
+    with QwenEmbeddingAdapter(cfg, worker_script=script) as adapter:
+        adapter.ensure_ready()
+        proc = adapter._process
+        started = time.monotonic()
+        with pytest.raises(expected):
+            adapter.embed_query("x" * 200000 if mode == "nonreading" else "query")
+        assert time.monotonic() - started < 4
+        assert proc.poll() is not None
+
+
+@pytest.mark.parametrize("mode", ["reordered", "mismatched"])
+def test_worker_output_identity_must_match_input_order(tmp_path, mode):
+    cfg, script, _ = _controlled_worker(tmp_path, mode)
+    with QwenEmbeddingAdapter(cfg, worker_script=script) as adapter:
+        inputs = tuple(EmbeddingInput(f"ev_{i}", f"text:{i}", "a" * 64, text=f"text {i}") for i in range(2))
+        with pytest.raises(EmbeddingRuntimeError, match="identity or order"):
+            adapter.embed_inputs(inputs)
+        assert adapter._process is None
+
+
+def test_worker_normal_shutdown_is_bounded(tmp_path):
+    cfg, script, _ = _controlled_worker(tmp_path)
+    adapter = QwenEmbeddingAdapter(cfg, worker_script=script)
+    adapter.ensure_ready()
+    proc = adapter._process
+    adapter.close()
+    assert proc.poll() == 0
+
+
+def test_worker_input_error_keeps_healthy_process(tmp_path):
+    cfg, script, _ = _controlled_worker(tmp_path, "validation")
+    with QwenEmbeddingAdapter(cfg, worker_script=script) as adapter:
+        adapter.ensure_ready()
+        proc = adapter._process
+        with pytest.raises(EmbeddingInputValidationError, match="invalid synthetic input"):
+            adapter.embed_query("INVALID")
+        assert adapter._process is proc and proc.poll() is None
+        assert len(adapter.embed_query("valid")) == 2048
+
+
+def test_all_excluded_plan_does_not_publish_an_index(env):
+    repo, retriever, _, _ = env
+    doc = repo.register_pdf("w", paper_id="excluded", source_filename="excluded.pdf", pdf_bytes=make_pdf("excluded"))
+    snap = begin(repo, doc)
+    excluded = make_figure(doc, snap, crop=None, status="failed")
+    repo.publish_snapshot("w", snap.snapshot_id, EvidenceCollection(evidence=(excluded,)))
+    embedder = FakeMultimodalEmbedder()
+    with pytest.raises(EmbeddingRuntimeError, match="excludes every representation"):
+        LocalEmbeddingService(repo, retriever, embedder).index_document("w", doc.document_id)
+    assert embedder.embed_calls == []
+    with repo.database.connection() as db:
+        assert db.execute("SELECT count(*) FROM retrieval_indexes WHERE document_id=?", (doc.document_id,)).fetchone()[0] == 0
+
+
+def test_identity_change_between_batches_rejects_publication(env):
+    repo, retriever, _, _ = env
+    doc = repo.register_pdf("w", paper_id="mixed", source_filename="mixed.pdf", pdf_bytes=make_pdf("mixed"))
+    snap = begin(repo, doc)
+    first = text_evidence(doc, snap, text="first")
+    second = text_evidence(doc, snap, text="second")
+    repo.publish_snapshot("w", snap.snapshot_id, EvidenceCollection(evidence=(first, second)))
+
+    class ChangingEmbedder(FakeMultimodalEmbedder):
+        def embed_inputs(self, inputs):
+            outputs = super().embed_inputs(inputs)
+            if len(self.embed_calls) == 2:
+                self._cfg = replace(self._cfg, runtime="changed")
+            return outputs
+
+    with pytest.raises(EmbeddingRuntimeError, match="across batches"):
+        LocalEmbeddingService(repo, retriever, ChangingEmbedder()).index_document("w", doc.document_id, batch_size=1)
+    with repo.database.connection() as db:
+        assert db.execute("SELECT count(*) FROM retrieval_indexes WHERE document_id=?", (doc.document_id,)).fetchone()[0] == 0
