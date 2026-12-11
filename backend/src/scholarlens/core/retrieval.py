@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass
-from typing import Protocol, Sequence
+from typing import Any, Protocol, Sequence
 from scholarlens.core.models import ResolvedEvidenceHit
 
 
@@ -102,11 +102,84 @@ class IndexCoverage:
             raise ValueError("representation cannot be both expected and excluded")
 
 
+@dataclass(frozen=True)
+class EmbeddingInput:
+    """Typed, model-independent input payload for embedding one canonical representation."""
+
+    evidence_id: str
+    representation_id: str
+    input_sha256: str
+    text: str | None = None
+    image_path: str | None = None
+    image_sha256: str | None = None
+
+    def __post_init__(self) -> None:
+        if not self.evidence_id or not self.evidence_id.strip():
+            raise ValueError("embedding input requires evidence_id")
+        if not self.representation_id or not self.representation_id.strip():
+            raise ValueError("embedding input requires representation_id")
+        if len(self.input_sha256) != 64 or any(c not in "0123456789abcdef" for c in self.input_sha256):
+            raise ValueError("embedding input requires lowercase SHA-256 input_sha256")
+        if self.text is not None and not self.text.strip():
+            raise ValueError("embedding text cannot be blank when provided")
+        if (self.image_path is None) != (self.image_sha256 is None):
+            raise ValueError("image_path and image_sha256 must be provided together")
+        if self.image_sha256 is not None and (
+            len(self.image_sha256) != 64 or any(c not in "0123456789abcdef" for c in self.image_sha256)
+        ):
+            raise ValueError("image_sha256 must be lowercase SHA-256")
+        if self.text is None and self.image_path is None:
+            raise ValueError("embedding input requires text or image")
+
+
+@dataclass(frozen=True)
+class EmbeddingOutput:
+    """Typed vector output bound to one EmbeddingInput."""
+
+    evidence_id: str
+    representation_id: str
+    input_sha256: str
+    vector: tuple[float, ...]
+
+
+@dataclass(frozen=True)
+class RepresentationProvenance:
+    """Persisted audit metadata binding an indexed vector to its exact source inputs."""
+
+    evidence_id: str
+    representation_id: str
+    representation_kind: str
+    input_sha256: str
+    crop_asset_id: str | None = None
+    crop_content_sha256: str | None = None
+    caption_evidence_ids: tuple[str, ...] = ()
+    metadata_json: str = "{}"
+
+    def __post_init__(self) -> None:
+        if not self.evidence_id or not self.evidence_id.strip():
+            raise ValueError("provenance requires evidence_id")
+        if not self.representation_id or not self.representation_id.strip():
+            raise ValueError("provenance requires representation_id")
+        if not self.representation_kind or not self.representation_kind.strip():
+            raise ValueError("provenance requires representation_kind")
+        if len(self.input_sha256) != 64 or any(c not in "0123456789abcdef" for c in self.input_sha256):
+            raise ValueError("provenance requires lowercase SHA-256 input_sha256")
+        if (self.crop_asset_id is None) != (self.crop_content_sha256 is None):
+            raise ValueError("crop_asset_id and crop_content_sha256 must be provided together")
+        if self.crop_content_sha256 is not None and (
+            len(self.crop_content_sha256) != 64 or any(c not in "0123456789abcdef" for c in self.crop_content_sha256)
+        ):
+            raise ValueError("crop_content_sha256 must be lowercase SHA-256")
+
+
 class MultimodalEmbedder(Protocol):
     @property
     def configuration(self) -> EmbeddingConfiguration: ...
-    def embed(self, evidence: Sequence[object]) -> Sequence[Sequence[float]]: ...
+    @property
+    def runtime_manifest(self) -> dict[str, Any]: ...
+    def embed_inputs(self, inputs: Sequence[EmbeddingInput]) -> Sequence[EmbeddingOutput]: ...
     def embed_query(self, query: str) -> Sequence[float]: ...
+    def close(self) -> None: ...
 
 
 class EvidenceRetriever(Protocol):

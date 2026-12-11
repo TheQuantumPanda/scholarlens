@@ -592,6 +592,12 @@ class LocalRepository:
             self.assets.validate_registered_path(row["relative_path"], namespace=workspace["storage_key"], asset_id=row["asset_id"], media_type=row["media_type"])
             return self.assets.read_verified(row["relative_path"], row["content_sha256"])
 
+    def resolve_snapshot_asset(self, workspace_id: str, snapshot_id: str, reference: AssetReference) -> Path:
+        """Verify ownership, snapshot binding, path containment and digest, returning the asset path."""
+        with self.database.connection() as connection:
+            row = self._verify_snapshot_asset(connection, workspace_id, snapshot_id, reference)
+            return self.assets.resolve_relative(row["relative_path"])
+
     def recover(self, workspace_id: str, *, discard_staging: bool = False) -> RecoveryReport:
         """Report interrupted writes; optionally remove only isolated staging files.
 
