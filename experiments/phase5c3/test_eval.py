@@ -18,7 +18,15 @@ from metrics import (  # noqa: E402
     score_question,
 )
 from build_mapping import figure_matches_object, table_has_cells  # noqa: E402
-from run_integrity import ProtocolMismatchError, sha256_file, validate_declared_parameters, validate_protocol_files  # noqa: E402
+from run_integrity import (  # noqa: E402
+    ProtocolMismatchError,
+    select_locked_completed_extraction,
+    sha256_file,
+    validate_audited_mapping,
+    validate_corpus_and_snapshots,
+    validate_declared_parameters,
+    validate_protocol_files,
+)
 
 
 def _cand(eid: str, pid: str, mod: str, score: float, rep: str = "rep") -> RankedCandidate:
@@ -241,3 +249,206 @@ def test_protocol_rejects_configuration_and_parameter_mismatches(tmp_path: Path)
         assert "batch-size" in str(exc)
     else:
         raise AssertionError("batch-size mismatch was accepted")
+
+
+def _create_minimal_snapshot_db(db_path: Path, *, workspace_id: str, paper_id: str, doc_id: str, snap_id: str, pdf_sha: str, evidence_ids: tuple[str, ...]) -> None:
+    import sqlite3
+
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE documents (workspace_id TEXT, document_id TEXT, paper_id TEXT, pdf_sha256 TEXT);
+            CREATE TABLE snapshots (workspace_id TEXT, snapshot_id TEXT, document_id TEXT, pdf_sha256 TEXT, status TEXT, created_at TEXT, completed_at TEXT);
+            CREATE TABLE evidence (workspace_id TEXT, snapshot_id TEXT, document_id TEXT, evidence_id TEXT, pdf_sha256 TEXT);
+            """
+        )
+        conn.execute("INSERT INTO documents VALUES (?,?,?,?)", (workspace_id, doc_id, paper_id, pdf_sha))
+        conn.execute(
+            "INSERT INTO snapshots VALUES (?,?,?,?,?,?,?)",
+            (workspace_id, snap_id, doc_id, pdf_sha, "completed", "2026-12-11T10:00:00Z", "2026-12-11T10:00:00Z"),
+        )
+        for eid in evidence_ids:
+            conn.execute("INSERT INTO evidence VALUES (?,?,?,?,?)", (workspace_id, snap_id, doc_id, eid, pdf_sha))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_audited_mapping_verification_rejects_hash_judgment_and_snapshot_mismatches(tmp_path: Path):
+    ws_id = "eval-test"
+    paper_id = "p1"
+    doc_id = "doc_1"
+    snap_id = "snap_1"
+    pdf_sha = "a" * 64
+    db_path = tmp_path / "state.sqlite3"
+    _create_minimal_snapshot_db(
+        db_path,
+        workspace_id=ws_id,
+        paper_id=paper_id,
+        doc_id=doc_id,
+        snap_id=snap_id,
+        pdf_sha=pdf_sha,
+        evidence_ids=("ev_valid",),
+    )
+
+    judgments_path = tmp_path / "retrospective_judgments.json"
+    mapping_path = tmp_path / "corrected_mapping.json"
+    audit_manifest_path = tmp_path / "audit_manifest.json"
+    source_identity_path = tmp_path / "source_identity_audit.json"
+
+    def _write_bundle(
+        *,
+        mapped_eids: list[str],
+        judged_alts: list[str],
+        tamper_mapping_after_hash: bool = False,
+    ) -> dict:
+        judgments = {
+            "audit_id": "phase5c3-retrospective-audit-v1",
+            "questions": [{"id": "Q1", "groups": [{"label": "fact", "alternatives": judged_alts}]}],
+        }
+        mapping = {
+            "audit_id": "phase5c3-retrospective-audit-v1",
+            "questions": [
+                {
+                    "id": "Q1",
+                    "required_group_count": 1,
+                    "groups": [{"label": "fact", "evidence_ids": mapped_eids}],
+                    "groups_by_representation": {
+                        "T": [{"label": "fact", "evidence_ids": mapped_eids}],
+                        "V": [{"label": "fact", "evidence_ids": mapped_eids}],
+                        "C": [{"label": "fact", "evidence_ids": mapped_eids}],
+                    },
+                }
+            ],
+        }
+        source_identity = {
+            "workspace_id": ws_id,
+            "documents": [{"paper_id": paper_id, "document_id": doc_id, "snapshot_id": snap_id, "pdf_sha256": pdf_sha}],
+        }
+        judgments_path.write_text(json.dumps(judgments), encoding="utf-8")
+        mapping_path.write_text(json.dumps(mapping), encoding="utf-8")
+        source_identity_path.write_text(json.dumps(source_identity), encoding="utf-8")
+        mapping_sha = sha256_file(mapping_path)
+        audit_manifest = {
+            "audit_id": "phase5c3-retrospective-audit-v1",
+            "retrospective_judgments_sha256": sha256_file(judgments_path),
+            "source_mapping_sha256": mapping_sha,
+            "retrospective_files_sha256": {
+                "corrected_mapping.json": mapping_sha,
+                "source_identity_audit.json": sha256_file(source_identity_path),
+            },
+        }
+        audit_manifest_path.write_text(json.dumps(audit_manifest), encoding="utf-8")
+        if tamper_mapping_after_hash:
+            mapping["questions"][0]["groups"][0]["label"] = "altered"
+            mapping_path.write_text(json.dumps(mapping), encoding="utf-8")
+        return {
+            "workspace_id": ws_id,
+            "workspace_db_path": "state.sqlite3",
+            "audit_manifest_path": "audit_manifest.json",
+            "audit_manifest_sha256": sha256_file(audit_manifest_path),
+            "retrospective_audit_id": "phase5c3-retrospective-audit-v1",
+            "retrospective_judgments_path": "retrospective_judgments.json",
+            "corrected_mapping_path": "corrected_mapping.json",
+            "corrected_mapping_sha256": mapping_sha,
+            "input_sha256": {"retrospective_judgments.json": sha256_file(judgments_path)},
+            "snapshots": [{"paper_id": paper_id, "document_id": doc_id, "snapshot_id": snap_id, "pdf_sha256": pdf_sha}],
+        }
+
+    lock = _write_bundle(mapped_eids=["ev_valid"], judged_alts=["ev_valid"])
+    validated = validate_audited_mapping(tmp_path, lock)
+    assert validated["questions"][0]["id"] == "Q1"
+
+    tampered_hash_lock = _write_bundle(mapped_eids=["ev_valid"], judged_alts=["ev_valid"], tamper_mapping_after_hash=True)
+    try:
+        validate_audited_mapping(tmp_path, tampered_hash_lock)
+    except ProtocolMismatchError as exc:
+        assert "corrected_mapping.json fingerprint mismatch" in str(exc)
+    else:
+        raise AssertionError("altered corrected_mapping.json fingerprint was accepted")
+
+    outside_judgment_lock = _write_bundle(mapped_eids=["ev_other"], judged_alts=["ev_valid"])
+    try:
+        validate_audited_mapping(tmp_path, outside_judgment_lock)
+    except ProtocolMismatchError as exc:
+        assert "judged alternatives" in str(exc)
+    else:
+        raise AssertionError("mapping outside retrospective judgments was accepted")
+
+    outside_snapshot_lock = _write_bundle(mapped_eids=["ev_other_snapshot"], judged_alts=["ev_other_snapshot"])
+    try:
+        validate_audited_mapping(tmp_path, outside_snapshot_lock)
+    except ProtocolMismatchError as exc:
+        assert "outside locked snapshots" in str(exc)
+    else:
+        raise AssertionError("mapping outside locked source snapshots was accepted")
+
+
+def test_snapshot_validation_rejects_newer_latest_completed_snapshot(tmp_path: Path):
+    import sqlite3
+    import pymupdf
+
+    pdf_path = tmp_path / "sample.pdf"
+    doc = pymupdf.open()
+    doc.new_page()
+    pdf_path.write_bytes(doc.tobytes())
+    doc.close()
+    pdf_sha = sha256_file(pdf_path)
+
+    corpus_path = tmp_path / "corpus_manifest.json"
+    corpus_path.write_text(
+        json.dumps({
+            "manifest_id": "corpus-test",
+            "documents": [{"paper_id": "p1", "source_path": "sample.pdf", "sha256": pdf_sha, "pages": 1}],
+        }),
+        encoding="utf-8",
+    )
+
+    db_path = tmp_path / "state.sqlite3"
+    _create_minimal_snapshot_db(
+        db_path,
+        workspace_id="ws",
+        paper_id="p1",
+        doc_id="doc_1",
+        snap_id="snap_locked",
+        pdf_sha=pdf_sha,
+        evidence_ids=("ev_1",),
+    )
+    lock = {
+        "corpus_manifest_path": "corpus_manifest.json",
+        "corpus_manifest_id": "corpus-test",
+        "workspace_db_path": "state.sqlite3",
+        "workspace_id": "ws",
+        "snapshots": [{"paper_id": "p1", "document_id": "doc_1", "snapshot_id": "snap_locked", "pdf_sha256": pdf_sha}],
+    }
+    validate_corpus_and_snapshots(tmp_path, lock, workspace_db=db_path)
+
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            "INSERT INTO snapshots VALUES (?,?,?,?,?,?,?)",
+            ("ws", "snap_newer", "doc_1", pdf_sha, "completed", "2026-12-11T11:00:00Z", "2026-12-11T11:00:00Z"),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    try:
+        validate_corpus_and_snapshots(tmp_path, lock, workspace_db=db_path)
+    except ProtocolMismatchError as exc:
+        assert "latest completed snapshot mismatch" in str(exc)
+    else:
+        raise AssertionError("newer completed snapshot shadowing locked snapshot was accepted")
+
+    fake_repo = SimpleNamespace(
+        latest_completed=lambda ws, did: SimpleNamespace(
+            snapshot=SimpleNamespace(snapshot_id="snap_newer", pdf_sha256=pdf_sha)
+        )
+    )
+    try:
+        select_locked_completed_extraction(fake_repo, lock, "ws", "doc_1")
+    except ProtocolMismatchError as exc:
+        assert "selected completed snapshot mismatch" in str(exc)
+    else:
+        raise AssertionError("newer selected snapshot was accepted")

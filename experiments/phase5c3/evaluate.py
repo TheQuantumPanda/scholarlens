@@ -13,7 +13,15 @@ import threading
 import time
 from collections import Counter
 from pathlib import Path
-from run_integrity import ProtocolMismatchError, sha256_file, validate_declared_parameters, validate_run_protocol
+from run_integrity import (
+    ProtocolMismatchError,
+    select_locked_completed_extraction,
+    sha256_file,
+    validate_audited_mapping,
+    validate_corpus_and_snapshots,
+    validate_declared_parameters,
+    validate_run_protocol,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "backend/src"))
@@ -225,10 +233,8 @@ def main() -> int:
     asset_root = ws_dir / "assets"
 
     questions_data = json.loads((Path(__file__).resolve().parent / "questions.json").read_text(encoding="utf-8"))
-    audited_mapping_path = ROOT / "artifacts/phase5c3/retrospective-audit-001/corrected_mapping.json"
-    if not audited_mapping_path.is_file():
-        raise ProtocolMismatchError("corrected retrospective mapping is missing; run the offline audit first")
-    mapping_data = json.loads(audited_mapping_path.read_text(encoding="utf-8"))
+    validate_corpus_and_snapshots(ROOT, lock, workspace_db=db_path)
+    mapping_data = validate_audited_mapping(ROOT, lock, workspace_db=db_path)
     extraction_summary = json.loads((run_dir / "extraction_summary.json").read_text(encoding="utf-8"))
     mapped_by_qid = {q["id"]: q for q in mapping_data["questions"]}
 
@@ -302,6 +308,8 @@ def main() -> int:
             policy_configs["C"] = runtime_cfg_c
 
             docs = repo.list_documents("eval-5paper")
+            if {doc.document_id for doc in docs} != {item["document_id"] for item in lock["snapshots"]}:
+                raise ProtocolMismatchError("workspace document set does not match locked snapshots")
             plan_s_total = 0.0
             embed_s_total = 0.0
             publish_s_total = 0.0
@@ -310,7 +318,7 @@ def main() -> int:
             c_kinds = Counter()
 
             for doc in docs:
-                comp = repo.latest_completed("eval-5paper", doc.document_id)
+                comp = select_locked_completed_extraction(repo, lock, "eval-5paper", doc.document_id)
                 tp0 = time.perf_counter()
                 plan = plan_policy_representations(repo, comp, "C")
                 plan_s_total += time.perf_counter() - tp0
@@ -433,7 +441,7 @@ def main() -> int:
                 fresh_n = 0
 
                 for doc in docs:
-                    comp = repo.latest_completed("eval-5paper", doc.document_id)
+                    comp = select_locked_completed_extraction(repo, lock, "eval-5paper", doc.document_id)
                     tp0 = time.perf_counter()
                     plan = plan_policy_representations(repo, comp, policy)
                     p_plan_s += time.perf_counter() - tp0

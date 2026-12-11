@@ -77,9 +77,9 @@ Policies tested without oracle modality or paper hints (`R1` raw cosine, `R2` fi
 
 ## 4A. Corrected retrospective replay
 
-The corrected metrics use the 32 source-justified conjunctive groups (alternatives remain within each group). Group Recall@5 is reported as the macro average of per-question recall over fully indexed questions, followed by micro recall over indexed groups and end-to-end recall over all required groups. Complete@5/@10 and MRR@10 use the answerable-question denominator (21); missing-index questions do not count as retrieval failures in conditional recall, while end-to-end recall assigns their unavailable groups zero. These results are retrospective, not held out.
+The corrected metrics use the 32 source-justified conjunctive groups (alternatives remain within each group). Group Recall@5 is reported as the macro average of per-question recall over fully indexed questions, followed by micro recall over indexed groups and end-to-end recall over all required groups. Complete@5/@10 use the end-to-end answerable-question denominator (21, where missing-index groups count against completeness), whereas conditional MRR@10 is computed only over fully indexed questions (`12` for `T` and `21` for `V` and `C`); missing-index questions are excluded from conditional recall and conditional MRR@10 rather than counted as retrieval failures, while end-to-end recall and Complete@5/@10 keep all 21 answerable questions in the denominator. These results are retrospective, not held out.
 
-| Representation + policy | Indexed groups | Fully indexed / 21 | Macro group Recall@5 | Micro group Recall@5 | End-to-end group Recall@5 | Complete@5 / @10 | MRR@10 |
+| Representation + policy | Indexed groups | Fully indexed / 21 | Macro group Recall@5 | Micro group Recall@5 | End-to-end group Recall@5 | Complete@5 / @10 (n=21) | MRR@10 (fully indexed) |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | T + R1 | 20/32 | 12/21 | 0.7500 | 0.6000 | 0.3750 | 0.4286 / 0.4762 | 0.5882 |
 | T + R2 | 20/32 | 12/21 | 0.9167 | 0.7500 | 0.4688 | 0.5238 / 0.5238 | 0.5037 |
@@ -170,8 +170,8 @@ The interpretations below describe why the original rankings behaved as recorded
 
 ## 8. Deterministic harness & backend verification
 
-- Focused offline command `backend/.venv/bin/pytest -q experiments/phase5c3/test_eval.py backend/tests/test_retrieval_evaluation.py backend/tests/test_storage.py backend/tests/test_local_retrieval.py backend/tests/test_local_embedding.py`: **99 passed in 3.55s**.
-- Full locked offline command `UV_OFFLINE=1 uv run --locked --no-sync --project backend pytest -q backend/tests`: **677 passed, 1 warning, 175 subtests passed in 6.07s** (Starlette `httpx` deprecation warning).
+- Focused offline command `UV_OFFLINE=1 uv run --locked --no-sync --project backend pytest -q experiments/phase5c3/test_eval.py backend/tests/test_retrieval_evaluation.py backend/tests/test_storage.py backend/tests/test_local_retrieval.py backend/tests/test_local_embedding.py`: **101 passed**.
+- Full locked offline command `UV_OFFLINE=1 uv run --locked --no-sync --project backend pytest -q backend/tests`: **677 passed, 1 warning, 175 subtests passed** (Starlette `httpx` deprecation warning).
 - `git diff --check`: passed (exit code `0`).
 - Run-001 remains immutable: 66 original files were SHA-256 recorded and rechecked. The separate `artifacts/phase5c3/retrospective-audit-001/` bundle binds those hashes, the corrected mapping, source audit, saved ranking replay and per-question deltas. Future-run hashes and configuration are in [future_run_lock.json](../experiments/phase5c3/future_run_lock.json); the lock was created after rankings were inspected and is not retroactive.
-- No inference or parser rerun occurred. The future evaluation harness was not executed; protocol validation was performed directly against the new lock, source PDFs and canonical snapshot identities.
+- No inference or parser rerun occurred. The future evaluation harness was not executed; `validate_run_protocol` verified the updated lock, `audit_manifest.json` / `corrected_mapping.json` / `retrospective_judgments.json` bindings, source PDFs, and exact latest-completed canonical snapshot identities.
