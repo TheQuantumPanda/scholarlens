@@ -29,6 +29,8 @@ Resolved model artifacts in `artifacts/phase4b/run-001/models`:
 | RapidOCR recognizer | `PP-OCRv6_rec_small.onnx` | upstream metadata not established here | 21,234,383 B | `6f327246b50388f3c176ae304bd95767ea6dc0c9ae92153ef8cbe210b3c14884` |
 | RapidOCR classifier | `ch_ppocr_mobile_v2.0_cls_mobile.onnx` | upstream metadata not established here | 585,532 B | `e47acedf663230f8863ff1ab0e64dd2d82b838fceb5957146dab185a89d6215c` |
 
+The TableFormer Accurate revision in the historical table above was transcribed incorrectly. The preserved local Hugging Face cache metadata records `fc0f2d45e2218ea24bce5045f58a389aed16dc23`. The current extraction runtime manifest uses that revision. The checkpoint's SHA-256 remains `2a7d6c924b3cd12fb99a09280ca9c33a89c5d60b93253617d2e088c1a40374d9`, as independently verified against the file bytes. Historical measurements and outputs are unchanged.
+
 The model directory measured 600 MiB. Model download was about 560 MiB plus a partial, unintended 67,044,305-byte Heron ONNX file left by an interrupted CLI download; the actual used pipeline selected the PyTorch Heron checkpoint. The CLI also fetched the unused TableFormer Fast checkpoint. Including the interrupted artifact, OCR files and papers, observed downloads remain comfortably below the approved 3 GiB ceiling. Runtime model cache was the 600 MiB local model directory; incomplete downloads are preserved as run artifacts and were not used. Model license identifiers come from the downloaded Heron and TableFormer model cards ([Heron](https://huggingface.co/docling-project/docling-layout-heron), [Docling models](https://huggingface.co/docling-project/docling-models/tree/v2.3.0)).
 
 ### Reproduction commands (not part of backend install)
