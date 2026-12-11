@@ -1,5 +1,9 @@
 # Decisions and open questions
 
+## Phase 5C.1 local retrieval decision
+
+Use SQLite with dependency-free exact cosine search for the five-paper MVP. ChromaDB is deferred pending measured need. Vectors are rebuildable and bound to canonical evidence, completed extraction snapshots and model-independent configuration identities. Enforce completeness at publication with a model-independent `IndexCoverage` contract that requires every snapshot evidence record to be covered by expected representations or explicitly reasoned exclusions, avoiding indiscriminate embedding requirements for unsuitable evidence. Allow at most one ready index per `(workspace_id, document_id, snapshot_id, config_id)` via a partial unique index and atomic transaction-scoped replacement of prior ready builds, so failed replacement publications roll back and leave the prior ready index active. Preserve text-only retrieval contracts. Phase 5C.2 will verify a real embedding runtime and official Qwen recipe (including model-specific representation eligibility) before production embedding.
+
 ## Current architecture direction (Phase 4D engineering closeout)
 
 **Authority and status:** The local-first product direction agreed during the Phase 3C transition and the Phase 4A decision below govern new development. The original cloud-first decisions and earlier phase-specific choices are retained as historical records, not instructions to implement superseded infrastructure. Earlier phase numbers and open gates describe their original checkpoints unless explicitly carried forward. Implementation status is recorded by checkpoint below; unimplemented components remain subject to feasibility, licensing and packaging review. Existing adapters and compatibility tests should not be removed indiscriminately.

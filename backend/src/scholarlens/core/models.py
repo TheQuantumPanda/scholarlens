@@ -3,6 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 
+from scholarlens.core.evidence import CanonicalEvidence
+
 
 @dataclass(frozen=True)
 class PageText:
@@ -30,6 +32,20 @@ class RetrievalResult:
     chunk_id: str
     text: str
     distance: float
+
+
+@dataclass(frozen=True)
+class EvidenceRetrievalHit:
+    """Ranked reference to canonical evidence; similarity is cosine in [-1, 1]."""
+    evidence_id: str
+    rank: int
+    cosine_similarity: float
+
+
+@dataclass(frozen=True)
+class ResolvedEvidenceHit:
+    hit: EvidenceRetrievalHit
+    evidence: CanonicalEvidence
 
 
 class AnalysisStatus(str, Enum):
