@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Iterator
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 class UnsupportedSchemaVersion(RuntimeError):
@@ -60,7 +60,7 @@ class SQLiteDatabase:
             tables = connection.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
             ).fetchall()
-            if version not in (0, 1, SCHEMA_VERSION):
+            if version not in (0, 1, 2, SCHEMA_VERSION):
                 raise UnsupportedSchemaVersion(
                     f"database schema version {version} is not supported (expected {SCHEMA_VERSION})"
                 )
@@ -101,11 +101,36 @@ class SQLiteDatabase:
                 """)
                 version = 2
                 tables = connection.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall()
+            if version == 2:
+                connection.executescript("""
+                    BEGIN IMMEDIATE;
+                    ALTER TABLE retrieval_indexes ADD COLUMN runtime_manifest_json TEXT;
+                    CREATE TABLE retrieval_representations (
+                        workspace_id TEXT NOT NULL,
+                        index_id TEXT NOT NULL,
+                        evidence_id TEXT NOT NULL,
+                        representation_id TEXT NOT NULL,
+                        representation_kind TEXT NOT NULL,
+                        input_sha256 TEXT NOT NULL CHECK(length(input_sha256) = 64),
+                        crop_asset_id TEXT,
+                        crop_content_sha256 TEXT CHECK(crop_content_sha256 IS NULL OR length(crop_content_sha256) = 64),
+                        caption_evidence_ids_json TEXT NOT NULL,
+                        metadata_json TEXT NOT NULL,
+                        PRIMARY KEY(workspace_id,index_id,evidence_id,representation_id),
+                        FOREIGN KEY(workspace_id,index_id,evidence_id,representation_id)
+                            REFERENCES retrieval_vectors(workspace_id,index_id,evidence_id,representation_id) ON DELETE CASCADE
+                    );
+                    PRAGMA user_version=3;
+                    COMMIT;
+                """)
+                version = 3
+                tables = connection.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall()
             if version == SCHEMA_VERSION:
                 required = {
                     "workspaces", "active_workspace", "documents", "snapshots", "assets",
                     "evidence", "caption_relationships", "evidence_assets",
                     "retrieval_indexes", "retrieval_vectors", "retrieval_exclusions",
+                    "retrieval_representations",
                 }
                 present = {row[0] for row in tables}
                 if not required.issubset(present):
@@ -115,6 +140,9 @@ class SQLiteDatabase:
                 ).fetchone()
                 if active_index is None:
                     raise UnsupportedSchemaVersion("database is missing required retrieval indexes")
+                columns = {row[1] for row in connection.execute("PRAGMA table_info(retrieval_indexes)").fetchall()}
+                if "runtime_manifest_json" not in columns:
+                    raise UnsupportedSchemaVersion("database is missing required retrieval index columns")
                 return
             connection.executescript(
                 """

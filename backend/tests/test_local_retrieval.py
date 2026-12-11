@@ -101,6 +101,7 @@ def test_migration_from_populated_v1_and_repeated_initialization(system):
     repo, path, root = system
     document, snapshot, evidence = published(repo, "w", "paper")
     with sqlite3.connect(path) as db:
+        db.execute("DROP TABLE retrieval_representations")
         db.execute("DROP TABLE retrieval_exclusions")
         db.execute("DROP TABLE retrieval_vectors")
         db.execute("DROP TABLE retrieval_indexes")
@@ -110,9 +111,14 @@ def test_migration_from_populated_v1_and_repeated_initialization(system):
     reopened.initialize()
     assert reopened.latest_completed("w", document.document_id).collection.evidence == (evidence,)
     with reopened.database.connection() as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 3
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        assert {"retrieval_indexes", "retrieval_vectors", "retrieval_exclusions"}.issubset(tables)
+        assert {
+            "retrieval_indexes",
+            "retrieval_vectors",
+            "retrieval_exclusions",
+            "retrieval_representations",
+        }.issubset(tables)
         assert (
             db.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='index' AND name='retrieval_indexes_active_ready'"
@@ -121,10 +127,31 @@ def test_migration_from_populated_v1_and_repeated_initialization(system):
         )
 
 
-def test_incomplete_v2_schema_is_rejected(system):
+def test_migration_from_v2_to_v3(system):
+    repo, path, root = system
+    document, snapshot, evidence = published(repo, "w", "paper")
+    with sqlite3.connect(path) as db:
+        db.execute("DROP TABLE retrieval_representations")
+        db.execute("ALTER TABLE retrieval_indexes DROP COLUMN runtime_manifest_json")
+        db.execute("PRAGMA user_version=2")
+    reopened = LocalRepository(SQLiteDatabase(path), AssetStore(root))
+    reopened.initialize()
+    with reopened.database.connection() as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 3
+        cols = {row[1] for row in db.execute("PRAGMA table_info(retrieval_indexes)").fetchall()}
+        assert "runtime_manifest_json" in cols
+        assert (
+            db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='retrieval_representations'"
+            ).fetchone()
+            is not None
+        )
+
+
+def test_incomplete_v3_schema_is_rejected(system):
     _, path, root = system
     with sqlite3.connect(path) as db:
-        db.execute("DROP TABLE retrieval_exclusions")
+        db.execute("DROP TABLE retrieval_representations")
     reopened = LocalRepository(SQLiteDatabase(path), AssetStore(root))
     with pytest.raises(UnsupportedSchemaVersion):
         reopened.initialize()
@@ -626,7 +653,8 @@ def test_competing_ready_index_replacement_and_rollback(system):
     with pytest.raises(sqlite3.IntegrityError):
         with repo.database.transaction() as db:
             db.execute(
-                "INSERT INTO retrieval_indexes VALUES ('w','rogue',?,?,?,2,'ready','2026-01-01T00:00:00+00:00')",
+                "INSERT INTO retrieval_indexes(workspace_id,index_id,document_id,snapshot_id,config_id,dimension,state,created_at) "
+                "VALUES ('w','rogue',?,?,?,2,'ready','2026-01-01T00:00:00+00:00')",
                 (doc.document_id, snap.snapshot_id, cfg.identity),
             )
 
@@ -662,7 +690,8 @@ def test_competing_ready_index_replacement_and_rollback(system):
     with repo.database.transaction() as db:
         db.execute("DROP INDEX retrieval_indexes_active_ready")
         db.execute(
-            "INSERT INTO retrieval_indexes VALUES ('w','rogue',?,?,?,2,'ready','2026-01-01T00:00:00+00:00')",
+            "INSERT INTO retrieval_indexes(workspace_id,index_id,document_id,snapshot_id,config_id,dimension,state,created_at) "
+            "VALUES ('w','rogue',?,?,?,2,'ready','2026-01-01T00:00:00+00:00')",
             (doc.document_id, snap.snapshot_id, cfg.identity),
         )
     with pytest.raises(PersistenceValidationError):

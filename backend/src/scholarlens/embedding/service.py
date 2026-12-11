@@ -1,0 +1,153 @@
+"""Application service connecting canonical evidence, local embedding and SQLite retrieval."""
+from __future__ import annotations
+
+import math
+from collections.abc import Sequence
+from dataclasses import dataclass
+
+from scholarlens.core.models import ResolvedEvidenceHit
+from scholarlens.core.retrieval import EmbeddingConfiguration, EmbeddingOutput, IndexCoverage, MultimodalEmbedder
+from scholarlens.embedding.errors import EmbeddingInputValidationError, EmbeddingRuntimeError
+from scholarlens.embedding.planning import DEFAULT_MAX_TEXT_CHARS, plan_document_representations
+from scholarlens.storage.repository import LocalRepository
+from scholarlens.storage.retrieval import SQLiteEvidenceRetriever
+
+
+def _validate_output_vector(values: Sequence[float], config: EmbeddingConfiguration) -> tuple[float, ...]:
+    if len(values) != config.dimension:
+        raise EmbeddingRuntimeError(f"expected dimension {config.dimension}, got {len(values)}")
+    vector = tuple(float(v) for v in values)
+    if not all(math.isfinite(v) for v in vector):
+        raise EmbeddingRuntimeError("embedder returned nonfinite vector")
+    norm = math.sqrt(sum(v * v for v in vector))
+    if norm == 0 or not math.isfinite(norm):
+        raise EmbeddingRuntimeError("embedder returned zero-norm vector")
+    if config.normalized and abs(norm - 1.0) > 1e-5:
+        raise EmbeddingRuntimeError(f"embedder output norm {norm} violates unit normalization")
+    return vector
+
+
+@dataclass(frozen=True)
+class IndexBuildOutcome:
+    """Result of planning, embedding and publishing an index for one completed snapshot."""
+
+    workspace_id: str
+    document_id: str
+    snapshot_id: str
+    index_id: str
+    config: EmbeddingConfiguration
+    coverage: IndexCoverage
+    indexed_count: int
+    excluded_count: int
+
+
+class LocalEmbeddingService:
+    """Coordinates canonical representation planning, isolated inference and SQLite indexing."""
+
+    def __init__(
+        self,
+        repository: LocalRepository,
+        retriever: SQLiteEvidenceRetriever,
+        embedder: MultimodalEmbedder,
+        *,
+        max_text_chars: int = DEFAULT_MAX_TEXT_CHARS,
+    ) -> None:
+        if max_text_chars < 1:
+            raise ValueError("max_text_chars must be positive")
+        self.repository = repository
+        self.retriever = retriever
+        self.embedder = embedder
+        self.max_text_chars = max_text_chars
+
+    def index_document(
+        self,
+        workspace_id: str,
+        document_id: str,
+        *,
+        index_id: str | None = None,
+        batch_size: int | None = None,
+    ) -> IndexBuildOutcome:
+        if batch_size is not None and batch_size < 1:
+            raise ValueError("batch_size must be positive")
+
+        completed = self.repository.latest_completed(workspace_id, document_id)
+        plan = plan_document_representations(
+            self.repository, completed, max_text_chars=self.max_text_chars
+        )
+        inputs = tuple(item.embedding_input for item in plan.items)
+
+        outputs: list[EmbeddingOutput] = []
+        if inputs:
+            if batch_size is None:
+                outputs.extend(self.embedder.embed_inputs(inputs))
+            else:
+                for start in range(0, len(inputs), batch_size):
+                    outputs.extend(self.embedder.embed_inputs(inputs[start : start + batch_size]))
+
+        config = self.embedder.configuration
+        if len(outputs) != len(inputs):
+            raise EmbeddingRuntimeError(
+                f"embedder returned {len(outputs)} vectors for {len(inputs)} expected inputs"
+            )
+
+        records: list[tuple[str, str, tuple[float, ...]]] = []
+        for expected_input, output in zip(inputs, outputs):
+            if (output.evidence_id, output.representation_id, output.input_sha256) != (
+                expected_input.evidence_id,
+                expected_input.representation_id,
+                expected_input.input_sha256,
+            ):
+                raise EmbeddingRuntimeError("embedder output identity or order mismatch")
+            vector = _validate_output_vector(output.vector, config)
+            records.append((output.evidence_id, output.representation_id, vector))
+
+        runtime_manifest = self.embedder.runtime_manifest if inputs else None
+        published_id = self.retriever.index(
+            workspace_id,
+            document_id,
+            completed.snapshot.snapshot_id,
+            config,
+            records,
+            coverage=plan.coverage,
+            provenance=tuple(item.provenance for item in plan.items),
+            runtime_manifest=runtime_manifest,
+            index_id=index_id,
+        )
+        return IndexBuildOutcome(
+            workspace_id=workspace_id,
+            document_id=document_id,
+            snapshot_id=completed.snapshot.snapshot_id,
+            index_id=published_id,
+            config=config,
+            coverage=plan.coverage,
+            indexed_count=len(records),
+            excluded_count=len(plan.coverage.excluded),
+        )
+
+    def query(
+        self,
+        workspace_id: str,
+        query_text: str,
+        *,
+        top_k: int = 5,
+        paper_ids: Sequence[str] | None = None,
+        modalities: Sequence[str] | None = None,
+        index_id: str | None = None,
+    ) -> tuple[ResolvedEvidenceHit, ...]:
+        if not isinstance(query_text, str) or not query_text.strip():
+            raise EmbeddingInputValidationError("query text must be non-empty")
+        if len(query_text) > self.max_text_chars:
+            raise EmbeddingInputValidationError(f"query exceeds max_text_chars={self.max_text_chars}")
+
+        raw_vector = self.embedder.embed_query(query_text)
+        config = self.embedder.configuration
+        query_vector = _validate_output_vector(raw_vector, config)
+        return self.retriever.query(
+            workspace_id,
+            query_vector,
+            config,
+            top_k=top_k,
+            paper_ids=paper_ids,
+            modalities=modalities,
+            index_id=index_id,
+        )
