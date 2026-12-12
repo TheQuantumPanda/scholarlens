@@ -112,6 +112,20 @@ def _make_v3_db(path: Path, workspace_id: str, doc_id: str, snap_id: str, cfg: E
     """Downgrade a freshly indexed v4 DB to exact v3 layout (including FKs and indexes) for migration testing."""
     with sqlite3.connect(path) as db:
         db.execute("PRAGMA foreign_keys = OFF")
+        db.execute("DROP TABLE IF EXISTS research_provider_window_events")
+        db.execute("DROP TABLE IF EXISTS research_attempt_responses")
+        for table in ("research_executor_lease", "research_provider_quota_events", "research_provider_cooldowns",
+                      "research_operation_source_status", "research_deletion_queue"):
+            db.execute(f"DROP TABLE IF EXISTS {table}")
+        for table in (
+            "research_attempt_request_bindings", "research_result_provenance",
+            "research_result_dependencies", "research_results", "research_prepared_requests",
+            "research_attempt_outcomes", "research_attempts", "research_stage_state",
+            "research_stages", "research_operation_state", "research_operations",
+            "research_manifest_bindings", "research_payload_blobs", "research_manifests", "research_authorizations",
+            "research_cache_entries",
+        ):
+            db.execute(f"DROP TABLE IF EXISTS {table}")
         db.execute("ALTER TABLE retrieval_representations RENAME TO retrieval_representations_old")
         db.execute("ALTER TABLE retrieval_vectors RENAME TO retrieval_vectors_old")
         db.execute(
@@ -207,7 +221,7 @@ def test_v3_to_v4_migration_preserves_provenance_exclusions_and_fk_cascade(tmp_p
     reopened = LocalRepository(SQLiteDatabase(db_path), AssetStore(assets_dir))
     reopened.initialize()
     with reopened.database.connection() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 4
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 8
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
         vrow = conn.execute("SELECT vector_format, vector_blob FROM retrieval_vectors WHERE index_id='idx-v3'").fetchone()
         assert vrow["vector_format"] == VECTOR_FORMAT_FLOAT32_LE

@@ -6,7 +6,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from scholarlens.core.models import ResolvedEvidenceHit
-from scholarlens.core.retrieval import EmbeddingConfiguration, EmbeddingOutput, IndexCoverage, MultimodalEmbedder, RankingPolicy
+from scholarlens.core.retrieval import (EmbeddingConfiguration, EmbeddingOutput, IndexCoverage,
+    MultimodalEmbedder, PreparedQueryVector, RankingPolicy)
 from scholarlens.embedding.errors import EmbeddingInputValidationError, EmbeddingRuntimeError
 from scholarlens.embedding.planning import DEFAULT_MAX_TEXT_CHARS, plan_document_representations
 from scholarlens.storage.repository import LocalRepository
@@ -58,6 +59,61 @@ class LocalEmbeddingService:
         self.retriever = retriever
         self.embedder = embedder
         self.max_text_chars = max_text_chars
+
+    @property
+    def configuration_identity(self) -> str:
+        """Current embedding identity, exposed for preflight research-scope validation."""
+        return self.embedder.configuration.identity
+
+    def validate_index_binding(self, binding) -> None:
+        """Delegate exact persisted-index preflight to the storage retrieval boundary."""
+        self.retriever.validate_index_binding(
+            binding.workspace_id, binding.index_id, self.embedder.configuration,
+            document_id=binding.document_id, snapshot_id=binding.snapshot_id,
+            paper_id=binding.paper_id, pdf_sha256=binding.pdf_sha256,
+            extraction_revision=binding.extraction_revision, pipeline_version=binding.pipeline_version,
+            schema_version=binding.schema_version, require_runtime_bound=True,
+        )
+
+    def embed_query_vector(self, query_text: str) -> PreparedQueryVector:
+        """Embed a query once and bind its validated vector to query and runtime identity."""
+        if not isinstance(query_text, str) or not query_text.strip():
+            raise EmbeddingInputValidationError("query text must be non-empty")
+        if len(query_text) > self.max_text_chars:
+            raise EmbeddingInputValidationError(f"query exceeds max_text_chars={self.max_text_chars}")
+        before = self.embedder.configuration
+        vector = _validate_output_vector(self.embedder.embed_query(query_text), before)
+        if before.identity != self.embedder.configuration.identity:
+            raise EmbeddingRuntimeError("embedding runtime identity changed during query")
+        return PreparedQueryVector(query_text=query_text, configuration_identity=before.identity, values=vector)
+
+    def query_with_vector(
+        self, workspace_id: str, query_text: str, query_vector: PreparedQueryVector, *,
+        top_k: int = 5, paper_ids: Sequence[str] | None = None,
+        index_id: str | None = None, index_ids: Sequence[str] | None = None,
+        ranking_policy: RankingPolicy | str = RankingPolicy.RAW_COSINE,
+    ) -> tuple[ResolvedEvidenceHit, ...]:
+        config = self.embedder.configuration
+        query_vector = PreparedQueryVector.model_validate(query_vector.model_dump(mode="python"))
+        if query_vector.query_text != query_text:
+            raise EmbeddingInputValidationError("prepared query vector belongs to a different query")
+        if query_vector.configuration_identity != config.identity:
+            raise EmbeddingRuntimeError("prepared query vector belongs to a different embedding configuration")
+        vector = _validate_output_vector(query_vector.values, config)
+        if config.identity != self.embedder.configuration.identity:
+            raise EmbeddingRuntimeError("embedding runtime identity changed before retrieval")
+        if index_ids is not None:
+            if index_id is not None or paper_ids is None:
+                raise ValueError("multiple exact indexes require an explicit paper scope")
+            return self.retriever.query_indexes(
+                workspace_id, vector, config, index_ids=index_ids, paper_ids=paper_ids,
+                top_k=top_k, ranking_policy=ranking_policy, query_text=query_text,
+            )
+        return self.retriever.query(
+            workspace_id, vector, config, top_k=top_k, paper_ids=paper_ids,
+            index_id=index_id, require_runtime_bound=True,
+            ranking_policy=ranking_policy, query_text=query_text,
+        )
 
     def index_document(
         self,

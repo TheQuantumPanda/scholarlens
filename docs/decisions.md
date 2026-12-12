@@ -1,5 +1,7 @@
 # Decisions and open questions
 
+**Current status:** Phase 5 is closed. Phase 6A.1 source resolution, representation assembly and prepared-manifest contracts are implemented; Phase 6A.2 onward remains planned. See the [Phase 6A.1 implementation report](phase6a1-implementation-report.md) for verified scope and limitations and the [authoritative Phase 6 architecture](phase6-architecture.md) for D1–D11, workflow boundaries, milestone gates, evaluation risks and unresolved parameters. The original cloud-first decisions below are retained as historical checkpoint records, not current implementation instructions.
+
 ## Phase 5C.3 representation, ranking and storage status
 
 The original run-001 scores are preserved as historical measurements, but their mappings and required groups were too permissive to select a policy. Corrected source judgments were replayed retrospectively over saved rankings; the replay is not held out and establishes no winning representation or ranking policy. Keep production retrieval unchanged. `C + R3` and R3 plus strictly scoped multi-paper R4 remain candidates for a future evaluation, not measured winners. The reported SQLite profiling breakdown, packed-vector speedup, and snapshot-cache speedup are not independently verified measurements. See [Phase 5C.3 report](phase5c3-evaluation-report.md).

@@ -1,0 +1,1767 @@
+"""Additive SQLite persistence contracts for research operations and immutable outputs."""
+from __future__ import annotations
+
+import base64
+import ctypes
+import errno
+import hashlib
+import json
+import math
+import os
+import sqlite3
+import types
+from datetime import datetime, timedelta, timezone
+from typing import Annotated, Callable, Literal, Union, get_args, get_origin
+
+from pydantic import Field, model_validator
+from pydantic import ValidationError as PydanticValidationError
+
+from scholarlens.core.accounting import PreparedOutboundPayload, RequestAccounting, accounting_identity
+from scholarlens.core.evidence import AssetReference, StrictRecord
+from scholarlens.core.inference import (InferenceTransportMetadata, InferenceUsage, PreparedInferenceRequest,
+    ResearchInferenceResponse)
+from scholarlens.core.research_evidence import PreparedEvidenceManifest, compute_manifest_identity, validate_prepared_manifest
+from scholarlens.core.research_scheduler import StagePermission, manifest_permissions
+from scholarlens.storage.repository import LocalRepository, NotFoundError, OwnershipError, PersistenceValidationError
+
+
+class ResearchPersistenceError(RuntimeError):
+    """Base error for the durable research storage boundary."""
+
+
+class ResearchPersistenceConflict(ResearchPersistenceError):
+    """An immutable identity already exists with incompatible content."""
+
+
+def _canonical(value: object) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+
+
+def _sha256(value: bytes) -> str:
+    return hashlib.sha256(value).hexdigest()
+
+
+def _process_is_alive(process_id: int) -> bool:
+    """Return false only when the OS positively reports that a PID is absent."""
+    if process_id <= 0:
+        return False
+    if os.name == "nt":
+        # os.kill(pid, 0) is not a portable probe on Windows. Query process
+        # status without requesting terminate rights; ambiguous failures fail closed.
+        from ctypes import wintypes
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        open_process = kernel32.OpenProcess
+        open_process.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        open_process.restype = wintypes.HANDLE
+        get_exit_code = kernel32.GetExitCodeProcess
+        get_exit_code.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+        get_exit_code.restype = wintypes.BOOL
+        close_handle = kernel32.CloseHandle
+        close_handle.argtypes = (wintypes.HANDLE,)
+        close_handle.restype = wintypes.BOOL
+        handle = open_process(0x1000, False, process_id)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return ctypes.get_last_error() not in {87, 1168}  # INVALID_PARAMETER / NOT_FOUND
+        try:
+            exit_code = wintypes.DWORD()
+            return not get_exit_code(handle, ctypes.byref(exit_code)) or exit_code.value == 259  # STILL_ACTIVE
+        finally:
+            close_handle(handle)
+    try:
+        os.kill(process_id, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError as exc:
+        # ESRCH is portable; all ambiguous platform errors fail closed.
+        return exc.errno != errno.ESRCH
+
+
+def _check_utc(value: datetime) -> datetime:
+    if value.tzinfo is None or value.utcoffset() != timedelta(0):
+        raise ValueError("durable timestamps must be timezone-aware UTC values")
+    return value.astimezone(timezone.utc)
+
+
+def _timestamp(value: datetime) -> str:
+    return _check_utc(value).isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+def _parse_timestamp(value: str) -> datetime:
+    try:
+        result = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        raise ValueError("persisted timestamp is not ISO-8601") from None
+    return _check_utc(result)
+
+
+def _computed_identity(value: StrictRecord, field: str) -> str:
+    return _sha256(_canonical(value.model_dump(mode="json", exclude={field})).encode("utf-8"))
+
+
+def _build_identity_contract(model_type, field: str, values: dict):
+    provisional = model_type.model_construct(**(values | {field: "0" * 64}))
+    values = {**values, field: _computed_identity(provisional, field)}
+    return model_type.model_validate(values)
+
+
+class ResearchAuthorizationContract(StrictRecord):
+    contract_version: Literal["research-authorization-v1"] = "research-authorization-v1"
+    workspace_id: str = Field(min_length=1)
+    authorization_id: str = Field(min_length=1)
+    authorization_identity: str = Field(pattern=r"^[0-9a-f]{64}$")
+    purpose: str = Field(min_length=1)
+    paper_ids: tuple[str, ...] = Field(min_length=1, max_length=5)
+    permitted_evidence_ids: tuple[str, ...] = Field(min_length=1)
+    permitted_representations: tuple[str, ...] = Field(min_length=1)
+    permitted_caption_relationships: tuple[str, ...] = ()
+    stages: tuple[StagePermission, ...] = Field(min_length=1)
+    max_request_attempts: int = Field(ge=1)
+    max_reserved_tokens: int = Field(ge=1)
+    consent_receipt_identity: str = Field(pattern=r"^[0-9a-f]{64}$")
+    issued_at_utc: datetime
+    expires_at_utc: datetime
+
+    @classmethod
+    def build(cls, **values):
+        return _build_identity_contract(cls, "authorization_identity", values)
+
+    @model_validator(mode="after")
+    def validate_contract(self):
+        _check_utc(self.issued_at_utc)
+        _check_utc(self.expires_at_utc)
+        if self.expires_at_utc <= self.issued_at_utc:
+            raise ValueError("authorization expiry must follow its issue time")
+        if self.authorization_identity != _computed_identity(self, "authorization_identity"):
+            raise ValueError("authorization contract identity mismatch")
+        for values in (self.paper_ids, self.permitted_evidence_ids, self.permitted_representations,
+                       self.permitted_caption_relationships):
+            if len(values) != len(set(values)):
+                raise ValueError("authorization contract contains duplicate permissions")
+        return self
+
+
+class ResearchOperationContract(StrictRecord):
+    contract_version: Literal["research-operation-v1"] = "research-operation-v1"
+    workspace_id: str = Field(min_length=1)
+    operation_id: str = Field(min_length=1)
+    operation_identity: str = Field(pattern=r"^[0-9a-f]{64}$")
+    authorization_id: str = Field(min_length=1)
+    manifest_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    created_at_utc: datetime
+
+    @classmethod
+    def build(cls, **values):
+        return _build_identity_contract(cls, "operation_identity", values)
+
+    @model_validator(mode="after")
+    def validate_contract(self):
+        _check_utc(self.created_at_utc)
+        if self.operation_identity != _computed_identity(self, "operation_identity"):
+            raise ValueError("operation contract identity mismatch")
+        return self
+
+
+class ResearchOperationState(StrictRecord):
+    workspace_id: str = Field(min_length=1)
+    operation_id: str = Field(min_length=1)
+    state: Literal["authorized", "queued", "in_flight", "cancel_requested", "revocation_requested",
+                   "cancelled", "revoked", "expired", "outcome_unknown", "completed", "failed"]
+    request_attempts: int = Field(ge=0)
+    reserved_tokens: int = Field(ge=0)
+    state_version: int = Field(ge=1)
+    updated_at_utc: datetime
+    cancellation_requested: bool = False
+    revocation_requested: bool = False
+
+    @model_validator(mode="after")
+    def validate_clock(self):
+        _check_utc(self.updated_at_utc)
+        return self
+
+
+class ResearchStageContract(StrictRecord):
+    contract_version: Literal["research-stage-v1"] = "research-stage-v1"
+    workspace_id: str = Field(min_length=1)
+    operation_id: str = Field(min_length=1)
+    stage_id: str = Field(min_length=1)
+    stage_identity: str = Field(pattern=r"^[0-9a-f]{64}$")
+    configuration_identity: str = Field(pattern=r"^[0-9a-f]{64}$")
+    capability_profile_identity: str = Field(pattern=r"^[0-9a-f]{64}$")
+    accounting_policy_identity: str = Field(pattern=r"^[0-9a-f]{64}$")
+    stage_permission: StagePermission
+    created_at_utc: datetime
+
+    @classmethod
+    def build(cls, **values):
+        return _build_identity_contract(cls, "stage_identity", values)
+
+    @model_validator(mode="after")
+    def validate_contract(self):
+        _check_utc(self.created_at_utc)
+        if (self.stage_permission.model_configuration_identity != self.configuration_identity or
+                self.stage_permission.capability_profile_identity != self.capability_profile_identity or
+                self.stage_permission.accounting_policy_identity != self.accounting_policy_identity):
+            raise ValueError("stage identities do not match its authorized stage permission")
+        if self.stage_identity != _computed_identity(self, "stage_identity"):
+            raise ValueError("stage contract identity mismatch")
+        return self
+
+
+class ResearchStageState(StrictRecord):
+    workspace_id: str
+    operation_id: str
+    stage_id: str
+    state: Literal["pending", "in_flight", "completed", "failed", "skipped", "outcome_unknown"]
+    state_version: int = Field(ge=1)
+    updated_at_utc: datetime
+
+    @model_validator(mode="after")
+    def validate_clock(self):
+        _check_utc(self.updated_at_utc)
+        return self
+
+
+class ResearchAttemptContract(StrictRecord):
+    contract_version: Literal["research-attempt-v1"] = "research-attempt-v1"
+    workspace_id: str = Field(min_length=1)
+    attempt_id: str = Field(min_length=1)
+    operation_id: str = Field(min_length=1)
+    stage_id: str = Field(min_length=1)
+    attempt_number: int = Field(gt=0)
+    request_identity: str = Field(pattern=r"^[0-9a-f]{64}$")
+    payload_identity: str = Field(pattern=r"^[0-9a-f]{64}$")
+    accounting_identity: str = Field(pattern=r"^[0-9a-f]{64}$")
+    estimated_reserved_tokens: int = Field(gt=0)
+    started_at_utc: datetime
+
+    @model_validator(mode="after")
+    def validate_clock(self):
+        _check_utc(self.started_at_utc)
+        return self
+
+
+class ResearchAttemptOutcome(StrictRecord):
+    contract_version: Literal["research-attempt-outcome-v1"] = "research-attempt-outcome-v1"
+    workspace_id: str = Field(min_length=1)
+    attempt_id: str = Field(min_length=1)
+    outcome: Literal["provider_rejected", "rate_limited", "response_unusable", "succeeded", "outcome_unknown"]
+    provider_usage: InferenceUsage | None = None
+    transport: InferenceTransportMetadata | None = None
+    failure_category: str | None = None
+    completed_at_utc: datetime
+
+    @model_validator(mode="after")
+    def validate_clock(self):
+        _check_utc(self.completed_at_utc)
+        return self
+
+
+class ResearchResultContract(StrictRecord):
+    contract_version: Literal["research-result-v1"] = "research-result-v1"
+    workspace_id: str = Field(min_length=1)
+    result_id: str = Field(pattern=r"^[0-9a-f]{64}$")
+    operation_id: str = Field(min_length=1)
+    stage_id: str = Field(min_length=1)
+    manifest_id: str = Field(pattern=r"^[0-9a-f]{64}$")
+    transport_outcome: Literal["not_dispatched", "succeeded", "rejected", "unknown"]
+    application_validation: Literal["not_started", "valid", "invalid"]
+    semantic_verification: Literal["not_requested", "pending", "supported", "unsupported", "insufficient", "unverified"]
+    result: object
+    created_at_utc: datetime
+
+    @classmethod
+    def build(cls, **values):
+        return _build_identity_contract(cls, "result_id", values)
+
+    @model_validator(mode="after")
+    def validate_identity(self):
+        _check_utc(self.created_at_utc)
+        if self.result_id != _computed_identity(self, "result_id"):
+            raise ValueError("research result identity mismatch")
+        return self
+
+
+class ResearchResultProvenance(StrictRecord):
+    contract_version: Literal["research-result-provenance-v1"] = "research-result-provenance-v1"
+    workspace_id: str = Field(min_length=1)
+    result_id: str = Field(pattern=r"^[0-9a-f]{64}$")
+    operation_id: str = Field(min_length=1)
+    stage_id: str = Field(min_length=1)
+    kind: Literal["local", "inference_attempt"]
+    attempt_id: str | None = None
+    provenance_identity: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @classmethod
+    def build(cls, **values):
+        identity = _sha256(_canonical({"contract_version": "research-result-provenance-v1",
+            **{key: value for key, value in values.items() if key != "provenance_identity"}}).encode("utf-8"))
+        return cls.model_validate(values | {"provenance_identity": identity})
+
+    @model_validator(mode="after")
+    def validate_provenance(self):
+        if (self.kind == "local") != (self.attempt_id is None):
+            raise ValueError("result provenance kind and attempt identity disagree")
+        expected = _sha256(_canonical({"contract_version": self.contract_version,
+            "workspace_id": self.workspace_id, "result_id": self.result_id,
+            "operation_id": self.operation_id, "stage_id": self.stage_id,
+            "kind": self.kind, "attempt_id": self.attempt_id}).encode("utf-8"))
+        if self.provenance_identity != expected:
+            raise ValueError("result provenance identity mismatch")
+        return self
+
+
+class ResearchResultDependency(StrictRecord):
+    workspace_id: str = Field(min_length=1)
+    result_id: str = Field(pattern=r"^[0-9a-f]{64}$")
+    dependency_number: int = Field(ge=0)
+    dependency_kind: Literal["result", "manifest", "evidence"]
+    dependency_role: Literal["prerequisite", "candidate_input", "required_premise"] = "prerequisite"
+    target_result_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    manifest_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    snapshot_id: str | None = None
+    evidence_id: str | None = None
+    dependency_identity: str = Field(min_length=1)
+
+    @classmethod
+    def build(cls, **values):
+        provisional = cls.model_construct(**(values | {"dependency_identity": "0"}))
+        identity = cls._computed_dependency_identity(provisional)
+        return cls.model_validate(values | {"dependency_identity": identity})
+
+    @staticmethod
+    def _computed_dependency_identity(value: "ResearchResultDependency") -> str:
+        payload = value.model_dump(mode="json", exclude={"dependency_identity"})
+        if value.dependency_role == "prerequisite":
+            # Keep pre-v9 dependency identities readable without a schema migration.
+            payload.pop("dependency_role", None)
+        digest = _sha256(_canonical(payload).encode("utf-8"))
+        return digest if value.dependency_role == "prerequisite" else f"{value.dependency_role}:{digest}"
+
+    @model_validator(mode="after")
+    def validate_target(self):
+        expected = {
+            "result": (self.target_result_id is not None and self.manifest_id is None and
+                       self.snapshot_id is None and self.evidence_id is None),
+            "manifest": (self.target_result_id is None and self.manifest_id is not None and
+                         self.snapshot_id is None and self.evidence_id is None),
+            "evidence": (self.target_result_id is None and self.manifest_id is None and
+                         self.snapshot_id is not None and self.evidence_id is not None),
+        }
+        if not expected[self.dependency_kind]:
+            raise ValueError("result dependency target does not match its kind")
+        if self.dependency_kind != "result" and self.dependency_role != "prerequisite":
+            raise ValueError("semantic dependency roles apply only to result dependencies")
+        identity = self._computed_dependency_identity(self)
+        if self.dependency_identity != identity:
+            raise ValueError("result dependency identity does not bind its target")
+        return self
+
+
+ResearchResultEligibility = Literal["valid", "verification_candidate", "verified_finalization"]
+
+
+class ResearchCacheContract(StrictRecord):
+    contract_version: Literal["research-cache-v1"] = "research-cache-v1"
+    workspace_id: str = Field(min_length=1)
+    cache_identity: str = Field(pattern=r"^[0-9a-f]{64}$")
+    configuration_identity: str = Field(pattern=r"^[0-9a-f]{64}$")
+    input_identity: str = Field(pattern=r"^[0-9a-f]{64}$")
+    cache: object
+    created_at_utc: datetime
+    expires_at_utc: datetime | None = None
+    workflow_identity: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    prompt_identity: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    schema_identity: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    source_snapshot_ids: tuple[str, ...] = ()
+    manifest_ids: tuple[str, ...] = ()
+    index_ids: tuple[str, ...] = ()
+    index_bindings: tuple[tuple[str, str, str], ...] = ()
+
+    @staticmethod
+    def _identity_payload(values: dict) -> dict:
+        result = {"contract_version": "research-cache-v1",
+            "configuration_identity": values["configuration_identity"], "input_identity": values["input_identity"]}
+        optional = ("workflow_identity", "prompt_identity", "schema_identity", "source_snapshot_ids", "manifest_ids", "index_ids", "index_bindings")
+        extras = {key: values.get(key) for key in optional
+            if values.get(key) is not None and values.get(key) != () and values.get(key) != []}
+        if extras:
+            result["eligibility"] = extras
+        return result
+
+    @classmethod
+    def build(cls, **values):
+        identity = _sha256(_canonical(cls._identity_payload(values)).encode("utf-8"))
+        return cls.model_validate({**values, "cache_identity": identity})
+
+    @model_validator(mode="after")
+    def validate_cache(self):
+        _check_utc(self.created_at_utc)
+        if self.expires_at_utc is not None:
+            _check_utc(self.expires_at_utc)
+            if self.expires_at_utc <= self.created_at_utc:
+                raise ValueError("cache expiry must follow creation")
+        if any(len(values) != len(set(values)) for values in (self.source_snapshot_ids, self.manifest_ids, self.index_ids,
+                                                               self.index_bindings)):
+            raise ValueError("cache eligibility identities must be unique")
+        if any(len(binding) != 3 for binding in self.index_bindings):
+            raise ValueError("cache index bindings must identify index, snapshot and configuration")
+        expected = _sha256(_canonical(self._identity_payload(self.model_dump(mode="json"))).encode("utf-8"))
+        if self.cache_identity != expected:
+            raise ValueError("cache identity does not bind configuration and inputs")
+        return self
+
+
+def _to_binary_safe(value: object) -> object:
+    if hasattr(value, "model_dump"):
+        value = value.model_dump(mode="python")
+    if isinstance(value, bytes):
+        return {"$research_bytes_v2": base64.b64encode(value).decode("ascii")}
+    if isinstance(value, datetime):
+        return {"$research_datetime_v2": _timestamp(value)}
+    if isinstance(value, dict):
+        pairs = [[str(key), _to_binary_safe(item)] for key, item in sorted(value.items(), key=lambda pair: str(pair[0]))]
+        return {"$research_object_v2": pairs}
+    if isinstance(value, (tuple, list)):
+        return [_to_binary_safe(item) for item in value]
+    return value
+
+
+def binary_safe_dumps(value: object) -> str:
+    """Deterministic JSON encoding for model records that contain arbitrary bytes."""
+    return _canonical({"$research_serialization_v2": _to_binary_safe(value)})
+
+
+def _reject_duplicates(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("persisted JSON contains a duplicate key")
+        result[key] = value
+    return result
+
+
+def _finite_float(raw: str) -> float:
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ValueError("persisted JSON contains a nonfinite number")
+    return value
+
+
+def _from_legacy_binary_safe(value: object) -> object:
+    if isinstance(value, dict):
+        if set(value) == {"$binary_base64"}:
+            encoded = value["$binary_base64"]
+            if not isinstance(encoded, str):
+                raise ValueError("binary marker must contain base64 text")
+            try:
+                raw = base64.b64decode(encoded, validate=True)
+            except (ValueError, TypeError):
+                raise ValueError("persisted binary content is malformed base64") from None
+            if base64.b64encode(raw).decode("ascii") != encoded:
+                raise ValueError("persisted binary content is not canonical base64")
+            return raw
+        return {key: _from_legacy_binary_safe(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_from_legacy_binary_safe(item) for item in value]
+    return value
+
+
+def _from_binary_v2(value: object) -> object:
+    if isinstance(value, dict):
+        if set(value) == {"$research_bytes_v2"}:
+            encoded = value["$research_bytes_v2"]
+            if not isinstance(encoded, str):
+                raise ValueError("persisted binary marker is invalid")
+            raw = base64.b64decode(encoded, validate=True)
+            if base64.b64encode(raw).decode("ascii") != encoded:
+                raise ValueError("persisted binary marker is noncanonical")
+            return raw
+        if set(value) == {"$research_datetime_v2"}:
+            return _parse_timestamp(value["$research_datetime_v2"])
+        if set(value) == {"$research_object_v2"}:
+            pairs = value["$research_object_v2"]
+            if not isinstance(pairs, list):
+                raise ValueError("persisted object marker is malformed")
+            result = {}
+            for pair in pairs:
+                if not isinstance(pair, list) or len(pair) != 2 or not isinstance(pair[0], str) or pair[0] in result:
+                    raise ValueError("persisted object marker contains invalid keys")
+                result[pair[0]] = _from_binary_v2(pair[1])
+            return result
+        raise ValueError("persisted v2 object is missing its explicit object marker")
+    if isinstance(value, list):
+        return [_from_binary_v2(item) for item in value]
+    return value
+
+
+def binary_safe_loads(raw: str) -> object:
+    try:
+        parsed = json.loads(raw, object_pairs_hook=_reject_duplicates, parse_float=_finite_float,
+                            parse_constant=lambda value: (_ for _ in ()).throw(ValueError(
+                                f"persisted JSON contains {value}")))
+    except (json.JSONDecodeError, UnicodeError, TypeError, ValueError) as exc:
+        raise PersistenceValidationError("persisted JSON is malformed") from exc
+    try:
+        if isinstance(parsed, dict) and set(parsed) == {"$research_serialization_v2"}:
+            return _from_binary_v2(parsed["$research_serialization_v2"])
+        # v1 reader retained for databases written before this correction.
+        return _from_legacy_binary_safe(parsed)
+    except (ValueError, TypeError) as exc:
+        raise PersistenceValidationError("persisted binary content is malformed") from exc
+
+
+def deserialize_binary_record(raw: str, model_type):
+    try:
+        return model_type.model_validate(_normalize_for_model(binary_safe_loads(raw), model_type))
+    except (PydanticValidationError, TypeError, ValueError) as exc:
+        raise PersistenceValidationError("persisted contract is malformed") from exc
+
+
+def _revalidate_record(value, model_type):
+    return deserialize_binary_record(binary_safe_dumps(value), model_type)
+
+
+def _normalize_for_model(value: object, model_type):
+    """Apply strict Python tuple/datetime values according to the contract annotations."""
+    if not isinstance(value, dict) or not hasattr(model_type, "model_fields"):
+        return value
+    normalized = dict(value)
+    for name, field in model_type.model_fields.items():
+        if name in normalized:
+            normalized[name] = _normalize_typed_value(normalized[name], field.annotation)
+    return normalized
+
+
+def _normalize_typed_value(value: object, annotation):
+    origin = get_origin(annotation)
+    args = get_args(annotation)
+    if origin is Annotated and args:
+        return _normalize_typed_value(value, args[0])
+    if annotation is datetime and isinstance(value, str):
+        return _parse_timestamp(value)
+    if origin in (types.UnionType, Union):
+        if isinstance(value, dict):
+            for option in args:
+                if isinstance(option, type) and hasattr(option, "model_fields"):
+                    for field_name, model_field in option.model_fields.items():
+                        if get_origin(model_field.annotation) is Literal and value.get(field_name) in get_args(model_field.annotation):
+                            return _normalize_for_model(value, option)
+        for option in args:
+            if option is type(None) and value is None:
+                return None
+            if option is not type(None):
+                try:
+                    return _normalize_typed_value(value, option)
+                except (TypeError, ValueError):
+                    continue
+        return value
+    if origin is tuple and isinstance(value, (tuple, list)):
+        item_type = args[0] if args else object
+        return tuple(_normalize_typed_value(item, item_type) for item in value)
+    if origin is list and isinstance(value, list):
+        item_type = args[0] if args else object
+        return [_normalize_typed_value(item, item_type) for item in value]
+    if origin is dict and isinstance(value, dict):
+        item_type = args[1] if len(args) > 1 else object
+        return {key: _normalize_typed_value(item, item_type) for key, item in value.items()}
+    if isinstance(annotation, type) and hasattr(annotation, "model_fields"):
+        return _normalize_for_model(value, annotation)
+    return value
+
+
+def _manifest_storage_payload(manifest: PreparedEvidenceManifest) -> str:
+    manifest = validate_prepared_manifest(manifest)
+    body = manifest.model_dump(mode="python")
+    refs = []
+    for index, representation in enumerate(body["representations"]):
+        if representation["asset_bytes"] is not None:
+            refs.append({"index": index, "asset_id": representation["asset_id"],
+                "content_sha256": representation["content_sha256"], "media_type": representation["media_type"],
+                "evidence_id": representation["evidence_id"]})
+            representation["asset_bytes"] = None
+    return binary_safe_dumps({"storage_version": "research-manifest-asset-ref-v1",
+                              "manifest": body, "asset_refs": refs})
+
+
+def _request_storage_payload(request: PreparedInferenceRequest, manifest: PreparedEvidenceManifest) -> str:
+    request = PreparedInferenceRequest.model_validate(request.model_dump(mode="python"))
+    manifest = validate_prepared_manifest(manifest)
+    if request.manifest_id != manifest.manifest_id:
+        raise ValueError("request does not reference the supplied manifest")
+    body = request.model_dump(mode="python")
+    aliases = {entry.alias: entry.evidence_id for entry in manifest.aliases}
+    reps = {(rep.evidence_id, rep.modality): rep for rep in manifest.representations}
+    for message in body["messages"]:
+        for part in message["content"]:
+            if part["kind"] == "evidence_image":
+                evidence_id = aliases.get(part["alias"])
+                representation = reps.get((evidence_id, "image"))
+                if representation is None or part["data"] != representation.asset_bytes:
+                    raise ValueError("request image does not match its canonical manifest representation")
+                part["data"] = {"$manifest_asset": representation.asset_id,
+                    "content_sha256": representation.content_sha256, "evidence_id": evidence_id}
+    return binary_safe_dumps({"storage_version": "prepared-inference-manifest-ref-v1",
+                              "request": body})
+
+
+def _accounting_storage_payload(accounting: RequestAccounting) -> str:
+    accounting = RequestAccounting.model_validate(accounting.model_dump(mode="python"))
+    body = accounting.model_dump(mode="python")
+    body["serialized_body"] = {"$payload_identity": accounting.payload_identity}
+    return binary_safe_dumps({"storage_version": "request-accounting-payload-ref-v1",
+                              "accounting": body})
+
+
+class ResearchPersistence:
+    """Research records sharing LocalRepository's SQLite and snapshot asset ownership."""
+
+    def __init__(self, repository: LocalRepository) -> None:
+        self.repository = repository
+        self.database = repository.database
+
+    def save_operation_bundle(self, authorization: ResearchAuthorizationContract,
+                              operation: ResearchOperationContract, manifest: PreparedEvidenceManifest,
+                              initial_state: ResearchOperationState) -> None:
+        authorization = _revalidate_record(authorization, ResearchAuthorizationContract)
+        operation = _revalidate_record(operation, ResearchOperationContract)
+        initial_state = _revalidate_record(initial_state, ResearchOperationState)
+        manifest = validate_prepared_manifest(manifest)
+        if (authorization.workspace_id, operation.workspace_id, initial_state.workspace_id,
+                manifest.scope.workspace_id) != (operation.workspace_id,) * 4:
+            raise OwnershipError("research operation bundle crosses workspace ownership")
+        if (operation.authorization_id != authorization.authorization_id or
+                operation.manifest_id != manifest.manifest_id or
+                initial_state.operation_id != operation.operation_id or
+                (authorization.workspace_id, authorization.paper_ids) !=
+                (manifest.scope.workspace_id, manifest.scope.paper_ids) or
+                initial_state.state != "authorized" or initial_state.request_attempts != 0 or
+                initial_state.reserved_tokens != 0 or initial_state.state_version != 1):
+            raise PersistenceValidationError("operation bundle identities or scope are inconsistent")
+        with self.database.transaction() as connection:
+            self.repository._require_workspace(connection, operation.workspace_id)
+            connection.execute("INSERT INTO research_authorizations VALUES (?,?,?,?,?,?,?,?)", (
+                authorization.workspace_id, authorization.authorization_id, authorization.authorization_identity,
+                authorization.contract_version, binary_safe_dumps(authorization),
+                authorization.consent_receipt_identity, _timestamp(authorization.issued_at_utc),
+                _timestamp(authorization.expires_at_utc)))
+            self._insert_manifest(connection, manifest, operation.created_at_utc)
+            connection.execute("INSERT INTO research_operations VALUES (?,?,?,?,?,?,?,?)", (
+                operation.workspace_id, operation.operation_id, operation.operation_identity,
+                operation.contract_version, operation.authorization_id, operation.manifest_id,
+                binary_safe_dumps(operation), _timestamp(operation.created_at_utc)))
+            connection.execute("INSERT INTO research_operation_state(workspace_id,operation_id,state,request_attempts,reserved_tokens,state_version,updated_at_utc) VALUES (?,?,?,?,?,?,?)", (
+                initial_state.workspace_id, initial_state.operation_id, initial_state.state,
+                initial_state.request_attempts, initial_state.reserved_tokens, initial_state.state_version,
+                _timestamp(initial_state.updated_at_utc)))
+            connection.execute("INSERT INTO research_operation_source_status VALUES (?,?,?,?)", (
+                operation.workspace_id, operation.operation_id, "available", _timestamp(initial_state.updated_at_utc)))
+
+    def save_authorized_operation(self, authorization: ResearchAuthorizationContract,
+                                  operation: ResearchOperationContract,
+                                  initial_state: ResearchOperationState,
+                                  stages: tuple[tuple[ResearchStageContract, ResearchStageState], ...]) -> None:
+        """Persist backend-confirmed authorization and its complete stage set atomically."""
+        authorization = _revalidate_record(authorization, ResearchAuthorizationContract)
+        operation = _revalidate_record(operation, ResearchOperationContract)
+        initial_state = _revalidate_record(initial_state, ResearchOperationState)
+        if (operation.manifest_id is not None or operation.authorization_id != authorization.authorization_id or
+                operation.workspace_id != authorization.workspace_id or
+                (initial_state.workspace_id, initial_state.operation_id, initial_state.state,
+                 initial_state.request_attempts, initial_state.reserved_tokens, initial_state.state_version) !=
+                (operation.workspace_id, operation.operation_id, "authorized", 0, 0, 1)):
+            raise PersistenceValidationError("authorized operation initial contracts are inconsistent")
+        checked = []
+        for stage, state in stages:
+            stage = _revalidate_record(stage, ResearchStageContract)
+            state = _revalidate_record(state, ResearchStageState)
+            if ((stage.workspace_id, stage.operation_id, stage.stage_id, stage.stage_permission) !=
+                    (operation.workspace_id, operation.operation_id, stage.stage_permission.stage,
+                     next((p for p in authorization.stages if p.stage == stage.stage_id), None)) or
+                    (state.workspace_id, state.operation_id, state.stage_id, state.state, state.state_version) !=
+                    (stage.workspace_id, stage.operation_id, stage.stage_id, "pending", 1)):
+                raise PersistenceValidationError("initial stage does not match authorization")
+            checked.append((stage, state))
+        if {stage.stage_id for stage, _ in checked} != {permission.stage for permission in authorization.stages}:
+            raise PersistenceValidationError("persisted stage set differs from authorization")
+        with self.database.transaction() as connection:
+            self.repository._require_workspace(connection, operation.workspace_id)
+            connection.execute("INSERT INTO research_authorizations VALUES (?,?,?,?,?,?,?,?)", (
+                authorization.workspace_id, authorization.authorization_id, authorization.authorization_identity,
+                authorization.contract_version, binary_safe_dumps(authorization), authorization.consent_receipt_identity,
+                _timestamp(authorization.issued_at_utc), _timestamp(authorization.expires_at_utc)))
+            connection.execute("INSERT INTO research_operations VALUES (?,?,?,?,?,?,?,?)", (
+                operation.workspace_id, operation.operation_id, operation.operation_identity,
+                operation.contract_version, operation.authorization_id, None, binary_safe_dumps(operation),
+                _timestamp(operation.created_at_utc)))
+            connection.execute("INSERT INTO research_operation_state(workspace_id,operation_id,state,request_attempts,reserved_tokens,state_version,updated_at_utc) VALUES (?,?,?,?,?,?,?)", (
+                initial_state.workspace_id, initial_state.operation_id, initial_state.state,
+                initial_state.request_attempts, initial_state.reserved_tokens, initial_state.state_version,
+                _timestamp(initial_state.updated_at_utc)))
+            connection.execute("INSERT INTO research_operation_source_status VALUES (?,?,?,?)", (
+                operation.workspace_id, operation.operation_id, "available", _timestamp(initial_state.updated_at_utc)))
+            for stage, state in checked:
+                connection.execute("INSERT INTO research_stages VALUES (?,?,?,?,?,?,?,?,?,?)", (
+                    stage.workspace_id, stage.operation_id, stage.stage_id, stage.stage_identity,
+                    stage.contract_version, stage.configuration_identity, stage.capability_profile_identity,
+                    stage.accounting_policy_identity, binary_safe_dumps(stage), _timestamp(stage.created_at_utc)))
+                connection.execute("INSERT INTO research_stage_state VALUES (?,?,?,?,?,?)", (
+                    state.workspace_id, state.operation_id, state.stage_id, state.state,
+                    state.state_version, _timestamp(state.updated_at_utc)))
+
+    def checkpoint_dispatch_start(self, *, manifest: PreparedEvidenceManifest, request: PreparedInferenceRequest,
+                                  payload: PreparedOutboundPayload, accounting: RequestAccounting,
+                                  attempt: ResearchAttemptContract, provider_id: str, now_utc: datetime,
+                                  current_utc: Callable[[], datetime] | None = None,
+                                  expected_operation_version: int, expected_stage_version: int,
+                                  max_attempts: int, max_reserved_tokens: int,
+                                  provider_window_seconds: float, provider_max_requests: int,
+                                  provider_max_tokens: int) -> tuple[int, int]:
+        """Atomically bind exact prepared bytes and reserve a single durable dispatch attempt."""
+        manifest = validate_prepared_manifest(manifest)
+        request = _revalidate_record(request, PreparedInferenceRequest)
+        payload = _revalidate_record(payload, PreparedOutboundPayload)
+        accounting = _revalidate_record(accounting, RequestAccounting)
+        attempt = _revalidate_record(attempt, ResearchAttemptContract)
+        _check_utc(now_utc)
+        if (attempt.started_at_utc != now_utc or attempt.estimated_reserved_tokens != accounting.total_token_reservation or
+                (attempt.request_identity, attempt.payload_identity, attempt.accounting_identity) !=
+                (request.request_identity, payload.payload_identity, accounting_identity(accounting)) or
+                request.manifest_id != manifest.manifest_id or accounting.capacity_exceeded):
+            raise PersistenceValidationError("dispatch checkpoint identities or reservation disagree")
+        from scholarlens.core.research_scheduler import validate_authoritative_manifest, validate_authoritative_request
+        manifest = validate_authoritative_manifest(self.repository, manifest)
+        request = validate_authoritative_request(manifest, request)
+        request_json = _request_storage_payload(request, manifest)
+        accounting_json = _accounting_storage_payload(accounting)
+        with self.database.transaction() as connection:
+            now_utc = _check_utc(current_utc()) if current_utc is not None else _check_utc(now_utc)
+            row = connection.execute("SELECT s.state,s.request_attempts,s.reserved_tokens,s.state_version,s.cancellation_requested,s.revocation_requested,a.authorization_json,a.expires_at_utc "
+                "FROM research_operation_state s JOIN research_operations o USING(workspace_id,operation_id) "
+                "JOIN research_authorizations a ON a.workspace_id=o.workspace_id AND a.authorization_id=o.authorization_id "
+                "WHERE s.workspace_id=? AND s.operation_id=?",
+                (attempt.workspace_id, attempt.operation_id)).fetchone()
+            stage_row = connection.execute("SELECT s.state,s.state_version,c.stage_json FROM research_stage_state s "
+                "JOIN research_stages c USING(workspace_id,operation_id,stage_id) WHERE s.workspace_id=? AND s.operation_id=? AND s.stage_id=?",
+                (attempt.workspace_id, attempt.operation_id, attempt.stage_id)).fetchone()
+            if row is None or stage_row is None:
+                raise NotFoundError("dispatch operation or stage was not found")
+            authorization = deserialize_binary_record(row["authorization_json"], ResearchAuthorizationContract)
+            if (max_attempts, max_reserved_tokens) != (authorization.max_request_attempts,
+                    authorization.max_reserved_tokens):
+                raise PersistenceValidationError("caller budget ceiling differs from persisted authorization")
+            if (row["state"] != "authorized" or row["cancellation_requested"] or row["revocation_requested"] or
+                    row["state_version"] != expected_operation_version or _timestamp(now_utc) >= row["expires_at_utc"] or
+                    stage_row["state"] != "pending" or stage_row["state_version"] != expected_stage_version or
+                    attempt.attempt_number != row["request_attempts"] + 1 or
+                    row["request_attempts"] >= authorization.max_request_attempts or
+                    accounting.total_token_reservation > authorization.max_reserved_tokens - row["reserved_tokens"]):
+                raise PersistenceValidationError("durable operation or stage is not eligible for dispatch")
+            permission = next((item for item in authorization.stages if item.stage == attempt.stage_id), None)
+            stage_contract = deserialize_binary_record(stage_row["stage_json"], ResearchStageContract)
+            if permission is None or stage_contract.stage_permission != permission:
+                raise PersistenceValidationError("stage permission differs from durable authorization")
+            if (stage_contract.configuration_identity, stage_contract.capability_profile_identity,
+                    stage_contract.accounting_policy_identity) != (
+                    permission.model_configuration_identity, permission.capability_profile_identity,
+                    permission.accounting_policy_identity):
+                raise PersistenceValidationError("durable stage configuration binding is inconsistent")
+            self.repository._require_workspace(connection, manifest.scope.workspace_id)
+            if (manifest.scope.workspace_id, manifest.scope.paper_ids) != (authorization.workspace_id, authorization.paper_ids):
+                raise PersistenceValidationError("stage manifest is outside durable authorization scope")
+            evidence_ids, representation_ids, caption_ids = manifest_permissions(manifest, request.selected_aliases)
+            if (not set(evidence_ids).issubset(authorization.permitted_evidence_ids) or
+                    not set(representation_ids).issubset(authorization.permitted_representations) or
+                    not set(caption_ids).issubset(authorization.permitted_caption_relationships)):
+                raise PersistenceValidationError("stage request exceeds durable evidence permissions")
+            if permission.initial_request_identity is not None and (request.request_identity, payload.payload_identity) != (
+                    permission.initial_request_identity, permission.initial_payload_identity):
+                raise PersistenceValidationError("prepared request differs from durable consent")
+            self._insert_manifest(connection, manifest, now_utc)
+            existing_payload = connection.execute("SELECT payload_version,payload_body FROM research_payload_blobs WHERE workspace_id=? AND payload_identity=?",
+                (manifest.scope.workspace_id, payload.payload_identity)).fetchone()
+            if existing_payload is None:
+                connection.execute("INSERT INTO research_payload_blobs VALUES (?,?,?,?,?)", (
+                    manifest.scope.workspace_id, payload.payload_identity, payload.payload_version, payload.body, _timestamp(now_utc)))
+            elif existing_payload["payload_version"] != payload.payload_version or bytes(existing_payload["payload_body"]) != payload.body:
+                raise ResearchPersistenceConflict("payload identity conflicts with stored bytes")
+            prepared = connection.execute("SELECT request_identity,payload_identity,accounting_identity,manifest_id FROM research_prepared_requests WHERE workspace_id=? AND operation_id=? AND stage_id=?",
+                (attempt.workspace_id, attempt.operation_id, attempt.stage_id)).fetchone()
+            if prepared is None:
+                connection.execute("INSERT INTO research_prepared_requests VALUES (?,?,?,?,?,?,?,?,?,?)", (
+                    attempt.workspace_id, attempt.operation_id, attempt.stage_id, manifest.manifest_id,
+                    request.request_identity, payload.payload_identity, accounting_identity(accounting),
+                    request_json, accounting_json, _timestamp(now_utc)))
+            elif (prepared["request_identity"], prepared["payload_identity"], prepared["accounting_identity"], prepared["manifest_id"]) != (
+                    request.request_identity, payload.payload_identity, accounting_identity(accounting), manifest.manifest_id):
+                raise ResearchPersistenceConflict("stage already has different immutable prepared inputs")
+            connection.execute("INSERT INTO research_attempts(workspace_id,attempt_id,operation_id,stage_id,attempt_number,request_identity,payload_identity,accounting_identity,estimated_reserved_tokens,started_at_utc,contract_version) VALUES (?,?,?,?,?,?,?,?,?,?,?)", (
+                attempt.workspace_id, attempt.attempt_id, attempt.operation_id, attempt.stage_id, attempt.attempt_number,
+                attempt.request_identity, attempt.payload_identity, attempt.accounting_identity,
+                attempt.estimated_reserved_tokens, _timestamp(now_utc), attempt.contract_version))
+            cursor = connection.execute("UPDATE research_operation_state SET state='in_flight',request_attempts=request_attempts+1,reserved_tokens=reserved_tokens+?,state_version=state_version+1,updated_at_utc=? WHERE workspace_id=? AND operation_id=? AND state_version=? AND state='authorized' AND cancellation_requested=0 AND revocation_requested=0",
+                (attempt.estimated_reserved_tokens, _timestamp(now_utc), attempt.workspace_id, attempt.operation_id, expected_operation_version))
+            stage_cursor = connection.execute("UPDATE research_stage_state SET state='in_flight',state_version=state_version+1,updated_at_utc=? WHERE workspace_id=? AND operation_id=? AND stage_id=? AND state='pending' AND state_version=?",
+                (_timestamp(now_utc), attempt.workspace_id, attempt.operation_id, attempt.stage_id, expected_stage_version))
+            if cursor.rowcount != 1 or stage_cursor.rowcount != 1:
+                raise PersistenceValidationError("dispatch checkpoint lost a guarded state transition")
+            quota = connection.execute("SELECT count(*) AS n,coalesce(sum(reserved_tokens),0) AS tokens FROM research_provider_quota_events WHERE provider_id=? AND dispatched_at_utc>?",
+                (provider_id, _timestamp(now_utc - timedelta(seconds=provider_window_seconds)))).fetchone()
+            # Count the new attempt along with events already committed in this window.
+            if quota["n"] >= provider_max_requests or quota["tokens"] + attempt.estimated_reserved_tokens > provider_max_tokens:
+                raise PersistenceValidationError("durable provider window quota is exhausted")
+            connection.execute("INSERT INTO research_provider_window_events VALUES (?,?,?,?,?)", (
+                attempt.workspace_id, provider_id, attempt.attempt_id, _timestamp(now_utc), attempt.estimated_reserved_tokens))
+            event_identity = _sha256(f"{provider_id}:{attempt.attempt_id}".encode("utf-8"))
+            connection.execute("INSERT INTO research_provider_quota_events VALUES (?,?,?,?,?)", (
+                event_identity, provider_id, f"{attempt.workspace_id}:{attempt.attempt_id}",
+                _timestamp(now_utc), attempt.estimated_reserved_tokens))
+        return expected_operation_version + 1, expected_stage_version + 1
+
+    def checkpoint_dispatch_completion(self, *, outcome: ResearchAttemptOutcome, response: ResearchInferenceResponse | None,
+                                       operation_id: str, stage_id: str, expected_operation_version: int,
+                                       expected_stage_version: int, operation_state: str,
+                                       now_utc: datetime, provider_id: str | None = None,
+                                       cooldown_until_utc: datetime | None = None) -> tuple[int, int, int]:
+        outcome = _revalidate_record(outcome, ResearchAttemptOutcome)
+        if response is not None:
+            response = _revalidate_record(response, ResearchInferenceResponse)
+        _check_utc(now_utc)
+        with self.database.transaction() as connection:
+            attempt = connection.execute("SELECT operation_id,stage_id,estimated_reserved_tokens FROM research_attempts WHERE workspace_id=? AND attempt_id=?",
+                (outcome.workspace_id, outcome.attempt_id)).fetchone()
+            if attempt is None or (attempt["operation_id"], attempt["stage_id"]) != (operation_id, stage_id):
+                raise PersistenceValidationError("completion outcome attempt binding mismatch")
+            if outcome.outcome == "succeeded" and response is None:
+                raise PersistenceValidationError("successful durable attempt requires exact response")
+            state_row = connection.execute("SELECT state,reserved_tokens,state_version,cancellation_requested,revocation_requested "
+                "FROM research_operation_state WHERE workspace_id=? AND operation_id=?",
+                (outcome.workspace_id, operation_id)).fetchone()
+            if state_row is None or state_row["state_version"] != expected_operation_version or state_row["state"] not in (
+                    "in_flight", "cancel_requested", "revocation_requested"):
+                raise PersistenceValidationError("completion checkpoint lost its durable operation version")
+            if response is not None:
+                request_row = connection.execute("SELECT request_identity FROM research_attempts WHERE workspace_id=? AND attempt_id=?",
+                    (outcome.workspace_id, outcome.attempt_id)).fetchone()
+                if request_row is None or response.request_identity != request_row["request_identity"]:
+                    raise PersistenceValidationError("response does not bind durable request")
+                response_json = binary_safe_dumps(response)
+                connection.execute("INSERT INTO research_attempt_responses VALUES (?,?,?,?,?)", (
+                    outcome.workspace_id, outcome.attempt_id, response_json,
+                    _sha256(response_json.encode("utf-8")), _timestamp(now_utc)))
+            usage = outcome.provider_usage
+            usage_complete = usage is not None and all(value is not None for value in (
+                usage.prompt_tokens, usage.completion_tokens, usage.total_tokens))
+            usage_total = usage.total_tokens if usage_complete else None
+            current_balance = int(state_row["reserved_tokens"])
+            estimate = int(attempt["estimated_reserved_tokens"])
+            if outcome.outcome == "succeeded" and usage_total is not None:
+                committed_balance = max(0, current_balance - estimate + usage_total)
+            elif usage_total is not None and usage_total > estimate:
+                committed_balance = current_balance + usage_total - estimate
+            else:
+                committed_balance = current_balance
+            connection.execute("INSERT INTO research_attempt_outcomes(workspace_id,attempt_id,outcome,provider_usage_json,transport_metadata_json,failure_category,completed_at_utc,contract_version) VALUES (?,?,?,?,?,?,?,?)", (
+                outcome.workspace_id, outcome.attempt_id, outcome.outcome,
+                None if outcome.provider_usage is None else binary_safe_dumps(outcome.provider_usage),
+                None if outcome.transport is None else binary_safe_dumps(outcome.transport), outcome.failure_category,
+                _timestamp(outcome.completed_at_utc), outcome.contract_version))
+            cursor = connection.execute("UPDATE research_operation_state SET state=CASE WHEN cancellation_requested=1 THEN 'cancelled' WHEN revocation_requested=1 THEN 'revoked' ELSE ? END,reserved_tokens=?,state_version=state_version+1,updated_at_utc=? WHERE workspace_id=? AND operation_id=? AND state_version=? AND state IN ('in_flight','cancel_requested','revocation_requested')",
+                (operation_state, committed_balance, _timestamp(now_utc), outcome.workspace_id, operation_id, expected_operation_version))
+            target_stage = ("completed" if outcome.outcome == "succeeded" else "pending" if outcome.outcome == "rate_limited"
+                            else "outcome_unknown" if outcome.outcome == "outcome_unknown" else "failed")
+            stage_cursor = connection.execute("UPDATE research_stage_state SET state=?,state_version=state_version+1,updated_at_utc=? WHERE workspace_id=? AND operation_id=? AND stage_id=? AND state='in_flight' AND state_version=?",
+                (target_stage, _timestamp(now_utc), outcome.workspace_id, operation_id, stage_id, expected_stage_version))
+            if cursor.rowcount != 1 or stage_cursor.rowcount != 1:
+                raise PersistenceValidationError("completion checkpoint lost a guarded state transition")
+            if provider_id is not None and cooldown_until_utc is not None:
+                _check_utc(cooldown_until_utc)
+                connection.execute("INSERT INTO research_provider_cooldowns VALUES (?,?,?) ON CONFLICT(provider_id) DO UPDATE SET cooldown_until_utc=CASE WHEN excluded.cooldown_until_utc>research_provider_cooldowns.cooldown_until_utc THEN excluded.cooldown_until_utc ELSE research_provider_cooldowns.cooldown_until_utc END,updated_at_utc=excluded.updated_at_utc",
+                    (provider_id, _timestamp(cooldown_until_utc), _timestamp(now_utc)))
+        return expected_operation_version + 1, expected_stage_version + 1, committed_balance
+
+    def abort_unattempted_dispatch(self, *, workspace_id: str, operation_id: str, stage_id: str,
+                                   attempt_id: str, expected_operation_version: int,
+                                   expected_stage_version: int, now_utc: datetime,
+                                   terminal_state: Literal["authorized", "cancelled", "revoked", "expired"]) -> tuple[int, int]:
+        """Release a committed reservation only when transport initiation was never permitted."""
+        _check_utc(now_utc)
+        with self.database.transaction() as connection:
+            attempt = connection.execute("SELECT estimated_reserved_tokens,attempt_number FROM research_attempts WHERE workspace_id=? AND attempt_id=? AND operation_id=? AND stage_id=?",
+                (workspace_id, attempt_id, operation_id, stage_id)).fetchone()
+            if attempt is None or connection.execute("SELECT 1 FROM research_attempt_outcomes WHERE workspace_id=? AND attempt_id=?",
+                    (workspace_id, attempt_id)).fetchone() is not None:
+                raise PersistenceValidationError("only a definitively unattempted reservation may be refunded")
+            cursor = connection.execute("UPDATE research_operation_state SET state=?,request_attempts=request_attempts-1,reserved_tokens=reserved_tokens-?,state_version=state_version+1,updated_at_utc=? WHERE workspace_id=? AND operation_id=? AND state_version=? AND state IN ('in_flight','cancel_requested','revocation_requested') AND request_attempts=? AND reserved_tokens>=?",
+                (terminal_state, attempt["estimated_reserved_tokens"], _timestamp(now_utc), workspace_id, operation_id,
+                 expected_operation_version, attempt["attempt_number"], attempt["estimated_reserved_tokens"]))
+            stage_cursor = connection.execute("UPDATE research_stage_state SET state='pending',state_version=state_version+1,updated_at_utc=? WHERE workspace_id=? AND operation_id=? AND stage_id=? AND state='in_flight' AND state_version=?",
+                (_timestamp(now_utc), workspace_id, operation_id, stage_id, expected_stage_version))
+            if cursor.rowcount != 1 or stage_cursor.rowcount != 1:
+                raise PersistenceValidationError("unattempted reservation refund lost its guarded transition")
+            connection.execute("DELETE FROM research_provider_window_events WHERE workspace_id=? AND attempt_id=?", (workspace_id, attempt_id))
+            connection.execute("DELETE FROM research_provider_quota_events WHERE attempt_identity=?", (f"{workspace_id}:{attempt_id}",))
+            connection.execute("DELETE FROM research_attempts WHERE workspace_id=? AND attempt_id=?", (workspace_id, attempt_id))
+        return expected_operation_version + 1, expected_stage_version + 1
+
+    def load_attempt_response(self, workspace_id: str, attempt_id: str) -> ResearchInferenceResponse:
+        with self.database.connection() as connection:
+            row = connection.execute("SELECT r.response_json,r.response_sha256,a.request_identity,b.request_identity AS bound_request_identity,p.request_identity AS prepared_request_identity,o.outcome "
+                "FROM research_attempt_responses r JOIN research_attempts a USING(workspace_id,attempt_id) "
+                "JOIN research_attempt_request_bindings b USING(workspace_id,attempt_id) "
+                "JOIN research_prepared_requests p ON p.workspace_id=b.workspace_id AND p.operation_id=b.operation_id AND p.stage_id=b.stage_id "
+                "LEFT JOIN research_attempt_outcomes o USING(workspace_id,attempt_id) WHERE r.workspace_id=? AND r.attempt_id=?",
+                (workspace_id, attempt_id)).fetchone()
+        if row is None:
+            raise NotFoundError("attempt response checkpoint was not found")
+        if _sha256(row["response_json"].encode("utf-8")) != row["response_sha256"]:
+            raise PersistenceValidationError("attempt response digest mismatch")
+        response = deserialize_binary_record(row["response_json"], ResearchInferenceResponse)
+        if (row["outcome"] != "succeeded" or
+                (row["request_identity"], row["bound_request_identity"], row["prepared_request_identity"]) !=
+                (response.request_identity,) * 3):
+            raise PersistenceValidationError("response checkpoint does not bind a successful exact attempt request")
+        return response
+
+    def request_operation_stop(self, workspace_id: str, operation_id: str, *, kind: Literal["cancel", "revoke"],
+                               expected_state_version: int, now_utc: datetime) -> int:
+        _check_utc(now_utc)
+        column = "cancellation_requested" if kind == "cancel" else "revocation_requested"
+        target = "cancelled" if kind == "cancel" else "revoked"
+        active_target = "cancel_requested" if kind == "cancel" else "revocation_requested"
+        with self.database.transaction() as connection:
+            cursor = connection.execute(f"UPDATE research_operation_state SET {column}=1,state=CASE WHEN state='authorized' THEN ? WHEN state='in_flight' THEN ? ELSE state END,state_version=state_version+1,updated_at_utc=? WHERE workspace_id=? AND operation_id=? AND state_version=? AND state IN ('authorized','in_flight','cancel_requested','revocation_requested','expired','outcome_unknown','failed','completed')",
+                (target, active_target, _timestamp(now_utc), workspace_id, operation_id, expected_state_version))
+            if cursor.rowcount != 1:
+                raise PersistenceValidationError("operation stop request lost its guarded state transition")
+        return expected_state_version + 1
+
+    def mark_operation_expired(self, workspace_id: str, operation_id: str, *, expected_state_version: int,
+                               now_utc: datetime) -> int:
+        _check_utc(now_utc)
+        with self.database.transaction() as connection:
+            cursor = connection.execute("UPDATE research_operation_state SET state='expired',state_version=state_version+1,updated_at_utc=? WHERE workspace_id=? AND operation_id=? AND state_version=? AND state='authorized' AND EXISTS (SELECT 1 FROM research_operations o JOIN research_authorizations a USING(workspace_id,authorization_id) WHERE o.workspace_id=? AND o.operation_id=? AND a.expires_at_utc<=?)",
+                (_timestamp(now_utc), workspace_id, operation_id, expected_state_version,
+                 workspace_id, operation_id, _timestamp(now_utc)))
+            if cursor.rowcount != 1:
+                current = connection.execute("SELECT state,state_version FROM research_operation_state WHERE workspace_id=? AND operation_id=?",
+                    (workspace_id, operation_id)).fetchone()
+                if current is None or current["state"] != "expired":
+                    raise PersistenceValidationError("expiry transition failed its durable guard")
+                return int(current["state_version"])
+        return expected_state_version + 1
+
+    def claim_executor(self, owner_id: str, *, now_utc: datetime) -> None:
+        """Claim one local execution owner; a live process is never mistaken for abandoned work."""
+        _check_utc(now_utc)
+        with self.database.transaction() as connection:
+            row = connection.execute("SELECT owner_id,process_id FROM research_executor_lease WHERE singleton=1").fetchone()
+            same_live_owner = bool(row is not None and row["owner_id"] == owner_id and
+                                   int(row["process_id"]) == os.getpid())
+            if not same_live_owner:
+                if row is not None and _process_is_alive(int(row["process_id"])):
+                    raise ResearchPersistenceConflict("another live local scheduler owns this repository")
+                connection.execute("INSERT INTO research_executor_lease VALUES (1,?,?,?) ON CONFLICT(singleton) DO UPDATE SET owner_id=excluded.owner_id,process_id=excluded.process_id,claimed_at_utc=excluded.claimed_at_utc",
+                    (owner_id, os.getpid(), _timestamp(now_utc)))
+            if same_live_owner:
+                # An idempotent claim by the live owner must never reclassify
+                # its own active attempt as abandoned.
+                return
+            interrupted = connection.execute("SELECT a.workspace_id,a.attempt_id,a.operation_id,a.stage_id,o.request_attempts,o.reserved_tokens,o.state_version,o.cancellation_requested,o.revocation_requested "
+                "FROM research_attempts a LEFT JOIN research_attempt_outcomes x USING(workspace_id,attempt_id) "
+                "JOIN research_operation_state o USING(workspace_id,operation_id) "
+                "WHERE x.attempt_id IS NULL AND o.state IN ('in_flight','cancel_requested','revocation_requested')").fetchall()
+            for item in interrupted:
+                connection.execute("INSERT INTO research_attempt_outcomes(workspace_id,attempt_id,outcome,failure_category,completed_at_utc,contract_version) VALUES (?,?,?,?,?,?)",
+                    (item["workspace_id"], item["attempt_id"], "outcome_unknown", "process_interrupted", _timestamp(now_utc), "research-attempt-outcome-v1"))
+                connection.execute("UPDATE research_stage_state SET state='outcome_unknown',state_version=state_version+1,updated_at_utc=? WHERE workspace_id=? AND operation_id=? AND stage_id=? AND state='in_flight'",
+                    (_timestamp(now_utc), item["workspace_id"], item["operation_id"], item["stage_id"]))
+                state = "cancelled" if item["cancellation_requested"] else "revoked" if item["revocation_requested"] else "outcome_unknown"
+                connection.execute("UPDATE research_operation_state SET state=?,state_version=state_version+1,updated_at_utc=? WHERE workspace_id=? AND operation_id=? AND state_version=?",
+                    (state, _timestamp(now_utc), item["workspace_id"], item["operation_id"], item["state_version"]))
+            expired = connection.execute("SELECT s.workspace_id,s.operation_id,s.state_version,a.expires_at_utc FROM research_operation_state s "
+                "JOIN research_operations o USING(workspace_id,operation_id) JOIN research_authorizations a USING(workspace_id,authorization_id) "
+                "WHERE s.state='authorized' AND a.expires_at_utc<=?", (_timestamp(now_utc),)).fetchall()
+            for item in expired:
+                connection.execute("UPDATE research_operation_state SET state='expired',state_version=state_version+1,updated_at_utc=? WHERE workspace_id=? AND operation_id=? AND state_version=?",
+                    (_timestamp(now_utc), item["workspace_id"], item["operation_id"], item["state_version"]))
+
+    def release_executor(self, owner_id: str) -> None:
+        with self.database.transaction() as connection:
+            connection.execute("DELETE FROM research_executor_lease WHERE singleton=1 AND owner_id=?", (owner_id,))
+
+    def list_operation_ids(self, workspace_id: str) -> tuple[str, ...]:
+        with self.database.connection() as connection:
+            rows = connection.execute("SELECT operation_id FROM research_operations WHERE workspace_id=? ORDER BY created_at_utc,operation_id",
+                (workspace_id,)).fetchall()
+        return tuple(row["operation_id"] for row in rows)
+
+    def list_operation_attempts(self, workspace_id: str, operation_id: str) -> tuple[tuple[ResearchAttemptContract, ResearchAttemptOutcome | None], ...]:
+        with self.database.connection() as connection:
+            rows = connection.execute("SELECT a.attempt_id,x.attempt_id AS outcome_id FROM research_attempts a "
+                "LEFT JOIN research_attempt_outcomes x USING(workspace_id,attempt_id) WHERE a.workspace_id=? AND a.operation_id=? ORDER BY a.attempt_number",
+                (workspace_id, operation_id)).fetchall()
+        values = []
+        for row in rows:
+            # Recovery preserves historical attempt bindings when source assets
+            # have since disappeared; live dispatch checks availability.
+            attempt = self.load_attempt(workspace_id, row["attempt_id"], validate_sources=False)
+            outcome = None if row["outcome_id"] is None else self.load_attempt_outcome(workspace_id, row["attempt_id"])
+            values.append((attempt, outcome))
+        return tuple(values)
+
+    def list_provider_events(self, provider_id: str) -> tuple[tuple[datetime, int, str], ...]:
+        with self.database.connection() as connection:
+            rows = connection.execute("SELECT dispatched_at_utc,reserved_tokens,attempt_identity FROM research_provider_quota_events WHERE provider_id=? ORDER BY dispatched_at_utc,event_identity",
+                (provider_id,)).fetchall()
+        return tuple((_parse_timestamp(row["dispatched_at_utc"]), int(row["reserved_tokens"]), row["attempt_identity"]) for row in rows)
+
+    def save_provider_cooldown(self, provider_id: str, cooldown_until_utc: datetime, *, now_utc: datetime) -> None:
+        _check_utc(cooldown_until_utc); _check_utc(now_utc)
+        with self.database.transaction() as connection:
+            connection.execute("INSERT INTO research_provider_cooldowns VALUES (?,?,?) ON CONFLICT(provider_id) DO UPDATE SET cooldown_until_utc=CASE WHEN excluded.cooldown_until_utc>research_provider_cooldowns.cooldown_until_utc THEN excluded.cooldown_until_utc ELSE research_provider_cooldowns.cooldown_until_utc END,updated_at_utc=excluded.updated_at_utc",
+                (provider_id, _timestamp(cooldown_until_utc), _timestamp(now_utc)))
+
+    def load_provider_cooldowns(self) -> dict[str, datetime]:
+        with self.database.connection() as connection:
+            rows = connection.execute("SELECT provider_id,cooldown_until_utc FROM research_provider_cooldowns").fetchall()
+        return {row["provider_id"]: _parse_timestamp(row["cooldown_until_utc"]) for row in rows}
+
+    def set_operation_source_status(self, workspace_id: str, operation_id: str, status: Literal["available", "missing", "invalidated"], *, now_utc: datetime) -> None:
+        _check_utc(now_utc)
+        with self.database.transaction() as connection:
+            cursor = connection.execute("UPDATE research_operation_source_status SET source_status=?,checked_at_utc=? WHERE workspace_id=? AND operation_id=?",
+                (status, _timestamp(now_utc), workspace_id, operation_id))
+            if cursor.rowcount != 1:
+                raise NotFoundError("operation source status was not found")
+
+    def operation_source_status(self, workspace_id: str, operation_id: str) -> str:
+        with self.database.connection() as connection:
+            row = connection.execute("SELECT source_status FROM research_operation_source_status WHERE workspace_id=? AND operation_id=?",
+                (workspace_id, operation_id)).fetchone()
+        return "missing" if row is None else str(row["source_status"])
+
+    def latest_successful_response(self, workspace_id: str, operation_id: str, stage_id: str) -> ResearchInferenceResponse:
+        with self.database.connection() as connection:
+            row = connection.execute("SELECT a.attempt_id FROM research_attempts a JOIN research_attempt_outcomes o USING(workspace_id,attempt_id) "
+                "WHERE a.workspace_id=? AND a.operation_id=? AND a.stage_id=? AND o.outcome='succeeded' ORDER BY a.attempt_number DESC LIMIT 1",
+                (workspace_id, operation_id, stage_id)).fetchone()
+        if row is None:
+            raise NotFoundError("completed stage has no successful attempt")
+        return self.load_attempt_response(workspace_id, row["attempt_id"])
+
+    def list_stage_ids(self, workspace_id: str, operation_id: str) -> tuple[str, ...]:
+        with self.database.connection() as connection:
+            rows = connection.execute("SELECT stage_id FROM research_stages WHERE workspace_id=? AND operation_id=? ORDER BY stage_id",
+                (workspace_id, operation_id)).fetchall()
+        return tuple(row["stage_id"] for row in rows)
+
+    def load_prepared_manifest_for_stage(self, workspace_id: str, operation_id: str, stage_id: str) -> PreparedEvidenceManifest:
+        with self.database.connection() as connection:
+            row = connection.execute("SELECT manifest_id FROM research_prepared_requests WHERE workspace_id=? AND operation_id=? AND stage_id=?",
+                (workspace_id, operation_id, stage_id)).fetchone()
+        if row is None:
+            raise NotFoundError("stage has no persisted prepared request")
+        return self.load_manifest(workspace_id, row["manifest_id"])
+
+    def _insert_manifest(self, connection: sqlite3.Connection, manifest: PreparedEvidenceManifest,
+                         created_at_utc: datetime) -> None:
+        payload = _manifest_storage_payload(manifest)
+        existing = connection.execute("SELECT manifest_json,content_sha256,manifest_version FROM research_manifests "
+            "WHERE workspace_id=? AND manifest_id=?", (manifest.scope.workspace_id, manifest.manifest_id)).fetchone()
+        if existing is not None:
+            # Reuse is permitted only after revalidating the immutable payload and
+            # its relational canonical-source bindings through the public load path.
+            stored = self.load_manifest(manifest.scope.workspace_id, manifest.manifest_id)
+            if (existing["manifest_version"] != manifest.manifest_version or
+                    existing["content_sha256"] != _sha256(existing["manifest_json"].encode("utf-8")) or
+                    stored.model_dump(mode="python") != manifest.model_dump(mode="python")):
+                raise ResearchPersistenceConflict("manifest identity conflicts with immutable stored content")
+            return
+        connection.execute("INSERT INTO research_manifests VALUES (?,?,?,?,?,?)", (
+            manifest.scope.workspace_id, manifest.manifest_id, manifest.manifest_version,
+            _sha256(payload.encode("utf-8")), payload, _timestamp(created_at_utc)))
+        for ordinal, binding in enumerate(manifest.candidate_bindings):
+            candidate = binding.candidate
+            connection.execute("INSERT INTO research_manifest_bindings VALUES (?,?,?,?,?)", (
+                manifest.scope.workspace_id, manifest.manifest_id, ordinal,
+                candidate.snapshot_id, candidate.evidence_id))
+
+    def save_manifest(self, manifest: PreparedEvidenceManifest, *, created_at_utc: datetime) -> None:
+        manifest = validate_prepared_manifest(manifest)
+        _check_utc(created_at_utc)
+        with self.database.transaction() as connection:
+            self.repository._require_workspace(connection, manifest.scope.workspace_id)
+            self._insert_manifest(connection, manifest, created_at_utc)
+
+    def load_manifest(self, workspace_id: str, manifest_id: str) -> PreparedEvidenceManifest:
+        with self.database.connection() as connection:
+            row = connection.execute("SELECT * FROM research_manifests WHERE workspace_id=? AND manifest_id=?",
+                (workspace_id, manifest_id)).fetchone()
+            stored_bindings = connection.execute(
+                "SELECT snapshot_id,evidence_id FROM research_manifest_bindings "
+                "WHERE workspace_id=? AND manifest_id=? ORDER BY ordinal",
+                (workspace_id, manifest_id)).fetchall()
+        if row is None:
+            raise NotFoundError("research manifest not found in this workspace")
+        raw = row["manifest_json"]
+        if _sha256(raw.encode("utf-8")) != row["content_sha256"]:
+            raise PersistenceValidationError("persisted manifest digest mismatch")
+        envelope = binary_safe_loads(raw)
+        if not isinstance(envelope, dict) or set(envelope) != {"storage_version", "manifest", "asset_refs"} or envelope["storage_version"] != "research-manifest-asset-ref-v1":
+            raise PersistenceValidationError("persisted manifest envelope is invalid")
+        body = envelope["manifest"]
+        restored_assets: dict[int, bytes] = {}
+        candidates = {item["candidate"]["evidence_id"]: item["candidate"]["snapshot_id"]
+                      for item in body["candidate_bindings"]}
+        for ref in envelope["asset_refs"]:
+            index = ref["index"]
+            representation = body["representations"][index]
+            if (representation["asset_id"], representation["content_sha256"], representation["media_type"],
+                    representation["evidence_id"]) != (ref["asset_id"], ref["content_sha256"],
+                    ref["media_type"], ref["evidence_id"]):
+                raise PersistenceValidationError("persisted manifest asset reference mismatch")
+            snapshot_id = candidates.get(ref["evidence_id"])
+            reference = AssetReference(asset_id=ref["asset_id"], content_sha256=ref["content_sha256"],
+                                       media_type=ref["media_type"])
+            path = self.repository.resolve_snapshot_asset(workspace_id, snapshot_id, reference)
+            relative_path = path.relative_to(self.repository.assets.root).as_posix()
+            restored_assets[index] = self.repository.assets.read_verified(relative_path,
+                                                                           ref["content_sha256"])
+        for index, content in restored_assets.items():
+            body["representations"][index]["asset_bytes"] = content
+        manifest = PreparedEvidenceManifest.model_validate(_normalize_for_model(body, PreparedEvidenceManifest))
+        if manifest.manifest_id != manifest_id or manifest.scope.workspace_id != workspace_id:
+            raise PersistenceValidationError("persisted manifest identity or ownership mismatch")
+        expected_bindings = tuple((item.candidate.snapshot_id, item.candidate.evidence_id)
+                                  for item in manifest.candidate_bindings)
+        if tuple((item["snapshot_id"], item["evidence_id"]) for item in stored_bindings) != expected_bindings:
+            raise PersistenceValidationError("persisted relational source bindings disagree with manifest")
+        return validate_prepared_manifest(manifest)
+
+    def save_stage(self, stage: ResearchStageContract, initial_state: ResearchStageState) -> None:
+        stage = _revalidate_record(stage, ResearchStageContract)
+        initial_state = _revalidate_record(initial_state, ResearchStageState)
+        if (stage.workspace_id, stage.operation_id, stage.stage_id) != (
+                initial_state.workspace_id, initial_state.operation_id, initial_state.stage_id) or (
+                initial_state.state, initial_state.state_version) != ("pending", 1):
+            raise PersistenceValidationError("stage state does not bind its stage contract")
+        with self.database.transaction() as connection:
+            row = connection.execute("SELECT o.operation_json,o.operation_identity,o.authorization_id,a.authorization_json,"
+                "a.authorization_identity,a.contract_version AS authorization_version,a.consent_receipt_identity,"
+                "a.issued_at_utc,a.expires_at_utc "
+                "FROM research_operations o JOIN research_authorizations a USING(workspace_id,authorization_id) "
+                "WHERE o.workspace_id=? AND o.operation_id=?", (stage.workspace_id, stage.operation_id)).fetchone()
+            if row is None:
+                raise NotFoundError("stage operation was not found")
+            operation = deserialize_binary_record(row["operation_json"], ResearchOperationContract)
+            authorization = deserialize_binary_record(row["authorization_json"], ResearchAuthorizationContract)
+            if (operation.operation_identity != row["operation_identity"] or
+                    operation.authorization_id != row["authorization_id"] or
+                    authorization.authorization_id != row["authorization_id"] or
+                    (authorization.authorization_identity, authorization.contract_version,
+                     authorization.consent_receipt_identity, _timestamp(authorization.issued_at_utc),
+                     _timestamp(authorization.expires_at_utc)) != (row["authorization_identity"],
+                     row["authorization_version"], row["consent_receipt_identity"],
+                     row["issued_at_utc"], row["expires_at_utc"]) or
+                    authorization.workspace_id != stage.workspace_id or
+                    stage.stage_permission.stage != stage.stage_id or
+                    stage.stage_permission not in authorization.stages):
+                raise PersistenceValidationError("stage permission is not present in its operation authorization")
+            connection.execute("INSERT INTO research_stages VALUES (?,?,?,?,?,?,?,?,?,?)", (
+                stage.workspace_id, stage.operation_id, stage.stage_id, stage.stage_identity,
+                stage.contract_version, stage.configuration_identity, stage.capability_profile_identity,
+                stage.accounting_policy_identity, binary_safe_dumps(stage), _timestamp(stage.created_at_utc)))
+            connection.execute("INSERT INTO research_stage_state VALUES (?,?,?,?,?,?)", (
+                initial_state.workspace_id, initial_state.operation_id, initial_state.stage_id,
+                initial_state.state, initial_state.state_version, _timestamp(initial_state.updated_at_utc)))
+
+    def save_attempt(self, attempt: ResearchAttemptContract) -> None:
+        attempt = _revalidate_record(attempt, ResearchAttemptContract)
+        with self.database.transaction() as connection:
+            prepared = connection.execute("SELECT request_identity,payload_identity,accounting_identity FROM research_prepared_requests "
+                "WHERE workspace_id=? AND operation_id=? AND stage_id=?",
+                (attempt.workspace_id, attempt.operation_id, attempt.stage_id)).fetchone()
+            if prepared is None or (prepared["request_identity"], prepared["payload_identity"],
+                    prepared["accounting_identity"]) != (attempt.request_identity, attempt.payload_identity,
+                    attempt.accounting_identity):
+                raise PersistenceValidationError("attempt identities do not match the persisted prepared request")
+            connection.execute("INSERT INTO research_attempts(workspace_id,attempt_id,operation_id,stage_id,attempt_number,"
+                "request_identity,payload_identity,accounting_identity,estimated_reserved_tokens,started_at_utc,contract_version) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?)", (
+                attempt.workspace_id, attempt.attempt_id, attempt.operation_id, attempt.stage_id,
+                attempt.attempt_number, attempt.request_identity, attempt.payload_identity,
+                attempt.accounting_identity, attempt.estimated_reserved_tokens, _timestamp(attempt.started_at_utc),
+                attempt.contract_version))
+
+    def save_attempt_outcome(self, outcome: ResearchAttemptOutcome) -> None:
+        outcome = _revalidate_record(outcome, ResearchAttemptOutcome)
+        usage = None if outcome.provider_usage is None else binary_safe_dumps(outcome.provider_usage)
+        transport = None if outcome.transport is None else binary_safe_dumps(outcome.transport)
+        with self.database.transaction() as connection:
+            connection.execute("INSERT INTO research_attempt_outcomes(workspace_id,attempt_id,outcome,provider_usage_json,"
+                "transport_metadata_json,failure_category,completed_at_utc,contract_version) VALUES (?,?,?,?,?,?,?,?)", (
+                outcome.workspace_id, outcome.attempt_id, outcome.outcome, usage, transport,
+                outcome.failure_category, _timestamp(outcome.completed_at_utc), outcome.contract_version))
+
+    def save_result_bundle(self, result: ResearchResultContract,
+                           dependencies: tuple[ResearchResultDependency, ...] = (), *,
+                           provenance: ResearchResultProvenance) -> None:
+        result = _revalidate_record(result, ResearchResultContract)
+        provenance = _revalidate_record(provenance, ResearchResultProvenance)
+        dependencies = tuple(ResearchResultDependency.model_validate(item.model_dump(mode="python"))
+                            for item in dependencies)
+        if any((item.workspace_id, item.result_id) != (result.workspace_id, result.result_id)
+               for item in dependencies):
+            raise OwnershipError("result dependency belongs to a different workspace or result")
+        if (provenance.workspace_id, provenance.result_id, provenance.operation_id, provenance.stage_id) != (
+                result.workspace_id, result.result_id, result.operation_id, result.stage_id):
+            raise PersistenceValidationError("result provenance does not bind its result")
+        if provenance.kind == "local" and result.transport_outcome != "not_dispatched":
+            raise PersistenceValidationError("local result provenance cannot claim a provider outcome")
+        payload = binary_safe_dumps(result.result)
+        with self.database.transaction() as connection:
+            seen_dependency_numbers = set()
+            for dependency in dependencies:
+                if dependency.dependency_number in seen_dependency_numbers:
+                    raise PersistenceValidationError("result dependencies contain duplicate ordering numbers")
+                seen_dependency_numbers.add(dependency.dependency_number)
+                if dependency.dependency_kind == "result":
+                    target_id = dependency.target_result_id
+                    target_row = connection.execute("SELECT 1 FROM research_results WHERE workspace_id=? AND result_id=?",
+                        (result.workspace_id, target_id)).fetchone()
+                    if target_row is None:
+                        raise PersistenceValidationError("required result dependency does not exist in this workspace")
+                    target_result, _ = self.load_result(result.workspace_id, target_id)
+                    base_valid = (target_result.transport_outcome in {"succeeded", "not_dispatched"} and
+                                  target_result.application_validation == "valid")
+                    if dependency.dependency_role == "candidate_input":
+                        role_valid = (target_result.transport_outcome == "succeeded" and
+                            target_result.semantic_verification in {"unverified", "pending", "not_requested"})
+                    elif dependency.dependency_role == "required_premise":
+                        role_valid = (target_result.transport_outcome == "succeeded" and
+                            target_result.semantic_verification == "supported")
+                    else:
+                        role_valid = target_result.semantic_verification in {"supported", "not_requested"}
+                    if not base_valid or not role_valid:
+                        raise PersistenceValidationError("required result dependency is incomplete or ineligible")
+                    if dependency.dependency_role == "candidate_input":
+                        self.validate_prerequisite_results(result.workspace_id, (target_id,),
+                            eligibility="verification_candidate")
+                    elif dependency.dependency_role == "required_premise":
+                        self.validate_prerequisite_results(result.workspace_id, (target_id,),
+                            eligibility="verified_finalization")
+                    cycle = connection.execute("WITH RECURSIVE reaches(result_id) AS (SELECT ? UNION "
+                        "SELECT d.target_result_id FROM research_result_dependencies d JOIN reaches r ON d.result_id=r.result_id "
+                        "WHERE d.workspace_id=? AND d.dependency_kind='result') SELECT 1 FROM reaches WHERE result_id=? LIMIT 1",
+                        (target_id, result.workspace_id, result.result_id)).fetchone()
+                    if cycle is not None:
+                        raise PersistenceValidationError("result dependency would create a circular relationship")
+                elif dependency.dependency_kind == "manifest":
+                    target_manifest = self.load_manifest(result.workspace_id, dependency.manifest_id)
+                    from scholarlens.core.research_scheduler import validate_authoritative_manifest
+                    validate_authoritative_manifest(self.repository, target_manifest)
+                else:
+                    try:
+                        extraction = self.repository.completed_snapshot(result.workspace_id, dependency.snapshot_id)
+                    except Exception:
+                        raise PersistenceValidationError("required evidence dependency source is unavailable") from None
+                    evidence_ids = {item.evidence_id for item in extraction.collection.evidence}
+                    if dependency.evidence_id not in evidence_ids:
+                        raise PersistenceValidationError("required evidence dependency is absent from its snapshot")
+                    with self.database.connection() as source_connection:
+                        assets = source_connection.execute("SELECT asset_id FROM evidence_assets WHERE workspace_id=? AND snapshot_id=? AND evidence_id=?",
+                            (result.workspace_id, dependency.snapshot_id, dependency.evidence_id)).fetchall()
+                    for asset in assets:
+                        try:
+                            self.repository.get_asset(result.workspace_id, asset["asset_id"])
+                        except Exception:
+                            raise PersistenceValidationError("required evidence dependency asset is unavailable") from None
+            if provenance.kind == "inference_attempt":
+                attempt = connection.execute("SELECT a.operation_id,a.stage_id,p.manifest_id,o.outcome "
+                    "FROM research_attempts a JOIN research_prepared_requests p ON p.workspace_id=a.workspace_id "
+                    "AND p.operation_id=a.operation_id AND p.stage_id=a.stage_id "
+                    "LEFT JOIN research_attempt_outcomes o USING(workspace_id,attempt_id) "
+                    "WHERE a.workspace_id=? AND a.attempt_id=?", (result.workspace_id, provenance.attempt_id)).fetchone()
+                if attempt is None or (attempt["operation_id"], attempt["stage_id"], attempt["manifest_id"]) != (
+                        result.operation_id, result.stage_id, result.manifest_id):
+                    raise PersistenceValidationError("result inference attempt does not match its operation stage")
+                expected_transport = {"succeeded": "succeeded", "provider_rejected": "rejected",
+                    "rate_limited": "rejected", "response_unusable": "unknown", "outcome_unknown": "unknown"}.get(attempt["outcome"])
+                if expected_transport is None or result.transport_outcome != expected_transport:
+                    raise PersistenceValidationError("result transport outcome differs from its persisted attempt")
+                if result.transport_outcome == "not_dispatched":
+                    raise PersistenceValidationError("inference-attempt result cannot claim a local transport outcome")
+            connection.execute("INSERT INTO research_result_provenance VALUES (?,?,?,?,?,?,?,?,?)", (
+                provenance.workspace_id, provenance.result_id, provenance.contract_version,
+                provenance.operation_id, provenance.stage_id, provenance.kind, provenance.attempt_id,
+                provenance.provenance_identity, binary_safe_dumps(provenance)))
+            connection.execute("INSERT INTO research_results VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", (
+                result.workspace_id, result.result_id, result.operation_id, result.stage_id,
+                result.manifest_id, result.contract_version, result.transport_outcome,
+                result.application_validation, result.semantic_verification, _sha256(payload.encode("utf-8")),
+                payload, _timestamp(result.created_at_utc)))
+            for dependency in dependencies:
+                connection.execute("INSERT INTO research_result_dependencies VALUES (?,?,?,?,?,?,?,?,?)", (
+                    dependency.workspace_id, dependency.result_id, dependency.dependency_number,
+                    dependency.dependency_kind, dependency.target_result_id, dependency.manifest_id,
+                    dependency.snapshot_id, dependency.evidence_id, dependency.dependency_identity))
+
+    def validate_prerequisite_results(self, workspace_id: str, result_ids: tuple[str, ...], *,
+                                     eligibility: ResearchResultEligibility = "valid") -> tuple[ResearchResultContract, ...]:
+        """Load and validate persisted prerequisite results and their transitive dependencies."""
+        allowed_eligibility = {"valid", "verification_candidate", "verified_finalization"}
+        if not isinstance(eligibility, str) or eligibility not in allowed_eligibility:
+            raise PersistenceValidationError("unknown prerequisite eligibility mode")
+        if len(result_ids) != len(set(result_ids)):
+            raise PersistenceValidationError("prerequisite result identities must be unique")
+        visited: set[tuple[str, str]] = set()
+        visiting: set[str] = set()
+        loaded: dict[tuple[str, str], ResearchResultContract] = {}
+
+        def visit(result_id: str, requirement: str) -> ResearchResultContract:
+            if result_id in visiting:
+                raise PersistenceValidationError("persisted result dependencies contain a cycle")
+            key = (result_id, requirement)
+            if key in visited:
+                return loaded[key]
+            visiting.add(result_id)
+            result, provenance = self.load_result(workspace_id, result_id)
+            historical = requirement == "historical_prerequisite"
+            allowed_transport = {"succeeded", "not_dispatched"} if historical else {"succeeded"}
+            if result.transport_outcome not in allowed_transport or result.application_validation != "valid":
+                raise PersistenceValidationError("prerequisite result is not transport-successful and application-valid")
+            if requirement == "verification_candidate":
+                if result.semantic_verification not in {"unverified", "pending", "not_requested"}:
+                    raise PersistenceValidationError("verification candidate is not an unverified result")
+            elif requirement in {"verified_finalization", "supported_premise"} and result.semantic_verification != "supported":
+                raise PersistenceValidationError("verified finalization requires supported prerequisite findings")
+            elif historical and result.semantic_verification not in {"supported", "not_requested"}:
+                raise PersistenceValidationError("historical prerequisite is unsupported or incomplete")
+            operation = self.load_operation_contract(workspace_id, result.operation_id)
+            authorization = self.load_authorization(workspace_id, operation.authorization_id)
+            stage, stage_state = self.load_stage(workspace_id, result.operation_id, result.stage_id)
+            if stage.stage_permission not in authorization.stages or stage_state.state != "completed":
+                raise PersistenceValidationError("prerequisite result has no completed authorized stage")
+            if result.transport_outcome == "succeeded":
+                manifest = self.load_manifest(workspace_id, result.manifest_id)
+                from scholarlens.core.research_scheduler import (manifest_permissions,
+                    validate_authoritative_manifest)
+                validate_authoritative_manifest(self.repository, manifest)
+                if not set(manifest.scope.paper_ids).issubset(authorization.paper_ids):
+                    raise PersistenceValidationError("prerequisite manifest is outside persisted authorization scope")
+                request, payload, accounting = self.load_prepared_request(workspace_id,
+                    result.operation_id, result.stage_id, manifest)
+                evidence_ids, representation_ids, caption_ids = manifest_permissions(manifest, request.selected_aliases)
+                if (not set(evidence_ids).issubset(authorization.permitted_evidence_ids) or
+                        not set(representation_ids).issubset(authorization.permitted_representations) or
+                        not set(caption_ids).issubset(authorization.permitted_caption_relationships)):
+                    raise PersistenceValidationError("prerequisite manifest exceeds persisted evidence authorization")
+                if provenance.kind == "inference_attempt":
+                    attempt = self.load_attempt(workspace_id, provenance.attempt_id)
+                    outcome = self.load_attempt_outcome(workspace_id, provenance.attempt_id)
+                    if (attempt.operation_id, attempt.stage_id, outcome.outcome) != (
+                            result.operation_id, result.stage_id, "succeeded"):
+                        raise PersistenceValidationError("prerequisite result attempt binding is invalid")
+                    if (attempt.request_identity, attempt.payload_identity, attempt.accounting_identity) != (
+                            request.request_identity, payload.payload_identity, accounting_identity(accounting)):
+                        raise PersistenceValidationError("prerequisite result identities differ from its exact prepared attempt")
+                    response = self.load_attempt_response(workspace_id, provenance.attempt_id)
+                    if response.request_identity != attempt.request_identity:
+                        raise PersistenceValidationError("prerequisite response does not match its attempt")
+            with self.database.connection() as connection:
+                rows = connection.execute("SELECT * FROM research_result_dependencies WHERE workspace_id=? AND result_id=? ORDER BY dependency_number",
+                    (workspace_id, result_id)).fetchall()
+            for row in rows:
+                stored_identity = row["dependency_identity"]
+                dependency_role = next((role for role in ("candidate_input", "required_premise")
+                    if stored_identity.startswith(role + ":")), "prerequisite")
+                dependency = ResearchResultDependency(workspace_id=row["workspace_id"], result_id=row["result_id"],
+                    dependency_number=row["dependency_number"], dependency_kind=row["dependency_kind"],
+                    dependency_role=dependency_role,
+                    target_result_id=row["target_result_id"], manifest_id=row["manifest_id"],
+                    snapshot_id=row["snapshot_id"], evidence_id=row["evidence_id"],
+                    dependency_identity=stored_identity)
+                if dependency.dependency_kind == "result":
+                    requirement = {"candidate_input": "verification_candidate",
+                        "required_premise": "supported_premise",
+                        "prerequisite": "historical_prerequisite"}[dependency.dependency_role]
+                    visit(dependency.target_result_id, requirement)
+                elif dependency.dependency_kind == "manifest":
+                    dependency_manifest = self.load_manifest(workspace_id, dependency.manifest_id)
+                    from scholarlens.core.research_scheduler import validate_authoritative_manifest
+                    validate_authoritative_manifest(self.repository, dependency_manifest)
+                else:
+                    extraction = self.repository.completed_snapshot(workspace_id, dependency.snapshot_id)
+                    if dependency.evidence_id not in {item.evidence_id for item in extraction.collection.evidence}:
+                        raise PersistenceValidationError("prerequisite evidence identity is unavailable")
+                    with self.database.connection() as source_connection:
+                        assets = source_connection.execute("SELECT asset_id FROM evidence_assets WHERE workspace_id=? AND snapshot_id=? AND evidence_id=?",
+                            (workspace_id, dependency.snapshot_id, dependency.evidence_id)).fetchall()
+                    for asset in assets:
+                        self.repository.get_asset(workspace_id, asset["asset_id"])
+            visiting.remove(result_id)
+            visited.add(key)
+            loaded[key] = result
+            return result
+
+        return tuple(visit(result_id, eligibility) for result_id in result_ids)
+
+    def eligible_reusable_result(self, workspace_id: str, result_id: str, *,
+                                 eligibility: ResearchResultEligibility = "valid") -> ResearchResultContract:
+        """Validate a historical result before a future workflow considers reuse."""
+        return self.validate_prerequisite_results(workspace_id, (result_id,), eligibility=eligibility)[0]
+
+    def save_cache(self, cache: ResearchCacheContract) -> None:
+        cache = _revalidate_record(cache, ResearchCacheContract)
+        with self.database.transaction() as connection:
+            self.repository._require_workspace(connection, cache.workspace_id)
+            connection.execute("INSERT INTO research_cache_entries VALUES (?,?,?,?,?,?,?,?)", (
+                cache.workspace_id, cache.cache_identity, cache.contract_version,
+                cache.configuration_identity, cache.input_identity, binary_safe_dumps(cache),
+                _timestamp(cache.created_at_utc),
+                None if cache.expires_at_utc is None else _timestamp(cache.expires_at_utc)))
+
+    def load_cache(self, workspace_id: str, cache_identity: str) -> ResearchCacheContract:
+        with self.database.connection() as connection:
+            row = connection.execute("SELECT * FROM research_cache_entries "
+                "WHERE workspace_id=? AND cache_identity=?", (workspace_id, cache_identity)).fetchone()
+        if row is None:
+            raise NotFoundError("research cache entry was not found")
+        cache = deserialize_binary_record(row["cache_json"], ResearchCacheContract)
+        if (cache.workspace_id, cache.cache_identity, cache.contract_version,
+                cache.configuration_identity, cache.input_identity,
+                _timestamp(cache.created_at_utc), None if cache.expires_at_utc is None else _timestamp(cache.expires_at_utc)) != (
+                workspace_id, cache_identity, row["contract_version"], row["configuration_identity"],
+                row["input_identity"], row["created_at_utc"], row["expires_at_utc"]):
+            raise PersistenceValidationError("persisted cache contract disagrees with relational identity metadata")
+        return cache
+
+    def eligible_cache(self, workspace_id: str, *, configuration_identity: str, input_identity: str,
+                       workflow_identity: str, prompt_identity: str, schema_identity: str,
+                       source_snapshot_ids: tuple[str, ...], manifest_ids: tuple[str, ...],
+                       index_ids: tuple[str, ...], now_utc: datetime,
+                       index_bindings: tuple[tuple[str, str, str], ...] = ()) -> ResearchCacheContract | None:
+        """Return a cache only when all request and current source identities still match."""
+        _check_utc(now_utc)
+        identity_values = {"workspace_id": workspace_id, "configuration_identity": configuration_identity,
+            "input_identity": input_identity, "workflow_identity": workflow_identity,
+            "prompt_identity": prompt_identity, "schema_identity": schema_identity,
+            "source_snapshot_ids": source_snapshot_ids, "manifest_ids": manifest_ids, "index_ids": index_ids,
+            "index_bindings": index_bindings,
+            "cache": None, "created_at_utc": now_utc}
+        identity = ResearchCacheContract.build(**identity_values).cache_identity
+        try:
+            cache = self.load_cache(workspace_id, identity)
+        except NotFoundError:
+            return None
+        if cache.expires_at_utc is not None and now_utc >= cache.expires_at_utc:
+            self.invalidate_cache(workspace_id, identity)
+            return None
+        try:
+            for snapshot_id in cache.source_snapshot_ids:
+                extraction = self.repository.completed_snapshot(workspace_id, snapshot_id)
+                document = self.repository.get_document(workspace_id, extraction.snapshot.document_id)
+                if document.pdf_sha256 != extraction.snapshot.pdf_sha256:
+                    raise PersistenceValidationError("cache source fingerprint changed")
+            from scholarlens.core.research_scheduler import validate_authoritative_manifest
+            for manifest_id in cache.manifest_ids:
+                validate_authoritative_manifest(self.repository, self.load_manifest(workspace_id, manifest_id))
+            with self.database.connection() as connection:
+                for index_id in cache.index_ids:
+                    row = connection.execute("SELECT state FROM retrieval_indexes WHERE workspace_id=? AND index_id=?",
+                        (workspace_id, index_id)).fetchone()
+                    if row is None or row["state"] != "ready":
+                        raise PersistenceValidationError("cache retrieval index is unavailable or invalidated")
+                for index_id, snapshot_id, config_id in cache.index_bindings:
+                    row = connection.execute("SELECT snapshot_id,config_id,state FROM retrieval_indexes WHERE workspace_id=? AND index_id=?",
+                        (workspace_id, index_id)).fetchone()
+                    if row is None or (row["snapshot_id"], row["config_id"], row["state"]) != (snapshot_id, config_id, "ready"):
+                        raise PersistenceValidationError("cache retrieval index configuration or source changed")
+        except Exception:
+            self.invalidate_cache(workspace_id, identity)
+            return None
+        return cache
+
+    def invalidate_cache(self, workspace_id: str, cache_identity: str) -> None:
+        with self.database.transaction() as connection:
+            connection.execute("DELETE FROM research_cache_entries WHERE workspace_id=? AND cache_identity=?",
+                (workspace_id, cache_identity))
+
+    def load_operation_contract(self, workspace_id: str, operation_id: str) -> ResearchOperationContract:
+        with self.database.connection() as connection:
+            row = connection.execute("SELECT * FROM research_operations "
+                "WHERE workspace_id=? AND operation_id=?", (workspace_id, operation_id)).fetchone()
+        if row is None:
+            raise NotFoundError("research operation was not found")
+        operation = deserialize_binary_record(row["operation_json"], ResearchOperationContract)
+        if (operation.workspace_id, operation.operation_id, operation.operation_identity,
+                operation.contract_version, operation.authorization_id, operation.manifest_id,
+                _timestamp(operation.created_at_utc)) != (workspace_id, operation_id,
+                row["operation_identity"], row["contract_version"], row["authorization_id"],
+                row["manifest_id"], row["created_at_utc"]):
+            raise PersistenceValidationError("persisted operation contract disagrees with relational identity metadata")
+        return operation
+
+    def load_authorization(self, workspace_id: str, authorization_id: str) -> ResearchAuthorizationContract:
+        with self.database.connection() as connection:
+            row = connection.execute("SELECT * FROM research_authorizations WHERE workspace_id=? AND authorization_id=?",
+                (workspace_id, authorization_id)).fetchone()
+        if row is None:
+            raise NotFoundError("research authorization was not found")
+        authorization = deserialize_binary_record(row["authorization_json"], ResearchAuthorizationContract)
+        if (authorization.workspace_id, authorization.authorization_id, authorization.authorization_identity,
+                authorization.contract_version, authorization.consent_receipt_identity,
+                _timestamp(authorization.issued_at_utc), _timestamp(authorization.expires_at_utc)) != (
+                workspace_id, authorization_id, row["authorization_identity"], row["contract_version"],
+                row["consent_receipt_identity"], row["issued_at_utc"], row["expires_at_utc"]):
+            raise PersistenceValidationError("persisted authorization disagrees with relational identity metadata")
+        return authorization
+
+    def load_stage(self, workspace_id: str, operation_id: str, stage_id: str) -> tuple[ResearchStageContract, ResearchStageState]:
+        with self.database.connection() as connection:
+            row = connection.execute("SELECT s.*,o.authorization_id,o.operation_json,o.operation_identity,"
+                "o.manifest_id AS operation_manifest_id,o.created_at_utc AS operation_created_at_utc,"
+                "a.authorization_json,a.authorization_identity,"
+                "a.contract_version AS authorization_version,a.consent_receipt_identity,a.issued_at_utc,a.expires_at_utc,"
+                "ss.state,ss.state_version,ss.updated_at_utc "
+                "FROM research_stages s JOIN research_operations o USING(workspace_id,operation_id) "
+                "JOIN research_authorizations a USING(workspace_id,authorization_id) "
+                "JOIN research_stage_state ss USING(workspace_id,operation_id,stage_id) "
+                "WHERE s.workspace_id=? AND s.operation_id=? AND s.stage_id=?",
+                (workspace_id, operation_id, stage_id)).fetchone()
+        if row is None:
+            raise NotFoundError("research stage was not found")
+        stage = deserialize_binary_record(row["stage_json"], ResearchStageContract)
+        operation = deserialize_binary_record(row["operation_json"], ResearchOperationContract)
+        authorization = deserialize_binary_record(row["authorization_json"], ResearchAuthorizationContract)
+        state = ResearchStageState(workspace_id=workspace_id, operation_id=operation_id,
+            stage_id=stage_id, state=row["state"], state_version=row["state_version"],
+            updated_at_utc=_parse_timestamp(row["updated_at_utc"]))
+        if (stage.workspace_id, stage.operation_id, stage.stage_id, stage.stage_identity,
+                stage.contract_version, stage.configuration_identity, stage.capability_profile_identity,
+                stage.accounting_policy_identity, _timestamp(stage.created_at_utc)) != (
+                workspace_id, operation_id, stage_id, row["stage_identity"], row["contract_version"],
+                row["configuration_identity"], row["capability_profile_identity"],
+                row["accounting_policy_identity"], row["created_at_utc"]):
+            raise PersistenceValidationError("persisted stage contract disagrees with relational metadata")
+        if (authorization.authorization_identity, authorization.contract_version,
+                authorization.consent_receipt_identity, _timestamp(authorization.issued_at_utc),
+                _timestamp(authorization.expires_at_utc)) != (row["authorization_identity"],
+                row["authorization_version"], row["consent_receipt_identity"],
+                row["issued_at_utc"], row["expires_at_utc"]):
+            raise PersistenceValidationError("stage authorization contract disagrees with relational metadata")
+        if stage.stage_permission not in authorization.stages or stage.stage_permission.stage != stage_id:
+            raise PersistenceValidationError("persisted stage permission is absent from its authorization")
+        if (operation.workspace_id, operation.operation_id, operation.operation_identity,
+                operation.authorization_id, operation.manifest_id, _timestamp(operation.created_at_utc)) != (
+                workspace_id, operation_id, row["operation_identity"], row["authorization_id"],
+                row["operation_manifest_id"], row["operation_created_at_utc"]):
+            raise PersistenceValidationError("stage operation contract disagrees with relational metadata")
+        return stage, state
+
+    def load_attempt(self, workspace_id: str, attempt_id: str, *, validate_sources: bool = True) -> ResearchAttemptContract:
+        with self.database.connection() as connection:
+            row = connection.execute("SELECT a.*,b.operation_id AS bound_operation_id,b.stage_id AS bound_stage_id,"
+                "b.request_identity AS bound_request_identity,b.payload_identity AS bound_payload_identity,"
+                "b.accounting_identity AS bound_accounting_identity,p.request_identity AS prepared_request_identity,"
+                "p.payload_identity AS prepared_payload_identity,p.accounting_identity AS prepared_accounting_identity "
+                ",p.manifest_id AS prepared_manifest_id "
+                "FROM research_attempts a JOIN research_attempt_request_bindings b USING(workspace_id,attempt_id) "
+                "JOIN research_prepared_requests p ON p.workspace_id=b.workspace_id AND p.operation_id=b.operation_id "
+                "AND p.stage_id=b.stage_id WHERE a.workspace_id=? AND a.attempt_id=?",
+                (workspace_id, attempt_id)).fetchone()
+        if row is None:
+            raise NotFoundError("research inference attempt was not found")
+        attempt = ResearchAttemptContract(workspace_id=workspace_id, attempt_id=attempt_id,
+            operation_id=row["operation_id"], stage_id=row["stage_id"], attempt_number=row["attempt_number"],
+            request_identity=row["request_identity"], payload_identity=row["payload_identity"],
+            accounting_identity=row["accounting_identity"], estimated_reserved_tokens=row["estimated_reserved_tokens"],
+            started_at_utc=_parse_timestamp(row["started_at_utc"]))
+        if row["contract_version"] != attempt.contract_version:
+            raise PersistenceValidationError("attempt contract version disagrees with relational metadata")
+        if ((row["bound_operation_id"], row["bound_stage_id"], row["bound_request_identity"],
+             row["bound_payload_identity"], row["bound_accounting_identity"]) !=
+            (attempt.operation_id, attempt.stage_id, attempt.request_identity, attempt.payload_identity,
+             attempt.accounting_identity) or
+            (row["prepared_request_identity"], row["prepared_payload_identity"], row["prepared_accounting_identity"]) !=
+            (attempt.request_identity, attempt.payload_identity, attempt.accounting_identity)):
+            raise PersistenceValidationError("attempt binding disagrees with its prepared request")
+        if validate_sources:
+            manifest = self.load_manifest(workspace_id, row["prepared_manifest_id"])
+            request, payload, accounting = self.load_prepared_request(workspace_id, attempt.operation_id,
+                attempt.stage_id, manifest)
+            if (request.request_identity, payload.payload_identity, accounting_identity(accounting)) != (
+                    attempt.request_identity, attempt.payload_identity, attempt.accounting_identity):
+                raise PersistenceValidationError("attempt identities disagree with revalidated prepared payload")
+        return attempt
+
+    def load_attempt_outcome(self, workspace_id: str, attempt_id: str) -> ResearchAttemptOutcome:
+        with self.database.connection() as connection:
+            row = connection.execute("SELECT * FROM research_attempt_outcomes WHERE workspace_id=? AND attempt_id=?",
+                (workspace_id, attempt_id)).fetchone()
+        if row is None:
+            raise NotFoundError("research attempt outcome was not found")
+        usage = None if row["provider_usage_json"] is None else deserialize_binary_record(
+            row["provider_usage_json"], InferenceUsage)
+        transport = None if row["transport_metadata_json"] is None else deserialize_binary_record(
+            row["transport_metadata_json"], InferenceTransportMetadata)
+        outcome = ResearchAttemptOutcome(workspace_id=workspace_id, attempt_id=attempt_id,
+            outcome=row["outcome"], provider_usage=usage, transport=transport,
+            failure_category=row["failure_category"], completed_at_utc=_parse_timestamp(row["completed_at_utc"]))
+        if row["contract_version"] != outcome.contract_version:
+            raise PersistenceValidationError("attempt outcome version disagrees with relational metadata")
+        return outcome
+
+    def load_result(self, workspace_id: str, result_id: str) -> tuple[ResearchResultContract, ResearchResultProvenance]:
+        with self.database.connection() as connection:
+            row = connection.execute("SELECT r.*,p.contract_version AS provenance_version,p.provenance_json,"
+                "p.provenance_identity,p.provenance_kind,p.attempt_id "
+                "FROM research_results r JOIN research_result_provenance p USING(workspace_id,result_id) "
+                "WHERE r.workspace_id=? AND r.result_id=?", (workspace_id, result_id)).fetchone()
+        if row is None:
+            raise NotFoundError("research result was not found")
+        payload = row["result_json"]
+        if _sha256(payload.encode("utf-8")) != row["result_sha256"]:
+            raise PersistenceValidationError("persisted result digest mismatch")
+        result_value = binary_safe_loads(payload)
+        result = ResearchResultContract(workspace_id=workspace_id, result_id=result_id,
+            operation_id=row["operation_id"], stage_id=row["stage_id"], manifest_id=row["manifest_id"],
+            transport_outcome=row["transport_outcome"], application_validation=row["application_validation"],
+            semantic_verification=row["semantic_verification"], result=result_value,
+            created_at_utc=_parse_timestamp(row["created_at_utc"]))
+        if row["contract_version"] != result.contract_version:
+            raise PersistenceValidationError("persisted result version disagrees with its contract")
+        provenance = deserialize_binary_record(row["provenance_json"], ResearchResultProvenance)
+        if (provenance.workspace_id, provenance.result_id, provenance.operation_id, provenance.stage_id,
+                provenance.kind, provenance.attempt_id, provenance.provenance_identity,
+                provenance.contract_version) != (
+                workspace_id, result_id, row["operation_id"], row["stage_id"], row["provenance_kind"],
+                row["attempt_id"], row["provenance_identity"], row["provenance_version"]):
+            raise PersistenceValidationError("persisted result provenance disagrees with relational metadata")
+        return result, provenance
+
+    def load_operation_state(self, workspace_id: str, operation_id: str) -> ResearchOperationState:
+        with self.database.connection() as connection:
+            row = connection.execute("SELECT * FROM research_operation_state "
+                "WHERE workspace_id=? AND operation_id=?", (workspace_id, operation_id)).fetchone()
+        if row is None:
+            raise NotFoundError("research operation state was not found")
+        state = ResearchOperationState(workspace_id=row["workspace_id"], operation_id=row["operation_id"],
+            state=row["state"], request_attempts=row["request_attempts"],
+            reserved_tokens=row["reserved_tokens"], state_version=row["state_version"],
+            updated_at_utc=_parse_timestamp(row["updated_at_utc"]),
+            cancellation_requested=bool(row["cancellation_requested"]),
+            revocation_requested=bool(row["revocation_requested"]))
+        if state.workspace_id != workspace_id or state.operation_id != operation_id:
+            raise PersistenceValidationError("persisted operation state ownership mismatch")
+        return state
+
+    def save_prepared_request(self, *, operation_id: str, stage_id: str,
+                              manifest: PreparedEvidenceManifest, request: PreparedInferenceRequest,
+                              payload: PreparedOutboundPayload, accounting: RequestAccounting,
+                              created_at_utc: datetime) -> None:
+        manifest = validate_prepared_manifest(manifest)
+        request = PreparedInferenceRequest.model_validate(request.model_dump(mode="python"))
+        payload = PreparedOutboundPayload.model_validate(payload.model_dump(mode="python"))
+        accounting = RequestAccounting.model_validate(accounting.model_dump(mode="python"))
+        _check_utc(created_at_utc)
+        if request.manifest_id != manifest.manifest_id or request.request_identity != accounting.request_identity or (
+                payload.payload_identity != accounting.payload_identity or accounting.serialized_body != payload.body):
+            raise PersistenceValidationError("prepared request, payload and accounting identities disagree")
+        try:
+            body = json.loads(payload.body, object_pairs_hook=_reject_duplicates)
+        except (ValueError, UnicodeError):
+            raise PersistenceValidationError("approved payload is malformed JSON") from None
+        if not isinstance(body, dict) or set(body).difference({
+            "model", "messages", "stream", "temperature", "max_completion_tokens", "reasoning_effort",
+            "tool_choice", "reasoning_format", "include_reasoning", "response_format"
+        }):
+            raise PersistenceValidationError("approved payload contains non-contract fields")
+        request_json = _request_storage_payload(request, manifest)
+        accounting_json = _accounting_storage_payload(accounting)
+        with self.database.transaction() as connection:
+            scope_row = connection.execute("SELECT s.stage_json,a.authorization_json "
+                "FROM research_stages s JOIN research_operations o USING(workspace_id,operation_id) "
+                "JOIN research_authorizations a USING(workspace_id,authorization_id) "
+                "WHERE s.workspace_id=? AND s.operation_id=? AND s.stage_id=?",
+                (manifest.scope.workspace_id, operation_id, stage_id)).fetchone()
+            if scope_row is None:
+                raise NotFoundError("prepared request stage was not found")
+            stage = deserialize_binary_record(scope_row["stage_json"], ResearchStageContract)
+            authorization = deserialize_binary_record(scope_row["authorization_json"], ResearchAuthorizationContract)
+            if stage.stage_permission not in authorization.stages:
+                raise PersistenceValidationError("prepared request is outside its authorized stage")
+            if (authorization.workspace_id, authorization.paper_ids) != (
+                    manifest.scope.workspace_id, manifest.scope.paper_ids):
+                raise PersistenceValidationError("prepared request manifest is outside authorization scope")
+            if (stage.stage_permission.initial_request_identity is not None and
+                    (request.request_identity, payload.payload_identity) != (
+                        stage.stage_permission.initial_request_identity,
+                        stage.stage_permission.initial_payload_identity)):
+                raise PersistenceValidationError("prepared request differs from its consented initial identities")
+            evidence_ids, representation_ids, caption_ids = manifest_permissions(manifest, request.selected_aliases)
+            if (not set(evidence_ids).issubset(authorization.permitted_evidence_ids) or
+                    not set(representation_ids).issubset(authorization.permitted_representations) or
+                    not set(caption_ids).issubset(authorization.permitted_caption_relationships)):
+                raise PersistenceValidationError("prepared request contains evidence outside operation authorization")
+            existing = connection.execute("SELECT payload_version,payload_body FROM research_payload_blobs "
+                "WHERE workspace_id=? AND payload_identity=?", (manifest.scope.workspace_id,
+                payload.payload_identity)).fetchone()
+            if existing is None:
+                connection.execute("INSERT INTO research_payload_blobs VALUES (?,?,?, ?,?)", (
+                    manifest.scope.workspace_id, payload.payload_identity, payload.payload_version,
+                    payload.body, _timestamp(created_at_utc)))
+            elif existing["payload_version"] != payload.payload_version or bytes(existing["payload_body"]) != payload.body:
+                raise ResearchPersistenceConflict("payload identity conflicts with stored payload bytes")
+            connection.execute("INSERT INTO research_prepared_requests VALUES (?,?,?,?,?,?,?,?,?,?)", (
+                manifest.scope.workspace_id, operation_id, stage_id, manifest.manifest_id,
+                request.request_identity, payload.payload_identity, accounting_identity(accounting),
+                request_json, accounting_json, _timestamp(created_at_utc)))
+
+    def load_prepared_request(self, workspace_id: str, operation_id: str, stage_id: str,
+                              manifest: PreparedEvidenceManifest) -> tuple[PreparedInferenceRequest, PreparedOutboundPayload, RequestAccounting]:
+        manifest = validate_prepared_manifest(manifest)
+        with self.database.connection() as connection:
+            row = connection.execute("SELECT r.*,p.payload_version,p.payload_body FROM research_prepared_requests r "
+                "JOIN research_payload_blobs p USING(workspace_id,payload_identity) "
+                "WHERE r.workspace_id=? AND r.operation_id=? AND r.stage_id=?",
+                (workspace_id, operation_id, stage_id)).fetchone()
+        if row is None:
+            raise NotFoundError("prepared research request was not found")
+        if manifest.scope.workspace_id != workspace_id or manifest.manifest_id != row["manifest_id"]:
+            raise OwnershipError("prepared request manifest is outside requested ownership scope")
+        payload = PreparedOutboundPayload(payload_version=row["payload_version"],
+            body=bytes(row["payload_body"]), payload_identity=row["payload_identity"])
+        request_envelope = binary_safe_loads(row["request_json"])
+        if not isinstance(request_envelope, dict) or request_envelope.get("storage_version") != "prepared-inference-manifest-ref-v1":
+            raise PersistenceValidationError("persisted request envelope is invalid")
+        body = request_envelope["request"]
+        aliases = {entry.alias: entry.evidence_id for entry in manifest.aliases}
+        reps = {(rep.evidence_id, rep.modality): rep for rep in manifest.representations}
+        for message in body["messages"]:
+            for part in message["content"]:
+                marker = part.get("data") if isinstance(part, dict) else None
+                if isinstance(marker, dict) and set(marker) == {"$manifest_asset", "content_sha256", "evidence_id"}:
+                    evidence_id = aliases.get(part["alias"])
+                    rep = reps.get((evidence_id, "image"))
+                    if rep is None or (rep.asset_id, rep.content_sha256, rep.evidence_id) != (
+                            marker["$manifest_asset"], marker["content_sha256"], marker["evidence_id"]):
+                        raise PersistenceValidationError("persisted request image reference does not match manifest")
+                    part["data"] = rep.asset_bytes
+        request = PreparedInferenceRequest.model_validate(_normalize_for_model(body, PreparedInferenceRequest))
+        if request.request_identity != row["request_identity"]:
+            raise PersistenceValidationError("persisted request identity mismatch")
+        accounting_envelope = binary_safe_loads(row["accounting_json"])
+        if not isinstance(accounting_envelope, dict) or accounting_envelope.get("storage_version") != "request-accounting-payload-ref-v1":
+            raise PersistenceValidationError("persisted accounting envelope is invalid")
+        accounting_body = accounting_envelope["accounting"]
+        if accounting_body["serialized_body"] != {"$payload_identity": payload.payload_identity}:
+            raise PersistenceValidationError("persisted accounting payload reference mismatch")
+        accounting_body["serialized_body"] = payload.body
+        accounting = RequestAccounting.model_validate(_normalize_for_model(accounting_body, RequestAccounting))
+        if accounting_identity(accounting) != row["accounting_identity"]:
+            raise PersistenceValidationError("persisted accounting identity mismatch")
+        return request, payload, accounting

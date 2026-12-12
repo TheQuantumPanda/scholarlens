@@ -7,6 +7,8 @@ import re
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Protocol, Sequence
+from pydantic import ConfigDict, Field, field_validator
+from scholarlens.core.evidence import StrictRecord
 from scholarlens.core.models import ResolvedEvidenceHit
 
 
@@ -16,6 +18,30 @@ class RankingPolicy(str, Enum):
     RAW_COSINE = "raw_cosine"
     QUERY_AWARE = "query_aware"
     PAPER_SCOPED = "paper_scoped"
+
+
+class PreparedQueryVector(StrictRecord):
+    """Immutable validated vector bound to the exact query and embedding identity."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    query_text: str = Field(min_length=1)
+    configuration_identity: str = Field(pattern=r"^[0-9a-f]{64}$")
+    values: tuple[float, ...] = Field(min_length=1)
+
+    @field_validator("query_text")
+    @classmethod
+    def nonblank_query(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("prepared query vector requires nonblank query text")
+        return value
+
+    @field_validator("values")
+    @classmethod
+    def finite_vector(cls, values: tuple[float, ...]) -> tuple[float, ...]:
+        import math
+        if not all(math.isfinite(value) for value in values):
+            raise ValueError("prepared query vector values must be finite")
+        return values
 
 
 MODALITY_CUE_BOOST = 0.05

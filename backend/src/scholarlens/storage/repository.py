@@ -121,6 +121,63 @@ class LocalRepository:
     def initialize(self) -> None:
         self.database.initialize()
         (self.assets.root / "assets").mkdir(exist_ok=True)
+        self._drain_deletion_queue()
+
+    def _drain_deletion_queue(self) -> None:
+        with self.database.connection() as connection:
+            rows = connection.execute("SELECT deletion_id,relative_path FROM research_deletion_queue ORDER BY queued_at_utc,relative_path").fetchall()
+        for row in rows:
+            path = self.assets.resolve_relative(row["relative_path"])
+            path.unlink(missing_ok=True)
+            with self.database.transaction() as connection:
+                connection.execute("DELETE FROM research_deletion_queue WHERE deletion_id=? AND relative_path=?",
+                    (row["deletion_id"], row["relative_path"]))
+
+    def delete_workspace(self, workspace_id: str) -> None:
+        """Delete one workspace's records and queue its owned files for restart-safe cleanup."""
+        deletion_id = uuid.uuid4().hex
+        with self.database.transaction() as connection:
+            workspace = self._require_workspace(connection, workspace_id)
+            if connection.execute("SELECT 1 FROM research_executor_lease WHERE singleton=1").fetchone() is not None:
+                raise PersistenceValidationError("workspace deletion requires the local research executor to be released")
+            namespace = workspace["storage_key"]
+            asset_paths = [row["relative_path"] for row in connection.execute(
+                "SELECT relative_path FROM assets WHERE workspace_id=?", (workspace_id,)).fetchall()]
+            asset_root = self.assets.root / "assets" / namespace
+            if asset_root.exists() and not asset_root.is_symlink():
+                asset_paths.extend(path.relative_to(self.assets.root).as_posix() for path in asset_root.rglob("*")
+                    if path.is_file() and not path.is_symlink())
+            staging = self.assets.root / "staging" / namespace
+            if staging.exists() and not staging.is_symlink():
+                asset_paths.extend(path.relative_to(self.assets.root).as_posix() for path in staging.rglob("*")
+                    if path.is_file() and not path.is_symlink())
+            asset_paths = sorted(set(asset_paths))
+            for relative in asset_paths:
+                connection.execute("INSERT INTO research_deletion_queue VALUES (?,?,?)", (deletion_id, relative, _now()))
+            connection.execute("PRAGMA defer_foreign_keys=ON")
+            for table in ("research_result_dependencies", "research_results", "research_attempts",
+                          "research_prepared_requests", "research_payload_blobs", "research_stage_state",
+                          "research_stages", "research_operation_state", "research_operation_source_status",
+                          "research_operations", "research_authorizations", "research_manifest_bindings",
+                          "research_manifests", "research_cache_entries"):
+                if table == "research_payload_blobs":
+                    connection.execute("DELETE FROM research_payload_blobs WHERE workspace_id=?", (workspace_id,))
+                else:
+                    connection.execute(f"DELETE FROM {table} WHERE workspace_id=?", (workspace_id,))
+            connection.execute("DELETE FROM active_workspace WHERE workspace_id=?", (workspace_id,))
+            for table in ("caption_relationships", "evidence_assets", "evidence", "retrieval_representations",
+                          "retrieval_exclusions", "retrieval_vectors", "retrieval_indexes", "snapshots",
+                          "documents", "assets"):
+                connection.execute(f"DELETE FROM {table} WHERE workspace_id=?", (workspace_id,))
+            connection.execute("DELETE FROM workspaces WHERE workspace_id=?", (workspace_id,))
+        # Queue entries survive a crash after the relational commit and are drained on initialize.
+        self._drain_deletion_queue()
+        for base in (self.assets.root / "assets" / namespace, self.assets.root / "staging" / namespace):
+            if base.exists() and not base.is_symlink():
+                for path in sorted(base.rglob("*"), reverse=True):
+                    if path.is_dir() and not path.is_symlink():
+                        path.rmdir()
+                base.rmdir()
 
     @staticmethod
     def _same_collection(left: EvidenceCollection, right: EvidenceCollection) -> bool:
@@ -518,6 +575,18 @@ class LocalRepository:
             if row is None:
                 raise NotFoundError("snapshot not found in this workspace")
             return self._snapshot(row)
+
+    def completed_snapshot(self, workspace_id: str, snapshot_id: str) -> CompletedExtraction:
+        """Load one exact completed snapshot and its authoritative canonical evidence."""
+        with self.database.transaction(immediate=False) as connection:
+            row = connection.execute(
+                "SELECT * FROM snapshots WHERE workspace_id=? AND snapshot_id=? AND status='completed'",
+                (workspace_id, snapshot_id),
+            ).fetchone()
+            if row is None:
+                raise NotFoundError("completed snapshot not found in this workspace")
+            snapshot = self._snapshot(row)
+            return CompletedExtraction(snapshot, self._load_collection(connection, snapshot))
 
     def pending_snapshots(self, workspace_id: str) -> tuple[ExtractionSnapshot, ...]:
         with self.database.connection() as connection:

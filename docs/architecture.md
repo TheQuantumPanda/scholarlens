@@ -1,5 +1,7 @@
 # Architecture
 
+**Current development status:** Phase 5 is closed. Phase 6A.1 is implemented through source resolution, deterministic multimodal assembly and prepared-manifest validation; the implementation and verification boundaries are documented in the [Phase 6A.1 report](phase6a1-implementation-report.md). Later Phase 6 milestones remain planned. The [Phase 6 architecture](phase6-architecture.md) is authoritative for decisions, workflow boundaries, roadmap, gates, risks and open parameters. This file retains detailed Phase 5 implementation and feasibility records as checkpoint-specific evidence.
+
 ## Phase 5C.3 evaluation findings and Phase 6 architecture target
 
 The original five-paper run measured local ingestion and retrieval preparation but its source mapping and required groups were too permissive to establish retrieval validity. A source-audited, retrospective replay preserves run-001 and reports corrected T/V/C × R1–R4 metrics in the [Phase 5C.3 report](phase5c3-evaluation-report.md). The replay is not held out and does not establish a winning representation or ranking policy. Production contracts remain unchanged.
