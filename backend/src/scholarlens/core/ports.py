@@ -9,6 +9,9 @@ from collections.abc import Sequence
 from typing import Protocol
 
 from scholarlens.core.models import RetrievalResult
+from scholarlens.core.inference import PreparedInferenceRequest, ResearchInferenceResponse
+from scholarlens.core.accounting import PreparedOutboundPayload, RequestAccounting
+from scholarlens.core.research_scheduler import DispatchApproval
 
 
 class Embedder(Protocol):
@@ -68,3 +71,17 @@ class LLMClient(Protocol):
         *,
         response_schema: dict[str, object] | None = None,
     ) -> str: ...
+
+
+class TypedInferenceClient(Protocol):
+    """Transport only exact payloads approved by the shared research scheduler."""
+
+    @property
+    def model_id(self) -> str: ...
+
+    @property
+    def provider_id(self) -> str: ...
+
+    async def generate_typed(self, request: PreparedInferenceRequest, *, payload: PreparedOutboundPayload,
+                             accounting: RequestAccounting,
+                             approval: DispatchApproval) -> ResearchInferenceResponse: ...

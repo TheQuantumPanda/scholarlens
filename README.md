@@ -1,6 +1,6 @@
 # ScholarLens V2
 
-Independent successor to the ScholarLens V1 research prototype. The framework-independent core supports grounded question answering, structured paper analysis, comparison, cross-paper Q&A, verification, synthesis, and evidence resolution. Jina and Groq adapters sit behind async protocols. Limited synthetic live checks established provider connectivity and selected schema/workflow behavior; they do not establish real-paper accuracy, production readiness, persistence, authentication, or API integration.
+Independent successor to the ScholarLens V1 research prototype. V2 follows a local-first architecture: documents, canonical evidence, embeddings and retrieval are locally owned; Groq is reserved for explicitly authorized selected-evidence inference. Phase 5 local ingestion, persistence, embeddings and retrieval are implemented. Phase 6A.1 source resolution, deterministic multimodal representation assembly and prepared-manifest validation are implemented; retrieval orchestration, provider workflow integration, research persistence and API/UI integration remain future phases. Historical cloud-first decisions and synthetic provider experiments are retained as records, not as the current architecture. See the [current architecture](docs/phase6-architecture.md), [implementation report](docs/phase6a1-implementation-report.md), [architecture history](docs/architecture.md) and [decisions](docs/decisions.md).
 
 ## Prerequisites
 
@@ -57,13 +57,13 @@ uv run --locked python scripts/reconcile_groq_payload.py
 uv run --locked python scripts/smoke_groq_generation.py --help
 ```
 
-The Groq connectivity probe is `uv run --locked --env-file ../.env python scripts/smoke_groq_generation.py --live` from `backend/`; it is opt-in and never runs in the ordinary suite. The product direction is under review; the prior cloud-first, multimodal-after-frontend sequence is superseded as the primary roadmap assumption. See [architecture](docs/architecture.md) and [decisions](docs/decisions.md); those documents list proposals, not implemented dependencies or features.
+The Groq connectivity probe is `uv run --locked --env-file ../.env python scripts/smoke_groq_generation.py --live` from `backend/`; it is opt-in and never runs in the ordinary suite. Phase 5 is closed. Phase 6A.1 is implemented and closed through deterministic source resolution, representation assembly and prepared-manifest contracts. Later Phase 6 workflows remain planned. Historical cloud-first choices are explicitly marked in [decisions](docs/decisions.md); they do not supersede the implemented local-first architecture.
 
 ### Phase 3C synthetic closeout
 
 Jina v5 connectivity and selected Groq schemas were exercised live with synthetic inputs. GPT-OSS 120B produced cross-paper responses rejected by unchanged per-paper evidence validation. Qwen 3.8 27B produced atomic cross-paper claims and passed the later exact-key verifier for the saved synthetic claims; an earlier verifier response omitted required keys and correctly failed closed. Explicit supported, unsupported, and insufficient-evidence decisions passed. The live synthesis verification attempt in the 2c artifact was rejected, but that record lacks the HTTP status and exact provider cause. A later fresh Qwen synthesis and dependent verification both passed application validation: indoor consensus and outdoor shade/direct-sunlight contextual difference, with four individual claims supported. Its generated context note overstates other differences (dataset, metric, task, baseline, method/version, scope), which the current pipeline does not semantically verify. Offline fake-provider abstention tests confirm zero calls for pre-generation insufficiency; the planned live abstention check was not reached. These synthetic observations do not establish real-paper accuracy or broad model superiority. See the [Phase 3 handoff](docs/phase3-handoff.md) and the linked checkpoint records above.
 
-Real-paper integration and preliminary evaluation (previously labeled Phase 3C.3 and 3C.4) remain incomplete and need rebaselining against the revised local-first product direction. The ordinary backend suite remains offline and credential-independent.
+The Phase 3 synthetic research workflows remain implemented legacy core behavior; real-paper integration and preliminary evaluation from that phase remain incomplete. Phase 6 now defines the approved next backend research intelligence work. The ordinary backend suite remains offline and credential-independent.
 
 ## Project layout
 

@@ -100,6 +100,76 @@ class SQLiteEvidenceRetriever:
     def __init__(self, repository: LocalRepository) -> None:
         self.repository = repository
 
+    def validate_index_binding(
+        self, workspace_id: str, index_id: str, config: EmbeddingConfiguration, *,
+        document_id: str, snapshot_id: str, paper_id: str, pdf_sha256: str,
+        extraction_revision: str, pipeline_version: str, schema_version: str,
+        require_runtime_bound: bool = True,
+    ) -> None:
+        """Validate one persisted index and its source/runtime bindings before query embedding."""
+        with self.repository.database.transaction(immediate=False) as db:
+            index = db.execute(
+                "SELECT document_id,snapshot_id,config_id,dimension,state,runtime_manifest_json "
+                "FROM retrieval_indexes WHERE workspace_id=? AND index_id=?", (workspace_id, index_id)
+            ).fetchone()
+            if index is None:
+                raise NotFoundError("index not found in workspace")
+            if (index["document_id"], index["snapshot_id"], index["config_id"], index["dimension"], index["state"]) != (
+                document_id, snapshot_id, config.identity, config.dimension, "ready"
+            ):
+                raise PersistenceValidationError("index ownership, snapshot, configuration, or readiness is incompatible")
+            document = db.execute(
+                "SELECT paper_id,pdf_sha256 FROM documents WHERE workspace_id=? AND document_id=?",
+                (workspace_id, document_id),
+            ).fetchone()
+            if document is None or (document["paper_id"], document["pdf_sha256"]) != (paper_id, pdf_sha256):
+                raise OwnershipError("index document does not belong to selected paper")
+            try:
+                latest = self.repository.latest_completed_on(db, workspace_id, document_id)
+            except NotFoundError as exc:
+                raise PersistenceValidationError("index is stale") from exc
+            snapshot = latest.snapshot
+            if (snapshot.snapshot_id, snapshot.workspace_id, snapshot.document_id, snapshot.pdf_sha256,
+                snapshot.extraction_revision, snapshot.pipeline_version, snapshot.schema_version) != (
+                snapshot_id, workspace_id, document_id, pdf_sha256, extraction_revision,
+                pipeline_version, schema_version,
+            ):
+                raise PersistenceValidationError("index source snapshot identity is stale or mismatched")
+            if require_runtime_bound:
+                if index["runtime_manifest_json"] is None:
+                    raise PersistenceValidationError("index is not bound to an embedding runtime")
+                missing = db.execute(
+                    "SELECT 1 FROM retrieval_vectors v WHERE v.workspace_id=? AND v.index_id=? AND NOT EXISTS ("
+                    "SELECT 1 FROM retrieval_representations p WHERE p.workspace_id=v.workspace_id "
+                    "AND p.index_id=v.index_id AND p.evidence_id=v.evidence_id "
+                    "AND p.representation_id=v.representation_id) LIMIT 1", (workspace_id, index_id)
+                ).fetchone()
+                if missing is not None:
+                    raise PersistenceValidationError("index representation runtime binding is incomplete")
+
+    def query_indexes(
+        self, workspace_id: str, query_vector: Sequence[float], config: EmbeddingConfiguration, *,
+        index_ids: Sequence[str], paper_ids: Sequence[str], top_k: int,
+        ranking_policy: RankingPolicy | str, query_text: str,
+    ) -> tuple[ResolvedEvidenceHit, ...]:
+        """Rank selected exact indexes together using the established ranking policy."""
+        if not index_ids or len(set(index_ids)) != len(index_ids) or not paper_ids:
+            raise ValueError("exact index and paper scopes must be non-empty and unique")
+        combined: dict[tuple[str, str], tuple[float, str, CanonicalEvidence]] = {}
+        # Asking each selected index for top_k is sufficient for a global top_k merge.
+        for index_id in index_ids:
+            hits = self.query(workspace_id, query_vector, config, top_k=top_k,
+                paper_ids=paper_ids, index_id=index_id, require_runtime_bound=True,
+                ranking_policy=ranking_policy, query_text=query_text)
+            for item in hits:
+                key = (item.evidence.ownership.document_id, item.evidence.evidence_id)
+                combined[key] = (item.hit.cosine_similarity, "", item.evidence)
+        policy = RankingPolicy(ranking_policy)
+        ranked = _rank_candidates(tuple(combined.values()), top_k=top_k, policy=policy,
+            query_text=query_text, paper_ids=paper_ids)
+        return tuple(ResolvedEvidenceHit(EvidenceRetrievalHit(item[2].evidence_id, rank, item[0]), item[2])
+            for rank, item in enumerate(ranked, start=1))
+
     def index(
         self,
         workspace_id: str,

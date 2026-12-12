@@ -48,6 +48,23 @@ def config():
     )
 
 
+def _drop_research_v5_tables(connection):
+    for table in ("research_executor_lease", "research_provider_quota_events", "research_provider_cooldowns",
+                  "research_operation_source_status", "research_deletion_queue"):
+        connection.execute(f"DROP TABLE IF EXISTS {table}")
+    connection.execute("DROP TABLE IF EXISTS research_provider_window_events")
+    connection.execute("DROP TABLE IF EXISTS research_attempt_responses")
+    for table in (
+        "research_attempt_request_bindings", "research_result_provenance",
+        "research_result_dependencies", "research_results", "research_prepared_requests",
+        "research_attempt_outcomes", "research_attempts", "research_stage_state",
+        "research_stages", "research_operation_state", "research_operations",
+        "research_manifest_bindings", "research_payload_blobs", "research_manifests", "research_authorizations",
+        "research_cache_entries",
+    ):
+        connection.execute(f"DROP TABLE IF EXISTS {table}")
+
+
 @pytest.fixture
 def system(tmp_path):
     path = tmp_path / "state.sqlite"
@@ -101,6 +118,7 @@ def test_migration_from_populated_v1_and_repeated_initialization(system):
     repo, path, root = system
     document, snapshot, evidence = published(repo, "w", "paper")
     with sqlite3.connect(path) as db:
+        _drop_research_v5_tables(db)
         db.execute("DROP TABLE retrieval_representations")
         db.execute("DROP TABLE retrieval_exclusions")
         db.execute("DROP TABLE retrieval_vectors")
@@ -111,7 +129,7 @@ def test_migration_from_populated_v1_and_repeated_initialization(system):
     reopened.initialize()
     assert reopened.latest_completed("w", document.document_id).collection.evidence == (evidence,)
     with reopened.database.connection() as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 8
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert {
             "retrieval_indexes",
@@ -136,6 +154,7 @@ def test_migration_from_v2_to_v3(system):
         coverage=single_coverage(evidence.evidence_id), index_id="migrated-vector",
     )
     with sqlite3.connect(path) as db:
+        _drop_research_v5_tables(db)
         db.execute("DROP TABLE retrieval_representations")
         db.execute("ALTER TABLE retrieval_indexes DROP COLUMN runtime_manifest_json")
         # Restore v2 retrieval_vectors(vector_json) layout for v2 -> v3 -> v4 upgrade test.
@@ -164,7 +183,7 @@ def test_migration_from_v2_to_v3(system):
     with pytest.raises(PersistenceValidationError, match="requires rebuilding"):
         engine.query("w", (1, 0), config(), index_id="migrated-vector", require_runtime_bound=True)
     with reopened.database.connection() as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 8
         cols = {row[1] for row in db.execute("PRAGMA table_info(retrieval_indexes)").fetchall()}
         assert "runtime_manifest_json" in cols
         assert (
