@@ -169,6 +169,10 @@ Application-owned paper ID, filename, page, chunk ID, and verbatim source passag
 - Cloud free tiers and external provider quotas can change. Job durability, retry semantics, document deletion, and owner isolation need explicit tests before release.
 - The current GPT-OSS 120B account limit is 8,000 tokens per minute. The Phase 3C.2a synthetic probe reserves estimated input plus completion allocation against a 6,000 TPM operating target and reads provider token-limit headers. This is live-tooling pacing only; production concurrent research workflows need organization-wide quota scheduling in Phase 5. Returned usage is not guaranteed to equal rate-limit accounting.
 
+## Phase 5C.4B retrieval optimization
+
+Phase 5C.4B upgrades SQLite persistence to `SCHEMA_VERSION = 4` with portable IEEE-754 Float32 little-endian binary vectors (`f32le-v1` in `retrieval_vectors.vector_blob`), `O(1)` dictionary-based evidence lookup in `SQLiteEvidenceRetriever`, and explicit `RankingPolicy` support (`raw_cosine`, `query_aware`, `paper_scoped`) across `SQLiteEvidenceRetriever` and `LocalEmbeddingService` while preserving all canonical restoration, asset, digest, and ownership checks. See [Phase 5C.4B report](phase5c4b-implementation-report.md).
+
 ## Phase 1 acceptance
 
 Phase 1 established independent local Git history with no remote at that time, recorded the V1 commit, locked Python 3.11 dependencies, passed the health smoke test and frontend build, and excluded credentials and heavyweight ML runtimes. The later repository decision intentionally shares one GitHub repository: remote `main` is V1 and remote `v2` is the stable V2 branch. The local histories remain unrelated. Later-phase features above are excluded from the Phase 1 acceptance gate.
