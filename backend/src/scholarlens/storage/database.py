@@ -133,29 +133,7 @@ class SQLiteDatabase:
                 version = 4
                 tables = connection.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall()
             if version == SCHEMA_VERSION:
-                required = {
-                    "workspaces", "active_workspace", "documents", "snapshots", "assets",
-                    "evidence", "caption_relationships", "evidence_assets",
-                    "retrieval_indexes", "retrieval_vectors", "retrieval_exclusions",
-                    "retrieval_representations",
-                }
-                present = {row[0] for row in tables}
-                if not required.issubset(present):
-                    raise UnsupportedSchemaVersion("database is missing tables required by current schema")
-                active_index = connection.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='index' AND name='retrieval_indexes_active_ready'"
-                ).fetchone()
-                scope_index = connection.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='index' AND name='retrieval_vectors_scope'"
-                ).fetchone()
-                if active_index is None or scope_index is None:
-                    raise UnsupportedSchemaVersion("database is missing required retrieval indexes")
-                idx_columns = {row[1] for row in connection.execute("PRAGMA table_info(retrieval_indexes)").fetchall()}
-                if "runtime_manifest_json" not in idx_columns:
-                    raise UnsupportedSchemaVersion("database is missing required retrieval index columns")
-                vec_columns = {row[1] for row in connection.execute("PRAGMA table_info(retrieval_vectors)").fetchall()}
-                if not {"vector_format", "vector_blob"}.issubset(vec_columns):
-                    raise UnsupportedSchemaVersion("database is missing required binary vector columns")
+                self._validate_schema_structure(connection, expected_vector_cols={"vector_format", "vector_blob"})
                 return
             connection.executescript(
                 """
@@ -301,11 +279,46 @@ class SQLiteDatabase:
         self.initialize()
 
     @staticmethod
-    def _migrate_v3_to_v4(connection: sqlite3.Connection) -> None:
+    def _validate_schema_structure(
+        connection: sqlite3.Connection,
+        *,
+        expected_vector_cols: set[str],
+    ) -> None:
+        required = {
+            "workspaces", "active_workspace", "documents", "snapshots", "assets",
+            "evidence", "caption_relationships", "evidence_assets",
+            "retrieval_indexes", "retrieval_vectors", "retrieval_exclusions",
+            "retrieval_representations",
+        }
+        present = {
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            ).fetchall()
+        }
+        if not required.issubset(present):
+            raise UnsupportedSchemaVersion("database is missing tables required by current schema")
+        active_index = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='index' AND name='retrieval_indexes_active_ready'"
+        ).fetchone()
+        scope_index = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='index' AND name='retrieval_vectors_scope'"
+        ).fetchone()
+        if active_index is None or scope_index is None:
+            raise UnsupportedSchemaVersion("database is missing required retrieval indexes")
+        idx_columns = {row[1] for row in connection.execute("PRAGMA table_info(retrieval_indexes)").fetchall()}
+        if "runtime_manifest_json" not in idx_columns:
+            raise UnsupportedSchemaVersion("database is missing required retrieval index columns")
+        vec_columns = {row[1] for row in connection.execute("PRAGMA table_info(retrieval_vectors)").fetchall()}
+        if not expected_vector_cols.issubset(vec_columns):
+            raise UnsupportedSchemaVersion("database is missing required retrieval vector columns")
+
+    @classmethod
+    def _migrate_v3_to_v4(cls, connection: sqlite3.Connection) -> None:
         """Atomically migrate retrieval_vectors from vector_json to portable Float32 BLOBs."""
-        vec_cols = {row[1] for row in connection.execute("PRAGMA table_info(retrieval_vectors)").fetchall()}
-        if "vector_json" not in vec_cols:
-            raise UnsupportedSchemaVersion("v3 database is missing retrieval_vectors.vector_json")
+        cls._validate_schema_structure(connection, expected_vector_cols={"vector_json"})
+        if connection.execute("PRAGMA foreign_key_check").fetchall():
+            raise UnsupportedSchemaVersion("v3 database failed foreign key integrity check before migration")
 
         connection.execute("BEGIN IMMEDIATE")
         try:
@@ -397,6 +410,7 @@ class SQLiteDatabase:
             connection.execute(
                 "CREATE INDEX retrieval_vectors_scope ON retrieval_vectors(workspace_id,modality,index_id)"
             )
+            cls._validate_schema_structure(connection, expected_vector_cols={"vector_format", "vector_blob"})
             fk_issues = connection.execute("PRAGMA foreign_key_check").fetchall()
             if fk_issues:
                 raise RuntimeError("foreign key integrity check failed after v4 migration")

@@ -150,6 +150,13 @@ class LocalEmbeddingService:
         if len(query_text) > self.max_text_chars:
             raise EmbeddingInputValidationError(f"query exceeds max_text_chars={self.max_text_chars}")
         policy = RankingPolicy(ranking_policy)
+        if policy == RankingPolicy.PAPER_SCOPED and (
+            paper_ids is None
+            or not paper_ids
+            or len(set(paper_ids)) != len(paper_ids)
+            or any(not p for p in paper_ids)
+        ):
+            raise ValueError("paper_scoped ranking requires explicit paper_ids")
 
         raw_vector = self.embedder.embed_query(query_text)
         config = self.embedder.configuration

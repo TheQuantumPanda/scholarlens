@@ -237,6 +237,9 @@ def run_benchmark() -> dict[str, Any]:
             for qid in qids:
                 q_obj = q_by_id[qid]
                 scope = tuple(q_obj["scope_papers"]) if (use_scope and q_obj.get("scope_papers")) else None
+                effective_policy = (
+                    RankingPolicy.QUERY_AWARE if (policy == RankingPolicy.PAPER_SCOPED and scope is None) else policy
+                )
                 t0 = time.perf_counter()
                 hits = retriever.query(
                     workspace_id,
@@ -245,7 +248,7 @@ def run_benchmark() -> dict[str, Any]:
                     top_k=5,
                     paper_ids=scope,
                     require_runtime_bound=True,
-                    ranking_policy=policy,
+                    ranking_policy=effective_policy,
                     query_text=q_obj["question"],
                 )
                 dt = time.perf_counter() - t0

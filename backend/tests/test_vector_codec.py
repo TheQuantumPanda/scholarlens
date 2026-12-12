@@ -67,6 +67,23 @@ def test_rejects_non_unit_vector_when_normalized_required() -> None:
         decode_vector_f32le(bad_blob, dimension=2, normalized=True)
 
 
+def test_unit_norm_boundary_1e_5_tolerance() -> None:
+    # Norm = 1.0 + 5e-6 is within 1e-5 tolerance (accepted).
+    ok_vec = (1.0 + 5e-6, 0.0)
+    blob = encode_vector_f32le(ok_vec, dimension=2, normalized=True)
+    decoded, norm = decode_vector_f32le(blob, dimension=2, normalized=True)
+    assert len(decoded) == 2
+    assert abs(norm - 1.0) <= 1e-5
+
+    # Norm = 1.0 + 2e-5 exceeds 1e-5 tolerance (rejected both pre-encode and post-decode).
+    bad_vec = (1.0 + 2e-5, 0.0)
+    with pytest.raises(ValueError, match="unit norm"):
+        encode_vector_f32le(bad_vec, dimension=2, normalized=True)
+    bad_blob = struct.pack("<2f", *bad_vec)
+    with pytest.raises(ValueError, match="unit norm"):
+        decode_vector_f32le(bad_blob, dimension=2, normalized=True)
+
+
 def test_validate_query_vector_modes() -> None:
     q = (0.6, 0.8)
     arr, norm32 = validate_query_vector(q, dimension=2, normalized=True, as_float32=True)

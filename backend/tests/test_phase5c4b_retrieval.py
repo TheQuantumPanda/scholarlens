@@ -109,9 +109,10 @@ def _publish_doc(
 
 
 def _make_v3_db(path: Path, workspace_id: str, doc_id: str, snap_id: str, cfg: EmbeddingConfiguration, ev_id: str, rep_id: str, sha: str, vec_json: str, *, runtime_bound: bool = True) -> None:
-    """Downgrade a freshly indexed v4 DB to exact v3 layout for migration testing."""
+    """Downgrade a freshly indexed v4 DB to exact v3 layout (including FKs and indexes) for migration testing."""
     with sqlite3.connect(path) as db:
         db.execute("PRAGMA foreign_keys = OFF")
+        db.execute("ALTER TABLE retrieval_representations RENAME TO retrieval_representations_old")
         db.execute("ALTER TABLE retrieval_vectors RENAME TO retrieval_vectors_old")
         db.execute(
             "CREATE TABLE retrieval_vectors ("
@@ -127,11 +128,27 @@ def _make_v3_db(path: Path, workspace_id: str, doc_id: str, snap_id: str, cfg: E
             "FROM retrieval_vectors_old",
             (vec_json,),
         )
-        db.execute("DROP TABLE retrieval_vectors_old")
-        if not runtime_bound:
-            db.execute("DELETE FROM retrieval_representations")
+        db.execute(
+            "CREATE TABLE retrieval_representations ("
+            "workspace_id TEXT NOT NULL, index_id TEXT NOT NULL, evidence_id TEXT NOT NULL, "
+            "representation_id TEXT NOT NULL, representation_kind TEXT NOT NULL, "
+            "input_sha256 TEXT NOT NULL CHECK(length(input_sha256) = 64), "
+            "crop_asset_id TEXT, "
+            "crop_content_sha256 TEXT CHECK(crop_content_sha256 IS NULL OR length(crop_content_sha256) = 64), "
+            "caption_evidence_ids_json TEXT NOT NULL, metadata_json TEXT NOT NULL, "
+            "PRIMARY KEY(workspace_id,index_id,evidence_id,representation_id), "
+            "FOREIGN KEY(workspace_id,index_id,evidence_id,representation_id) "
+            "REFERENCES retrieval_vectors(workspace_id,index_id,evidence_id,representation_id) ON DELETE CASCADE)"
+        )
+        if runtime_bound:
+            db.execute("INSERT INTO retrieval_representations SELECT * FROM retrieval_representations_old")
+        else:
             db.execute("UPDATE retrieval_indexes SET runtime_manifest_json = NULL")
+        db.execute("DROP TABLE retrieval_representations_old")
+        db.execute("DROP TABLE retrieval_vectors_old")
+        db.execute("CREATE INDEX retrieval_vectors_scope ON retrieval_vectors(workspace_id,modality,index_id)")
         db.execute("PRAGMA user_version = 3")
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
 def test_v3_to_v4_migration_preserves_provenance_exclusions_and_fk_cascade(tmp_path: Path) -> None:
@@ -222,8 +239,63 @@ def test_v3_to_v4_migration_preserves_provenance_exclusions_and_fk_cascade(tmp_p
     # Cascade delete from retrieval_indexes -> retrieval_vectors -> retrieval_representations
     ret2.invalidate("w1", "idx-v3")
     with reopened.database.connection() as conn:
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
         assert conn.execute("SELECT count(*) FROM retrieval_vectors WHERE index_id='idx-v3'").fetchone()[0] == 0
         assert conn.execute("SELECT count(*) FROM retrieval_representations WHERE index_id='idx-v3'").fetchone()[0] == 0
+
+
+def test_v3_migration_structural_failure_and_post_swap_rollback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from scholarlens.storage.database import UnsupportedSchemaVersion
+
+    db_path = tmp_path / "state.sqlite3"
+    assets_dir = tmp_path / "assets"
+    repo = LocalRepository(SQLiteDatabase(db_path), AssetStore(assets_dir))
+    repo.initialize()
+    doc_id, snap_id, items = _publish_doc(repo, "w1", "p1")
+    c = _cfg()
+    SQLiteEvidenceRetriever(repo).index(
+        "w1",
+        doc_id,
+        snap_id,
+        c,
+        [(items[0].evidence_id, "rep1", (1.0, 0.0))],
+        coverage=IndexCoverage(expected=(ExpectedRepresentation(items[0].evidence_id, "rep1"),)),
+        index_id="idx-struct",
+    )
+    _make_v3_db(db_path, "w1", doc_id, snap_id, c, items[0].evidence_id, "rep1", "a" * 64, "[1.0, 0.0]")
+
+    # 1. Missing required index before migration is rejected without upgrading
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("DROP INDEX retrieval_indexes_active_ready")
+    with pytest.raises(UnsupportedSchemaVersion, match="missing required retrieval indexes"):
+        LocalRepository(SQLiteDatabase(db_path), AssetStore(assets_dir)).initialize()
+    with sqlite3.connect(db_path) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        conn.execute(
+            "CREATE UNIQUE INDEX retrieval_indexes_active_ready "
+            "ON retrieval_indexes(workspace_id,document_id,snapshot_id,config_id) WHERE state='ready'"
+        )
+
+    # 2. Structural validation failure AFTER table replacement rolls back completely
+    orig_validate = SQLiteDatabase._validate_schema_structure
+    calls = 0
+
+    def _fail_post_swap(connection: sqlite3.Connection, *, expected_vector_cols: set[str]) -> None:
+        nonlocal calls
+        calls += 1
+        orig_validate(connection, expected_vector_cols=expected_vector_cols)
+        if calls >= 2:
+            raise UnsupportedSchemaVersion("injected post-swap structural failure")
+
+    monkeypatch.setattr(SQLiteDatabase, "_validate_schema_structure", staticmethod(_fail_post_swap))
+    with pytest.raises(UnsupportedSchemaVersion, match="injected post-swap structural failure"):
+        LocalRepository(SQLiteDatabase(db_path), AssetStore(assets_dir)).initialize()
+
+    with sqlite3.connect(db_path) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(retrieval_vectors)").fetchall()}
+        assert "vector_json" in cols
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
 def test_v3_migration_rollback_on_malformed_vector_leaves_v3_intact(tmp_path: Path) -> None:
@@ -442,6 +514,15 @@ def test_ranking_policies_modality_boost_paper_scope_and_service_integration(tmp
         def close(self) -> None:
             return None
 
-    svc = LocalEmbeddingService(repo, ret, _FakeEmbedder())
+    svc_embedder = _FakeEmbedder()
+    svc = LocalEmbeddingService(repo, ret, svc_embedder)
     svc_hits = svc.query("w1", "Show table metrics", top_k=2, ranking_policy=RankingPolicy.QUERY_AWARE)
     assert [h.evidence.evidence_id for h in svc_hits] == [tbl_a.evidence_id, t_a1.evidence_id]
+    assert svc_embedder.calls == 1
+
+    # 8. PAPER_SCOPED rejects missing paper_ids on both retriever and service (zero embedder calls!)
+    with pytest.raises(ValueError, match="explicit paper_ids"):
+        ret.query("w1", q_vec, c, top_k=2, paper_ids=None, ranking_policy=RankingPolicy.PAPER_SCOPED)
+    with pytest.raises(ValueError, match="explicit paper_ids"):
+        svc.query("w1", "Compare papers", top_k=2, paper_ids=None, ranking_policy=RankingPolicy.PAPER_SCOPED)
+    assert svc_embedder.calls == 1

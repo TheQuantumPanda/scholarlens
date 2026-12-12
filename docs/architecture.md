@@ -171,7 +171,7 @@ Application-owned paper ID, filename, page, chunk ID, and verbatim source passag
 
 ## Phase 5C.4B retrieval optimization
 
-Phase 5C.4B upgrades SQLite persistence to `SCHEMA_VERSION = 4` with portable IEEE-754 Float32 little-endian binary vectors (`f32le-v1` in `retrieval_vectors.vector_blob`), `O(1)` dictionary-based evidence lookup in `SQLiteEvidenceRetriever`, and explicit `RankingPolicy` support (`raw_cosine`, `query_aware`, `paper_scoped`) across `SQLiteEvidenceRetriever` and `LocalEmbeddingService` while preserving all canonical restoration, asset, digest, and ownership checks. See [Phase 5C.4B report](phase5c4b-implementation-report.md).
+Phase 5C.4B upgrades SQLite persistence to `SCHEMA_VERSION = 4` with portable IEEE-754 Float32 little-endian binary vectors (`f32le-v1` in `retrieval_vectors.vector_blob`, `1e-5` unit-norm tolerance), pre-commit structural and foreign-key validation, `O(1)` dictionary-based evidence lookup in `SQLiteEvidenceRetriever`, and explicit `RankingPolicy` support (`raw_cosine`, `query_aware`, `paper_scoped` requiring explicit `paper_ids`) across `SQLiteEvidenceRetriever` and `LocalEmbeddingService` while preserving all canonical restoration, asset, digest, and ownership checks. See [Phase 5C.4B report](phase5c4b-implementation-report.md).
 
 ## Phase 1 acceptance
 

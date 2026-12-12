@@ -313,6 +313,8 @@ class SQLiteEvidenceRetriever:
         if modalities is not None and (not modalities or any(m not in ("text", "table", "figure") for m in modalities)):
             raise ValueError("invalid modality selection")
         policy = RankingPolicy(ranking_policy)
+        if policy == RankingPolicy.PAPER_SCOPED and paper_ids is None:
+            raise ValueError("paper_scoped ranking requires explicit paper_ids")
         query, query_norm = validate_query_vector(
             query_vector,
             dimension=config.dimension,

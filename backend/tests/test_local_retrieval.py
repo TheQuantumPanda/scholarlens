@@ -154,6 +154,7 @@ def test_migration_from_v2_to_v3(system):
             "FROM retrieval_vectors_tmp"
         )
         db.execute("DROP TABLE retrieval_vectors_tmp")
+        db.execute("CREATE INDEX retrieval_vectors_scope ON retrieval_vectors(workspace_id,modality,index_id)")
         db.execute("PRAGMA user_version=2")
     reopened = LocalRepository(SQLiteDatabase(path), AssetStore(root))
     reopened.initialize()
