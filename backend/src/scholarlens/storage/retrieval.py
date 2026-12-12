@@ -3,21 +3,36 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
+import operator
 import uuid
+from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Any
 
 from scholarlens.core.evidence import CanonicalEvidence
 from scholarlens.core.models import EvidenceRetrievalHit, ResolvedEvidenceHit
-from scholarlens.core.retrieval import EmbeddingConfiguration, IndexCoverage, RepresentationProvenance
+from scholarlens.core.retrieval import (
+    MODALITY_CUE_BOOST,
+    PAPER_SCOPED_ROUNDS,
+    EmbeddingConfiguration,
+    IndexCoverage,
+    RankingPolicy,
+    RepresentationProvenance,
+    detect_query_modalities,
+)
 from scholarlens.storage.repository import (
     CompletedExtraction,
     LocalRepository,
     NotFoundError,
     OwnershipError,
     PersistenceValidationError,
+)
+from scholarlens.storage.vector_codec import (
+    VECTOR_FORMAT_FLOAT32_LE,
+    decode_vector_f32le,
+    encode_vector_f32le,
+    validate_query_vector,
 )
 
 
@@ -26,18 +41,59 @@ def _digest(evidence: CanonicalEvidence) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
-def _vector(values: Sequence[float], config: EmbeddingConfiguration) -> tuple[tuple[float, ...], float]:
-    if len(values) != config.dimension:
-        raise ValueError("vector dimension mismatch")
-    normalized = tuple(float(value) for value in values)
-    if not all(math.isfinite(value) for value in normalized):
-        raise ValueError("vector must be finite")
-    norm = math.sqrt(sum(value * value for value in normalized))
-    if norm == 0 or not math.isfinite(norm):
-        raise ValueError("vector must be finite and nonzero")
-    if config.normalized and abs(norm - 1) > 1e-5:
-        raise ValueError("vector must have unit norm")
-    return normalized, norm
+def _rank_candidates(
+    candidates: Sequence[tuple[float, str, CanonicalEvidence]],
+    *,
+    top_k: int,
+    policy: RankingPolicy,
+    query_text: str | None,
+    paper_ids: Sequence[str] | None,
+) -> list[tuple[float, str, CanonicalEvidence]]:
+    boosted_modalities = (
+        set(detect_query_modalities(query_text))
+        if policy in (RankingPolicy.QUERY_AWARE, RankingPolicy.PAPER_SCOPED) and query_text
+        else set()
+    )
+
+    def _sort_key(entry: tuple[float, str, CanonicalEvidence]) -> tuple[float, str, str, str]:
+        score, rep_id, item = entry
+        bonus = MODALITY_CUE_BOOST if item.modality in boosted_modalities else 0.0
+        return (-(score + bonus), item.ownership.paper_id, item.evidence_id, rep_id)
+
+    ordered = sorted(candidates, key=_sort_key)
+    distinct_papers = list(dict.fromkeys(paper_ids)) if paper_ids is not None else []
+    if policy != RankingPolicy.PAPER_SCOPED or len(distinct_papers) < 2:
+        return ordered[:top_k]
+
+    by_paper: dict[str, list[tuple[float, str, CanonicalEvidence]]] = defaultdict(list)
+    for entry in ordered:
+        by_paper[entry[2].ownership.paper_id].append(entry)
+
+    active_papers = sorted(
+        (pid for pid in distinct_papers if by_paper.get(pid)),
+        key=lambda pid: _sort_key(by_paper[pid][0]),
+    )
+    chosen: list[tuple[float, str, CanonicalEvidence]] = []
+    chosen_ids: set[tuple[str, str]] = set()
+    for _ in range(PAPER_SCOPED_ROUNDS):
+        for pid in active_papers:
+            if len(chosen) >= top_k:
+                break
+            for entry in by_paper[pid]:
+                key = (entry[2].ownership.document_id, entry[2].evidence_id)
+                if key not in chosen_ids:
+                    chosen.append(entry)
+                    chosen_ids.add(key)
+                    break
+
+    for entry in ordered:
+        if len(chosen) >= top_k:
+            break
+        key = (entry[2].ownership.document_id, entry[2].evidence_id)
+        if key not in chosen_ids:
+            chosen.append(entry)
+            chosen_ids.add(key)
+    return chosen[:top_k]
 
 
 class SQLiteEvidenceRetriever:
@@ -87,7 +143,7 @@ class SQLiteEvidenceRetriever:
 
             expected_pairs = {(item.evidence_id, item.representation_id) for item in coverage.expected}
             submitted_pairs: set[tuple[str, str]] = set()
-            prepared: list[tuple[str, str, str, str, str]] = []
+            prepared: list[tuple[str, str, str, str, str, bytes]] = []
             for evidence_id, representation_id, values in records:
                 item = evidence.get(evidence_id)
                 if item is None:
@@ -99,9 +155,16 @@ class SQLiteEvidenceRetriever:
                     raise ValueError("duplicate representation")
                 if pair not in expected_pairs:
                     raise ValueError("unexpected representation in submitted vectors")
-                vector, _ = _vector(values, config)
+                vector_blob = encode_vector_f32le(
+                    values,
+                    dimension=config.dimension,
+                    normalized=config.normalized,
+                    vector_format=VECTOR_FORMAT_FLOAT32_LE,
+                )
                 submitted_pairs.add(pair)
-                prepared.append((evidence_id, representation_id, item.modality, _digest(item), json.dumps(vector)))
+                prepared.append(
+                    (evidence_id, representation_id, item.modality, _digest(item), VECTOR_FORMAT_FLOAT32_LE, vector_blob)
+                )
 
             if submitted_pairs != expected_pairs:
                 raise ValueError("submitted vectors do not match expected coverage inventory")
@@ -134,7 +197,7 @@ class SQLiteEvidenceRetriever:
             ).fetchone()
             if existing is not None:
                 saved_vectors = db.execute(
-                    "SELECT evidence_id,representation_id,modality,source_content_sha256,vector_json "
+                    "SELECT evidence_id,representation_id,modality,source_content_sha256,vector_format,vector_blob "
                     "FROM retrieval_vectors WHERE workspace_id=? AND index_id=? "
                     "ORDER BY evidence_id,representation_id",
                     (workspace_id, index_id),
@@ -185,7 +248,7 @@ class SQLiteEvidenceRetriever:
                 ),
             )
             for row in prepared:
-                db.execute("INSERT INTO retrieval_vectors VALUES (?,?,?,?,?,?,?)", (workspace_id, index_id, *row))
+                db.execute("INSERT INTO retrieval_vectors VALUES (?,?,?,?,?,?,?,?)", (workspace_id, index_id, *row))
             for row in prepared_exclusions:
                 db.execute(
                     "INSERT INTO retrieval_exclusions VALUES (?,?,?,?,?)",
@@ -235,6 +298,8 @@ class SQLiteEvidenceRetriever:
         modalities: Sequence[str] | None = None,
         index_id: str | None = None,
         require_runtime_bound: bool = False,
+        ranking_policy: RankingPolicy | str = RankingPolicy.RAW_COSINE,
+        query_text: str | None = None,
     ) -> tuple[ResolvedEvidenceHit, ...]:
         if (
             not workspace_id
@@ -247,7 +312,15 @@ class SQLiteEvidenceRetriever:
             raise ValueError("invalid retrieval scope")
         if modalities is not None and (not modalities or any(m not in ("text", "table", "figure") for m in modalities)):
             raise ValueError("invalid modality selection")
-        query, query_norm = _vector(query_vector, config)
+        policy = RankingPolicy(ranking_policy)
+        if policy == RankingPolicy.PAPER_SCOPED and paper_ids is None:
+            raise ValueError("paper_scoped ranking requires explicit paper_ids")
+        query, query_norm = validate_query_vector(
+            query_vector,
+            dimension=config.dimension,
+            normalized=config.normalized,
+            as_float32=True,
+        )
         args: list[object] = [workspace_id, config.identity, config.dimension]
         sql = (
             "SELECT v.*,i.document_id,i.snapshot_id,d.paper_id "
@@ -274,6 +347,7 @@ class SQLiteEvidenceRetriever:
             args.extend(modalities)
 
         completed_by_document: dict[str, CompletedExtraction] = {}
+        evidence_by_document: dict[str, dict[str, CanonicalEvidence]] = {}
         best: dict[tuple[str, str], tuple[float, str, CanonicalEvidence]] = {}
         with self.repository.database.transaction(immediate=False) as db:
             selected = None
@@ -322,6 +396,9 @@ class SQLiteEvidenceRetriever:
                 if latest.snapshot.snapshot_id != selected["snapshot_id"]:
                     raise PersistenceValidationError("index is stale")
                 completed_by_document[selected["document_id"]] = latest
+                evidence_by_document[selected["document_id"]] = {
+                    e.evidence_id: e for e in latest.collection.evidence
+                }
             else:
                 competing = db.execute(
                     "SELECT 1 FROM retrieval_indexes "
@@ -338,15 +415,17 @@ class SQLiteEvidenceRetriever:
             for row in rows:
                 document_id = row["document_id"]
                 if document_id not in completed_by_document:
-                    completed_by_document[document_id] = self.repository.latest_completed_on(
-                        db, workspace_id, document_id
-                    )
+                    latest = self.repository.latest_completed_on(db, workspace_id, document_id)
+                    completed_by_document[document_id] = latest
+                    evidence_by_document[document_id] = {
+                        e.evidence_id: e for e in latest.collection.evidence
+                    }
                 completed = completed_by_document[document_id]
                 if completed.snapshot.snapshot_id != row["snapshot_id"]:
                     if index_id is not None:
                         raise PersistenceValidationError("index is stale")
                     continue
-                item = next((e for e in completed.collection.evidence if e.evidence_id == row["evidence_id"]), None)
+                item = evidence_by_document[document_id].get(row["evidence_id"])
                 if (
                     item is None
                     or item.modality != row["modality"]
@@ -355,20 +434,28 @@ class SQLiteEvidenceRetriever:
                 ):
                     raise PersistenceValidationError("vector source binding is invalid")
                 try:
-                    vector, norm = _vector(json.loads(row["vector_json"]), config)
+                    vector, norm = decode_vector_f32le(
+                        row["vector_blob"],
+                        dimension=config.dimension,
+                        normalized=config.normalized,
+                        vector_format=row["vector_format"],
+                    )
                 except (ValueError, TypeError, OverflowError) as exc:
                     raise PersistenceValidationError("stored vector is invalid") from exc
-                score = sum(a * b for a, b in zip(query, vector)) / (query_norm * norm)
+                score = sum(map(operator.mul, query, vector)) / (query_norm * norm)
                 key = (document_id, item.evidence_id)
                 candidate = (score, row["representation_id"], item)
                 previous = best.get(key)
                 if previous is None or (-score, candidate[1]) < (-previous[0], previous[1]):
                     best[key] = candidate
 
-        ordered = sorted(
-            best.values(),
-            key=lambda value: (-value[0], value[2].ownership.paper_id, value[2].evidence_id, value[1]),
-        )[:top_k]
+        ordered = _rank_candidates(
+            tuple(best.values()),
+            top_k=top_k,
+            policy=policy,
+            query_text=query_text,
+            paper_ids=paper_ids,
+        )
         return tuple(
             ResolvedEvidenceHit(EvidenceRetrievalHit(value[2].evidence_id, rank, value[0]), value[2])
             for rank, value in enumerate(ordered, 1)

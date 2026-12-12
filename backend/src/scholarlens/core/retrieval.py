@@ -3,9 +3,42 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass
+from enum import Enum
 from typing import Any, Protocol, Sequence
 from scholarlens.core.models import ResolvedEvidenceHit
+
+
+class RankingPolicy(str, Enum):
+    """Explicit retrieval ranking policy."""
+
+    RAW_COSINE = "raw_cosine"
+    QUERY_AWARE = "query_aware"
+    PAPER_SCOPED = "paper_scoped"
+
+
+MODALITY_CUE_BOOST = 0.05
+PAPER_SCOPED_ROUNDS = 2
+
+_TABLE_CUE_RE = re.compile(
+    r"\b(?:table|tables|row|rows|column|columns|metric|metrics|bleu|iou|throughput|error rates?|comparison table|runtime characteristics)\b",
+    re.IGNORECASE,
+)
+_FIGURE_CUE_RE = re.compile(
+    r"\b(?:figure|figures|diagram|diagrams|chart|charts|schematic|flowchart|visual|visuals|illustration|plot|network diagram)\b",
+    re.IGNORECASE,
+)
+
+
+def detect_query_modalities(query_text: str) -> tuple[str, ...]:
+    """Detect generic table/figure surface cues from query text without paper-specific rules."""
+    boosted: list[str] = []
+    if _TABLE_CUE_RE.search(query_text):
+        boosted.append("table")
+    if _FIGURE_CUE_RE.search(query_text):
+        boosted.append("figure")
+    return tuple(boosted)
 
 
 @dataclass(frozen=True)
@@ -185,4 +218,6 @@ class MultimodalEmbedder(Protocol):
 class EvidenceRetriever(Protocol):
     def query(self, workspace_id: str, query_vector: Sequence[float], config: EmbeddingConfiguration, *,
               top_k: int, paper_ids: Sequence[str] | None = None,
-              modalities: Sequence[str] | None = None, index_id: str | None = None) -> tuple[ResolvedEvidenceHit, ...]: ...
+              modalities: Sequence[str] | None = None, index_id: str | None = None,
+              ranking_policy: RankingPolicy | str = RankingPolicy.RAW_COSINE,
+              query_text: str | None = None) -> tuple[ResolvedEvidenceHit, ...]: ...

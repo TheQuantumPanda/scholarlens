@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from scholarlens.core.models import ResolvedEvidenceHit
-from scholarlens.core.retrieval import EmbeddingConfiguration, EmbeddingOutput, IndexCoverage, MultimodalEmbedder
+from scholarlens.core.retrieval import EmbeddingConfiguration, EmbeddingOutput, IndexCoverage, MultimodalEmbedder, RankingPolicy
 from scholarlens.embedding.errors import EmbeddingInputValidationError, EmbeddingRuntimeError
 from scholarlens.embedding.planning import DEFAULT_MAX_TEXT_CHARS, plan_document_representations
 from scholarlens.storage.repository import LocalRepository
@@ -143,11 +143,20 @@ class LocalEmbeddingService:
         paper_ids: Sequence[str] | None = None,
         modalities: Sequence[str] | None = None,
         index_id: str | None = None,
+        ranking_policy: RankingPolicy | str = RankingPolicy.RAW_COSINE,
     ) -> tuple[ResolvedEvidenceHit, ...]:
         if not isinstance(query_text, str) or not query_text.strip():
             raise EmbeddingInputValidationError("query text must be non-empty")
         if len(query_text) > self.max_text_chars:
             raise EmbeddingInputValidationError(f"query exceeds max_text_chars={self.max_text_chars}")
+        policy = RankingPolicy(ranking_policy)
+        if policy == RankingPolicy.PAPER_SCOPED and (
+            paper_ids is None
+            or not paper_ids
+            or len(set(paper_ids)) != len(paper_ids)
+            or any(not p for p in paper_ids)
+        ):
+            raise ValueError("paper_scoped ranking requires explicit paper_ids")
 
         raw_vector = self.embedder.embed_query(query_text)
         config = self.embedder.configuration
@@ -163,4 +172,6 @@ class LocalEmbeddingService:
             modalities=modalities,
             index_id=index_id,
             require_runtime_bound=True,
+            ranking_policy=policy,
+            query_text=query_text,
         )

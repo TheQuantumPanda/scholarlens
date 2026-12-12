@@ -111,7 +111,7 @@ def test_migration_from_populated_v1_and_repeated_initialization(system):
     reopened.initialize()
     assert reopened.latest_completed("w", document.document_id).collection.evidence == (evidence,)
     with reopened.database.connection() as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 4
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert {
             "retrieval_indexes",
@@ -138,6 +138,23 @@ def test_migration_from_v2_to_v3(system):
     with sqlite3.connect(path) as db:
         db.execute("DROP TABLE retrieval_representations")
         db.execute("ALTER TABLE retrieval_indexes DROP COLUMN runtime_manifest_json")
+        # Restore v2 retrieval_vectors(vector_json) layout for v2 -> v3 -> v4 upgrade test.
+        db.execute("ALTER TABLE retrieval_vectors RENAME TO retrieval_vectors_tmp")
+        db.execute(
+            "CREATE TABLE retrieval_vectors ("
+            "workspace_id TEXT NOT NULL, index_id TEXT NOT NULL, evidence_id TEXT NOT NULL, "
+            "representation_id TEXT NOT NULL, modality TEXT NOT NULL, "
+            "source_content_sha256 TEXT NOT NULL, vector_json TEXT NOT NULL, "
+            "PRIMARY KEY(workspace_id,index_id,evidence_id,representation_id), "
+            "FOREIGN KEY(workspace_id,index_id) REFERENCES retrieval_indexes(workspace_id,index_id) ON DELETE CASCADE)"
+        )
+        db.execute(
+            "INSERT INTO retrieval_vectors "
+            "SELECT workspace_id, index_id, evidence_id, representation_id, modality, source_content_sha256, '[1.0, 0.0]' "
+            "FROM retrieval_vectors_tmp"
+        )
+        db.execute("DROP TABLE retrieval_vectors_tmp")
+        db.execute("CREATE INDEX retrieval_vectors_scope ON retrieval_vectors(workspace_id,modality,index_id)")
         db.execute("PRAGMA user_version=2")
     reopened = LocalRepository(SQLiteDatabase(path), AssetStore(root))
     reopened.initialize()
@@ -147,7 +164,7 @@ def test_migration_from_v2_to_v3(system):
     with pytest.raises(PersistenceValidationError, match="requires rebuilding"):
         engine.query("w", (1, 0), config(), index_id="migrated-vector", require_runtime_bound=True)
     with reopened.database.connection() as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 4
         cols = {row[1] for row in db.execute("PRAGMA table_info(retrieval_indexes)").fetchall()}
         assert "runtime_manifest_json" in cols
         assert (
