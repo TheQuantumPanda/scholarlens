@@ -29,6 +29,17 @@ def _digest(value: object) -> str:
     return hashlib.sha256(body.encode("utf-8")).hexdigest()
 
 
+def _authorization_key(authorization: "OperationAuthorization") -> str:
+    return _digest({"workspace_id": authorization.workspace_id,
+        "paper_ids": authorization.paper_ids,
+        "permitted_evidence_ids": authorization.permitted_evidence_ids,
+        "permitted_representations": authorization.permitted_representations,
+        "permitted_caption_relationships": authorization.permitted_caption_relationships,
+        "stages": [item.model_dump(mode="json") for item in authorization.stages],
+        "max_request_attempts": authorization.max_request_attempts,
+        "max_reserved_tokens": authorization.max_reserved_tokens})
+
+
 def representation_permission(evidence_id: str, modality: str, content_sha256: str) -> str:
     return f"{evidence_id}:{modality}:{content_sha256}"
 
@@ -298,14 +309,151 @@ class ResearchInferenceScheduler:
         self._events: dict[str, list[tuple[float, int, str]]] = {key: [] for key in self._rate_limits}
         self._cooldown_until: dict[str, float] = {key: 0.0 for key in self._rate_limits}
         self._pending_approvals: dict[str, tuple[tuple[str, str, str, str, str, str, str], str, str, int]] = {}
+        self._pending_authorization_keys: set[str] = set()
         self._durable_attempts: dict[str, dict[str, object]] = {}
         self._lock = asyncio.Lock()
         for registration in registrations:
             if registration.bind_scheduler is not None:
                 registration.bind_scheduler(self._scheduler_id, self._approval_seal)
 
-    async def authorize_operation(self, authorization: OperationAuthorization) -> str:
+    async def authorize_operation(self, authorization: OperationAuthorization, *,
+                                  expected_receipt_id: str | None = None) -> str:
         """Obtain backend consent for an intent; caller-supplied approval records are not accepted."""
+        authorization = OperationAuthorization.model_validate(authorization.model_dump(mode="python"))
+        if not authorization.purpose.startswith("structured_analysis:"):
+            return await self._authorize_operation_reserved(authorization,
+                expected_receipt_id=expected_receipt_id)
+        authorization_key = _authorization_key(authorization)
+        async with self._lock:
+            if authorization_key in self._pending_authorization_keys or any(
+                    _authorization_key(item.authorization) == authorization_key and
+                    item.state not in {"revoked", "cancelled", "expired"}
+                    for item in self._operations.values()):
+                raise PermissionError("an equivalent paper authorization is already pending or durable")
+            for existing_operation_id in self._persistence.list_operation_ids(authorization.workspace_id):
+                try:
+                    contract = self._persistence.load_operation_contract(authorization.workspace_id,
+                        existing_operation_id)
+                    persisted_authorization = self._persistence.load_authorization(authorization.workspace_id,
+                        contract.authorization_id)
+                    persisted_state = self._persistence.load_operation_state(authorization.workspace_id,
+                        existing_operation_id)
+                except Exception:
+                    continue
+                if (persisted_state.state not in {"revoked", "cancelled", "expired"} and
+                        _authorization_key(persisted_authorization) == authorization_key):
+                    raise PermissionError("an equivalent paper authorization is already pending or durable")
+            self._pending_authorization_keys.add(authorization_key)
+        try:
+            return await self._authorize_operation_reserved(authorization,
+                expected_receipt_id=expected_receipt_id)
+        finally:
+            async with self._lock:
+                self._pending_authorization_keys.discard(authorization_key)
+
+    async def authorize_operations_atomically(self, authorizations: tuple[OperationAuthorization, ...], *,
+                                               expected_receipt_ids: tuple[str, ...]) -> tuple[str, ...]:
+        """Confirm every exact paper receipt, then durably activate the full set in one SQLite transaction."""
+        checked = tuple(OperationAuthorization.model_validate(item.model_dump(mode="python"))
+            for item in authorizations)
+        if (not checked or len(checked) != len(expected_receipt_ids) or
+                len({item.workspace_id for item in checked}) != 1 or
+                any(not item.purpose.startswith("structured_analysis:") or len(item.paper_ids) != 1
+                    for item in checked) or len({item.paper_ids[0] for item in checked}) != len(checked)):
+            raise PermissionError("atomic authorization requires unique exact paper operations")
+        keys = tuple(_authorization_key(item) for item in checked)
+        async with self._lock:
+            if len(set(keys)) != len(keys) or any(key in self._pending_authorization_keys for key in keys):
+                raise PermissionError("paper authorization is already pending")
+            for key, authorization in zip(keys, checked):
+                if any(_authorization_key(item.authorization) == key and item.state not in
+                        {"revoked", "cancelled", "expired"} for item in self._operations.values()):
+                    raise PermissionError("equivalent paper authorization is already durable")
+                for persisted_id in self._persistence.list_operation_ids(authorization.workspace_id):
+                    try:
+                        contract = self._persistence.load_operation_contract(authorization.workspace_id, persisted_id)
+                        persisted_auth = self._persistence.load_authorization(authorization.workspace_id,
+                            contract.authorization_id)
+                        persisted_state = self._persistence.load_operation_state(authorization.workspace_id, persisted_id)
+                    except Exception:
+                        continue
+                    if (persisted_state.state not in {"revoked", "cancelled", "expired"} and
+                            _authorization_key(persisted_auth) == key):
+                        raise PermissionError("equivalent paper authorization is already durable")
+            self._pending_authorization_keys.update(keys)
+        try:
+            confirmations = []
+            for authorization, expected_id in zip(checked, expected_receipt_ids):
+                if authorization.expires_at <= self._now():
+                    raise PermissionError("authorization is already expired")
+                for permission in authorization.stages:
+                    registration = self._registrations.get(permission.model_configuration_identity)
+                    if (registration is None or permission.provider_id != registration.provider_id or
+                            permission.capability_profile_identity != validate_profile(registration.capability_profile).identity or
+                            permission.accounting_policy_identity != validate_policy(registration.accounting_policy).identity):
+                        raise PermissionError("authorization stage configuration is not registered")
+                confirmation = await self._consent_provider.obtain_consent(authorization)
+                if confirmation is None:
+                    raise PermissionError("operation was not authorized")
+                confirmation = ConsentConfirmation.model_validate(confirmation.model_dump(mode="python"))
+                if (confirmation.authorization_identity != authorization.identity or
+                        confirmation.receipt_id != expected_id or authorization.expires_at <= self._now()):
+                    raise PermissionError("paper consent receipt differs from its batch-bound authorization")
+                confirmations.append(confirmation)
+            if len({item.receipt_id for item in confirmations}) != len(confirmations):
+                raise PermissionError("consent receipt was reused")
+            from scholarlens.storage.research import (ResearchAuthorizationContract,
+                ResearchOperationContract, ResearchOperationState, ResearchStageContract, ResearchStageState, _sha256)
+            now_utc = self._durable_time()
+            records = []
+            operation_ids = []
+            for authorization, confirmation in zip(checked, confirmations):
+                operation_id = "op_" + secrets.token_hex(16)
+                operation_ids.append(operation_id)
+                expiry = now_utc + timedelta(seconds=authorization.expires_at - self._now())
+                durable_auth = ResearchAuthorizationContract.build(workspace_id=authorization.workspace_id,
+                    authorization_id="auth_" + secrets.token_hex(16), purpose=authorization.purpose,
+                    paper_ids=authorization.paper_ids, permitted_evidence_ids=authorization.permitted_evidence_ids,
+                    permitted_representations=authorization.permitted_representations,
+                    permitted_caption_relationships=authorization.permitted_caption_relationships,
+                    stages=authorization.stages, max_request_attempts=authorization.max_request_attempts,
+                    max_reserved_tokens=authorization.max_reserved_tokens,
+                    consent_receipt_identity=_sha256(confirmation.receipt_id.encode("utf-8")),
+                    issued_at_utc=now_utc, expires_at_utc=expiry)
+                durable_operation = ResearchOperationContract.build(workspace_id=authorization.workspace_id,
+                    operation_id=operation_id, authorization_id=durable_auth.authorization_id,
+                    manifest_id=None, created_at_utc=now_utc)
+                initial = ResearchOperationState(workspace_id=authorization.workspace_id, operation_id=operation_id,
+                    state="authorized", request_attempts=0, reserved_tokens=0, state_version=1, updated_at_utc=now_utc)
+                stage_records = []
+                for permission in authorization.stages:
+                    registration = self._registrations[permission.model_configuration_identity]
+                    contract = ResearchStageContract.build(workspace_id=authorization.workspace_id,
+                        operation_id=operation_id, stage_id=permission.stage,
+                        configuration_identity=registration.configuration_identity,
+                        capability_profile_identity=permission.capability_profile_identity,
+                        accounting_policy_identity=permission.accounting_policy_identity,
+                        stage_permission=permission, created_at_utc=now_utc)
+                    stage_records.append((contract, ResearchStageState(workspace_id=authorization.workspace_id,
+                        operation_id=operation_id, stage_id=permission.stage, state="pending", state_version=1,
+                        updated_at_utc=now_utc)))
+                records.append((durable_auth, durable_operation, initial, tuple(stage_records)))
+            self._persistence.save_authorized_operations(tuple(records))
+            async with self._lock:
+                self._used_consent_receipts.update(item.receipt_id for item in confirmations)
+                for operation_id, authorization, durable_auth in zip(operation_ids, checked,
+                        (item[0] for item in records)):
+                    operation = _Operation(operation_id, authorization)
+                    operation.durable_authorization_identity = durable_auth.authorization_identity
+                    operation.durable_stage_versions = {item.stage: 1 for item in authorization.stages}
+                    self._operations[operation_id] = operation
+            return tuple(operation_ids)
+        finally:
+            async with self._lock:
+                self._pending_authorization_keys.difference_update(keys)
+
+    async def _authorize_operation_reserved(self, authorization: OperationAuthorization, *,
+                                            expected_receipt_id: str | None) -> str:
         authorization = OperationAuthorization.model_validate(authorization.model_dump(mode="python"))
         for stage_permission in authorization.stages:
             registration = self._registrations.get(stage_permission.model_configuration_identity)
@@ -327,6 +475,8 @@ class ResearchInferenceScheduler:
         receipt = ConsentConfirmation.model_validate(receipt.model_dump(mode="python"))
         if receipt.authorization_identity != authorization.identity:
             raise PermissionError("consent receipt does not bind this operation intent")
+        if expected_receipt_id is not None and receipt.receipt_id != expected_receipt_id:
+            raise PermissionError("scheduler consent receipt differs from the batch-bound paper receipt")
         if authorization.expires_at <= self._now():
             raise PermissionError("authorization expired while awaiting consent")
         operation_id = "op_" + secrets.token_hex(16)
@@ -375,6 +525,76 @@ class ResearchInferenceScheduler:
             operation.durable_stage_versions = {permission.stage: 1 for permission in authorization.stages}
             self._operations[operation_id] = operation
         return operation_id
+
+    def registered_client(self, configuration_identity: str) -> ResearchClientRegistration:
+        """Return a trusted registered client profile for local workflow planning."""
+        registration = self._registrations.get(configuration_identity)
+        if registration is None:
+            raise PermissionError("model configuration is not registered")
+        return registration
+
+    def uses_consent_provider(self, provider: ConsentProvider) -> bool:
+        """Allow a workflow to verify it shares its trusted receipt boundary with this scheduler."""
+        return self._consent_provider is provider
+
+    def operation_authorization(self, operation_id: str) -> OperationAuthorization:
+        """Return the immutable in-memory authorization reconstructed from durable records."""
+        operation = self._operations.get(operation_id)
+        if operation is None:
+            raise PermissionError("unknown operation")
+        return OperationAuthorization.model_validate(operation.authorization.model_dump(mode="python"))
+
+    def matching_stage_operations(self, *, workspace_id: str, paper_id: str, stage: str,
+                                  request_identity: str, payload_identity: str,
+                                  manifest_id: str, configuration_identity: str,
+                                  capability_profile_identity: str,
+                                  accounting_policy_identity: str) -> tuple[str, ...]:
+        """Find durable operations already bound to the exact request, without dispatching."""
+        matches = []
+        for operation_id in self._persistence.list_operation_ids(workspace_id):
+            try:
+                operation = self._persistence.load_operation_contract(workspace_id, operation_id)
+                authorization = self._persistence.load_authorization(workspace_id, operation.authorization_id)
+                stage_contract, _state = self._persistence.load_stage(workspace_id, operation_id, stage)
+                operation_state = self._persistence.load_operation_state(workspace_id, operation_id)
+            except Exception:
+                continue
+            if (_state.state in {"cancelled", "revoked", "expired"} or
+                    operation_state.state in {"cancelled", "revoked", "expired"}):
+                continue
+            permission = stage_contract.stage_permission
+            if (authorization.paper_ids == (paper_id,) and authorization.workspace_id == workspace_id and
+                    permission.stage == stage and permission.initial_request_identity == request_identity and
+                    permission.initial_payload_identity == payload_identity and
+                    stage_contract.configuration_identity == configuration_identity and
+                    stage_contract.capability_profile_identity == capability_profile_identity and
+                    stage_contract.accounting_policy_identity == accounting_policy_identity and
+                    authorization.purpose.startswith("structured_analysis:") and
+                    operation.manifest_id in (None, manifest_id)):
+                matches.append(operation_id)
+        return tuple(matches)
+
+    def matching_historical_stage_operations(self, *, workspace_id: str, paper_id: str, stage: str,
+                                             request_identity: str, payload_identity: str,
+                                             manifest_id: str) -> tuple[str, ...]:
+        """Find exact historical request attempts without declaring current cache eligibility."""
+        matches = []
+        for operation_id in self._persistence.list_operation_ids(workspace_id):
+            try:
+                operation = self._persistence.load_operation_contract(workspace_id, operation_id)
+                authorization = self._persistence.load_authorization(workspace_id, operation.authorization_id)
+                stage_contract, stage_state = self._persistence.load_stage(workspace_id, operation_id, stage)
+                operation_state = self._persistence.load_operation_state(workspace_id, operation_id)
+            except Exception:
+                continue
+            permission = stage_contract.stage_permission
+            if (authorization.paper_ids == (paper_id,) and authorization.workspace_id == workspace_id and
+                    permission.stage == stage and permission.initial_request_identity == request_identity and
+                    permission.initial_payload_identity == payload_identity and
+                    authorization.purpose.startswith("structured_analysis:") and
+                    operation.manifest_id in (None, manifest_id)):
+                matches.append(operation_id)
+        return tuple(matches)
 
     def operation_state(self, operation_id: str) -> OperationState:
         operation = self._operations.get(operation_id)
