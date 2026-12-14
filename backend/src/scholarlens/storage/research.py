@@ -711,6 +711,72 @@ class ResearchPersistence:
                     state.workspace_id, state.operation_id, state.stage_id, state.state,
                     state.state_version, _timestamp(state.updated_at_utc)))
 
+    def save_authorized_operations(self, records) -> None:
+        """Atomically activate a complete set of independently scoped authorized operations."""
+        if not records:
+            raise PersistenceValidationError("authorized operation batch is empty")
+        checked_records = []
+        seen_operations: set[tuple[str, str]] = set()
+        seen_receipts: set[tuple[str, str]] = set()
+        for authorization, operation, initial_state, stages in records:
+            authorization = _revalidate_record(authorization, ResearchAuthorizationContract)
+            operation = _revalidate_record(operation, ResearchOperationContract)
+            initial_state = _revalidate_record(initial_state, ResearchOperationState)
+            if (operation.manifest_id is not None or operation.authorization_id != authorization.authorization_id or
+                    operation.workspace_id != authorization.workspace_id or
+                    (initial_state.workspace_id, initial_state.operation_id, initial_state.state,
+                     initial_state.request_attempts, initial_state.reserved_tokens, initial_state.state_version) !=
+                    (operation.workspace_id, operation.operation_id, "authorized", 0, 0, 1)):
+                raise PersistenceValidationError("authorized batch operation contracts are inconsistent")
+            operation_key = (operation.workspace_id, operation.operation_id)
+            receipt_key = (authorization.workspace_id, authorization.consent_receipt_identity)
+            if operation_key in seen_operations or receipt_key in seen_receipts:
+                raise PersistenceValidationError("authorized batch reuses an operation or receipt")
+            seen_operations.add(operation_key)
+            seen_receipts.add(receipt_key)
+            checked = []
+            for stage, state in stages:
+                stage = _revalidate_record(stage, ResearchStageContract)
+                state = _revalidate_record(state, ResearchStageState)
+                permission = next((item for item in authorization.stages if item.stage == stage.stage_id), None)
+                if ((stage.workspace_id, stage.operation_id, stage.stage_permission) !=
+                        (operation.workspace_id, operation.operation_id, permission) or permission is None or
+                        (state.workspace_id, state.operation_id, state.stage_id, state.state, state.state_version) !=
+                        (operation.workspace_id, operation.operation_id, stage.stage_id, "pending", 1)):
+                    raise PersistenceValidationError("authorized batch stage differs from its paper authorization")
+                checked.append((stage, state))
+            if {stage.stage_id for stage, _ in checked} != {item.stage for item in authorization.stages}:
+                raise PersistenceValidationError("authorized batch stage set is incomplete")
+            checked_records.append((authorization, operation, initial_state, tuple(checked)))
+        workspace_ids = {operation.workspace_id for _, operation, _, _ in checked_records}
+        if len(workspace_ids) != 1:
+            raise PersistenceValidationError("authorized batch crosses workspace scope")
+        with self.database.transaction() as connection:
+            for authorization, operation, initial_state, stages in checked_records:
+                self.repository._require_workspace(connection, operation.workspace_id)
+                connection.execute("INSERT INTO research_authorizations VALUES (?,?,?,?,?,?,?,?)", (
+                    authorization.workspace_id, authorization.authorization_id, authorization.authorization_identity,
+                    authorization.contract_version, binary_safe_dumps(authorization), authorization.consent_receipt_identity,
+                    _timestamp(authorization.issued_at_utc), _timestamp(authorization.expires_at_utc)))
+                connection.execute("INSERT INTO research_operations VALUES (?,?,?,?,?,?,?,?)", (
+                    operation.workspace_id, operation.operation_id, operation.operation_identity,
+                    operation.contract_version, operation.authorization_id, None, binary_safe_dumps(operation),
+                    _timestamp(operation.created_at_utc)))
+                connection.execute("INSERT INTO research_operation_state(workspace_id,operation_id,state,request_attempts,reserved_tokens,state_version,updated_at_utc) VALUES (?,?,?,?,?,?,?)", (
+                    initial_state.workspace_id, initial_state.operation_id, initial_state.state,
+                    initial_state.request_attempts, initial_state.reserved_tokens, initial_state.state_version,
+                    _timestamp(initial_state.updated_at_utc)))
+                connection.execute("INSERT INTO research_operation_source_status VALUES (?,?,?,?)", (
+                    operation.workspace_id, operation.operation_id, "available", _timestamp(initial_state.updated_at_utc)))
+                for stage, state in stages:
+                    connection.execute("INSERT INTO research_stages VALUES (?,?,?,?,?,?,?,?,?,?)", (
+                        stage.workspace_id, stage.operation_id, stage.stage_id, stage.stage_identity,
+                        stage.contract_version, stage.configuration_identity, stage.capability_profile_identity,
+                        stage.accounting_policy_identity, binary_safe_dumps(stage), _timestamp(stage.created_at_utc)))
+                    connection.execute("INSERT INTO research_stage_state VALUES (?,?,?,?,?,?)", (
+                        state.workspace_id, state.operation_id, state.stage_id, state.state,
+                        state.state_version, _timestamp(state.updated_at_utc)))
+
     def checkpoint_dispatch_start(self, *, manifest: PreparedEvidenceManifest, request: PreparedInferenceRequest,
                                   payload: PreparedOutboundPayload, accounting: RequestAccounting,
                                   attempt: ResearchAttemptContract, provider_id: str, now_utc: datetime,
@@ -1140,6 +1206,17 @@ class ResearchPersistence:
         if tuple((item["snapshot_id"], item["evidence_id"]) for item in stored_bindings) != expected_bindings:
             raise PersistenceValidationError("persisted relational source bindings disagree with manifest")
         return validate_prepared_manifest(manifest)
+
+    def load_prepared_manifest(self, workspace_id: str, operation_id: str,
+                               stage_id: str) -> PreparedEvidenceManifest:
+        """Load the authoritative manifest bound by a durable prepared stage."""
+        with self.database.connection() as connection:
+            row = connection.execute("SELECT manifest_id FROM research_prepared_requests "
+                "WHERE workspace_id=? AND operation_id=? AND stage_id=?",
+                (workspace_id, operation_id, stage_id)).fetchone()
+        if row is None:
+            raise NotFoundError("prepared research manifest was not found for this stage")
+        return self.load_manifest(workspace_id, row["manifest_id"])
 
     def save_stage(self, stage: ResearchStageContract, initial_state: ResearchStageState) -> None:
         stage = _revalidate_record(stage, ResearchStageContract)
@@ -1643,6 +1720,14 @@ class ResearchPersistence:
             raise PersistenceValidationError("persisted result provenance disagrees with relational metadata")
         return result, provenance
 
+    def result_ids_for_stage(self, workspace_id: str, operation_id: str, stage_id: str) -> tuple[str, ...]:
+        """List persisted result references for idempotent stage recovery."""
+        with self.database.connection() as connection:
+            rows = connection.execute("SELECT result_id FROM research_results "
+                "WHERE workspace_id=? AND operation_id=? AND stage_id=? ORDER BY created_at_utc,result_id",
+                (workspace_id, operation_id, stage_id)).fetchall()
+        return tuple(row["result_id"] for row in rows)
+
     def load_operation_state(self, workspace_id: str, operation_id: str) -> ResearchOperationState:
         with self.database.connection() as connection:
             row = connection.execute("SELECT * FROM research_operation_state "
@@ -1707,6 +1792,7 @@ class ResearchPersistence:
                     not set(representation_ids).issubset(authorization.permitted_representations) or
                     not set(caption_ids).issubset(authorization.permitted_caption_relationships)):
                 raise PersistenceValidationError("prepared request contains evidence outside operation authorization")
+            self._insert_manifest(connection, manifest, created_at_utc)
             existing = connection.execute("SELECT payload_version,payload_body FROM research_payload_blobs "
                 "WHERE workspace_id=? AND payload_identity=?", (manifest.scope.workspace_id,
                 payload.payload_identity)).fetchone()
