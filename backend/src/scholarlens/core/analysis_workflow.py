@@ -15,7 +15,7 @@ from pydantic import Field, model_validator
 
 from scholarlens.core.accounting import PreparedOutboundPayload, RequestAccounting, account_payload
 from scholarlens.core.analysis import EXTRACTION_GROUPS, ExtractionGroup
-from scholarlens.core.inference import PreparedInferenceRequest
+from scholarlens.core.inference import PreparedInferenceRequest, serialize_manifest_request
 from scholarlens.core.evidence import StrictRecord
 from scholarlens.core.research_evidence import PreparedEvidenceManifest
 from scholarlens.core.research_retrieval import ResearchOrchestrationResult
@@ -180,6 +180,20 @@ class AnalysisGroupResult(StrictRecord):
     result_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     result: ValidatedAnalysisGroup | None = None
     reason: str | None = None
+
+
+class SavedAnalysisGroup(StrictRecord):
+    """Authoritatively reopened historical structured-analysis group result."""
+    paper_id: str
+    group_name: str
+    status: Literal["extracted", "partial_evidence", "insufficient_evidence"]
+    result_id: str = Field(pattern=r"^[0-9a-f]{64}$")
+    operation_id: str
+    attempt_id: str
+    manifest_id: str = Field(pattern=r"^[0-9a-f]{64}$")
+    result: ValidatedAnalysisGroup
+    execution_source: Literal["saved_history"] = "saved_history"
+    representation_exclusions: tuple[str, ...] = ()
 
 
 class AnalysisWorkflowResult(StrictRecord):
@@ -955,6 +969,10 @@ class StructuredAnalysisWorkflow:
         # match; a supplied workflow eligibility flag is never used as authority.
         return checked, current_configuration and cache_binds_result
 
+    def open_saved_group(self, workspace_id: str, result_id: str) -> SavedAnalysisGroup:
+        """Reopen a persisted group historically without requiring a current analysis plan."""
+        return open_saved_analysis_group(self.persistence, workspace_id, result_id)
+
     def _validate_planned_group(self, planned: PlannedGroup, group: ExtractionGroup):
         if any(value is None for value in (planned.manifest, planned.request, planned.payload,
                 planned.accounting, planned.group_identity, planned.configuration_identity,
@@ -1099,4 +1117,88 @@ class StructuredAnalysisWorkflow:
             index_bindings=planned.index_bindings, cache={"result_id": result_id},
             created_at_utc=self.utc_now().astimezone(timezone.utc))
         self.persistence.save_cache(cache)
+
+
+def open_saved_analysis_group(persistence: ResearchPersistence, workspace_id: str,
+                              result_id: str) -> SavedAnalysisGroup:
+    """Reopen and revalidate one persisted analysis group against its exact original request."""
+    result_record = persistence.eligible_reusable_result(workspace_id, result_id,
+        eligibility="verification_candidate")
+    result, provenance = persistence.load_result(workspace_id, result_id)
+    if (result_record != result or result.workspace_id != workspace_id or result.result_id != result_id or
+            result.transport_outcome != "succeeded" or result.application_validation != "valid" or
+            result.semantic_verification != "unverified" or not isinstance(result.result, dict) or
+            provenance.workspace_id != workspace_id or provenance.result_id != result_id or
+            provenance.operation_id != result.operation_id or provenance.stage_id != result.stage_id or
+            provenance.kind != "inference_attempt" or provenance.attempt_id is None):
+        raise ValueError("saved result is not a valid unverified structured analysis group")
+    group = next((item for item in EXTRACTION_GROUPS if item.name == result.stage_id), None)
+    if group is None:
+        raise ValueError("saved result is not a structured analysis extraction group")
+    manifest = validate_authoritative_manifest(persistence.repository,
+        persistence.load_manifest(workspace_id, result.manifest_id))
+    prepared_manifest = persistence.load_prepared_manifest(workspace_id, result.operation_id, group.name)
+    if (prepared_manifest.manifest_id != manifest.manifest_id or
+            manifest.scope.workspace_id != workspace_id or len(manifest.scope.paper_ids) != 1):
+        raise ValueError("saved analysis manifest scope disagrees with its prepared stage")
+    if manifest.capacity_exclusions or not manifest.representations or not manifest.aliases:
+        raise ValueError("saved analysis manifest has no valid dispatchable representations")
+    paper_id = manifest.scope.paper_ids[0]
+    operation = persistence.load_operation_contract(workspace_id, result.operation_id)
+    authorization = persistence.load_authorization(workspace_id, operation.authorization_id)
+    stage, stage_state = persistence.load_stage(workspace_id, result.operation_id, group.name)
+    permission = stage.stage_permission
+    if (operation.workspace_id != workspace_id or operation.manifest_id not in (None, manifest.manifest_id) or
+            authorization.workspace_id != workspace_id or authorization.paper_ids != (paper_id,) or
+            not authorization.purpose.startswith("structured_analysis:") or
+            stage_state.state != "completed" or permission.stage != group.name or
+            permission not in authorization.stages or
+            (permission.model_configuration_identity, permission.capability_profile_identity,
+             permission.accounting_policy_identity) != (
+                stage.configuration_identity, stage.capability_profile_identity,
+                stage.accounting_policy_identity)):
+        raise ValueError("saved analysis lacks an exact completed paper-scoped authorization and stage")
+    request, payload, accounting = persistence.load_prepared_request(
+        workspace_id, result.operation_id, group.name, manifest)
+    request = validate_authoritative_request(manifest, request)
+    if (request.manifest_id != manifest.manifest_id or
+            permission.initial_request_identity not in (None, request.request_identity) or
+            permission.initial_payload_identity not in (None, payload.payload_identity) or
+            accounting.capacity_exceeded or
+            accounting.total_token_reservation > authorization.max_reserved_tokens):
+        raise ValueError("saved analysis request or accounting disagrees with its stage authorization")
+    expected_request = serialize_manifest_request(
+        manifest,
+        selected_aliases=tuple(item.alias for item in manifest.aliases),
+        prompt=group_prompt(group),
+        settings=request.settings,
+        response_schema=response_model(group).model_json_schema(),
+    )
+    if expected_request != request:
+        raise ValueError("saved analysis request differs from its exact original manifest and group contract")
+    attempt = persistence.load_attempt(workspace_id, provenance.attempt_id)
+    outcome = persistence.load_attempt_outcome(workspace_id, provenance.attempt_id)
+    response = persistence.load_attempt_response(workspace_id, provenance.attempt_id)
+    if (attempt.operation_id, attempt.stage_id, attempt.request_identity, attempt.payload_identity,
+            attempt.accounting_identity, outcome.outcome, response.request_identity) != (
+            result.operation_id, group.name, request.request_identity, payload.payload_identity,
+            accounting_identity(accounting), "succeeded", request.request_identity):
+        raise ValueError("saved analysis provenance does not match its durable attempt and response")
+    stored_group = ValidatedAnalysisGroup.model_validate(result.result, strict=False)
+    stored_group = StructuredAnalysisWorkflow._revalidate_group_payload(stored_group, manifest, paper_id, group)
+    checked = validate_analysis_response(response.content, manifest, group)
+    if checked != stored_group or _digest(checked.model_dump(mode="python")) != _digest(result.result):
+        raise ValueError("saved analysis differs from its revalidated provider response")
+    return SavedAnalysisGroup(
+        paper_id=paper_id,
+        group_name=group.name,
+        status=checked.status,
+        result_id=result_id,
+        operation_id=result.operation_id,
+        attempt_id=provenance.attempt_id,
+        manifest_id=manifest.manifest_id,
+        result=checked,
+        execution_source="saved_history",
+        representation_exclusions=manifest.exclusions,
+    )
 

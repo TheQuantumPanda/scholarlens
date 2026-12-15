@@ -259,6 +259,28 @@ class ResearchAttemptOutcome(StrictRecord):
         return self
 
 
+CLAIM_VERIFICATION_PERSISTENCE_FORMAT_VERSION = "claim-verification-persistence-v1"
+
+
+def _is_claim_verification_result(result: ResearchResultContract) -> bool:
+    payload = result.result
+    return result.stage_id.startswith("verification_batch_") or (
+        isinstance(payload, dict)
+        and str(payload.get("contract_version", "")).startswith("claim-verification-verdict-")
+    )
+
+
+def _require_supported_claim_verification_format(result: ResearchResultContract) -> None:
+    if (
+        not isinstance(result.result, dict)
+        or result.result.get("persistence_format_version") != CLAIM_VERIFICATION_PERSISTENCE_FORMAT_VERSION
+    ):
+        raise PersistenceValidationError(
+            "unsupported verification persistence format; incompatible intermediate verification records "
+            "cannot qualify as supported premises"
+        )
+
+
 class ResearchResultContract(StrictRecord):
     contract_version: Literal["research-result-v1"] = "research-result-v1"
     workspace_id: str = Field(min_length=1)
@@ -1283,13 +1305,24 @@ class ResearchPersistence:
                 outcome.workspace_id, outcome.attempt_id, outcome.outcome, usage, transport,
                 outcome.failure_category, _timestamp(outcome.completed_at_utc), outcome.contract_version))
 
-    def save_result_bundle(self, result: ResearchResultContract,
-                           dependencies: tuple[ResearchResultDependency, ...] = (), *,
-                           provenance: ResearchResultProvenance) -> None:
+    def _prepare_result_bundle(
+        self,
+        result: ResearchResultContract,
+        dependencies: tuple[ResearchResultDependency, ...] = (),
+        *,
+        provenance: ResearchResultProvenance,
+    ) -> tuple[
+        ResearchResultContract,
+        tuple[ResearchResultDependency, ...],
+        ResearchResultProvenance,
+        str,
+    ]:
         result = _revalidate_record(result, ResearchResultContract)
         provenance = _revalidate_record(provenance, ResearchResultProvenance)
-        dependencies = tuple(ResearchResultDependency.model_validate(item.model_dump(mode="python"))
-                            for item in dependencies)
+        dependencies = tuple(
+            ResearchResultDependency.model_validate(item.model_dump(mode="python"))
+            for item in dependencies
+        )
         if any((item.workspace_id, item.result_id) != (result.workspace_id, result.result_id)
                for item in dependencies):
             raise OwnershipError("result dependency belongs to a different workspace or result")
@@ -1299,92 +1332,128 @@ class ResearchPersistence:
         if provenance.kind == "local" and result.transport_outcome != "not_dispatched":
             raise PersistenceValidationError("local result provenance cannot claim a provider outcome")
         payload = binary_safe_dumps(result.result)
-        with self.database.transaction() as connection:
-            seen_dependency_numbers = set()
-            for dependency in dependencies:
-                if dependency.dependency_number in seen_dependency_numbers:
-                    raise PersistenceValidationError("result dependencies contain duplicate ordering numbers")
-                seen_dependency_numbers.add(dependency.dependency_number)
-                if dependency.dependency_kind == "result":
-                    target_id = dependency.target_result_id
-                    target_row = connection.execute("SELECT 1 FROM research_results WHERE workspace_id=? AND result_id=?",
-                        (result.workspace_id, target_id)).fetchone()
-                    if target_row is None:
-                        raise PersistenceValidationError("required result dependency does not exist in this workspace")
-                    target_result, _ = self.load_result(result.workspace_id, target_id)
-                    base_valid = (target_result.transport_outcome in {"succeeded", "not_dispatched"} and
-                                  target_result.application_validation == "valid")
-                    if dependency.dependency_role == "candidate_input":
-                        role_valid = (target_result.transport_outcome == "succeeded" and
-                            target_result.semantic_verification in {"unverified", "pending", "not_requested"})
-                    elif dependency.dependency_role == "required_premise":
-                        role_valid = (target_result.transport_outcome == "succeeded" and
-                            target_result.semantic_verification == "supported")
-                    else:
-                        role_valid = target_result.semantic_verification in {"supported", "not_requested"}
-                    if not base_valid or not role_valid:
-                        raise PersistenceValidationError("required result dependency is incomplete or ineligible")
-                    if dependency.dependency_role == "candidate_input":
-                        self.validate_prerequisite_results(result.workspace_id, (target_id,),
-                            eligibility="verification_candidate")
-                    elif dependency.dependency_role == "required_premise":
-                        self.validate_prerequisite_results(result.workspace_id, (target_id,),
-                            eligibility="verified_finalization")
-                    cycle = connection.execute("WITH RECURSIVE reaches(result_id) AS (SELECT ? UNION "
-                        "SELECT d.target_result_id FROM research_result_dependencies d JOIN reaches r ON d.result_id=r.result_id "
-                        "WHERE d.workspace_id=? AND d.dependency_kind='result') SELECT 1 FROM reaches WHERE result_id=? LIMIT 1",
-                        (target_id, result.workspace_id, result.result_id)).fetchone()
-                    if cycle is not None:
-                        raise PersistenceValidationError("result dependency would create a circular relationship")
-                elif dependency.dependency_kind == "manifest":
-                    target_manifest = self.load_manifest(result.workspace_id, dependency.manifest_id)
-                    from scholarlens.core.research_scheduler import validate_authoritative_manifest
-                    validate_authoritative_manifest(self.repository, target_manifest)
+        return result, dependencies, provenance, payload
+
+    def _save_result_bundle_in_tx(
+        self,
+        connection: sqlite3.Connection,
+        result: ResearchResultContract,
+        dependencies: tuple[ResearchResultDependency, ...],
+        provenance: ResearchResultProvenance,
+        payload: str,
+    ) -> None:
+        seen_dependency_numbers = set()
+        for dependency in dependencies:
+            if dependency.dependency_number in seen_dependency_numbers:
+                raise PersistenceValidationError("result dependencies contain duplicate ordering numbers")
+            seen_dependency_numbers.add(dependency.dependency_number)
+            if dependency.dependency_kind == "result":
+                target_id = dependency.target_result_id
+                target_row = connection.execute("SELECT 1 FROM research_results WHERE workspace_id=? AND result_id=?",
+                    (result.workspace_id, target_id)).fetchone()
+                if target_row is None:
+                    raise PersistenceValidationError("required result dependency does not exist in this workspace")
+                target_result, _ = self.load_result(result.workspace_id, target_id)
+                base_valid = (target_result.transport_outcome in {"succeeded", "not_dispatched"} and
+                              target_result.application_validation == "valid")
+                if dependency.dependency_role == "candidate_input":
+                    role_valid = (target_result.transport_outcome == "succeeded" and
+                        target_result.semantic_verification in {"unverified", "pending", "not_requested"})
+                elif dependency.dependency_role == "required_premise":
+                    role_valid = (target_result.transport_outcome == "succeeded" and
+                        target_result.semantic_verification == "supported")
+                    if role_valid and _is_claim_verification_result(target_result):
+                        _require_supported_claim_verification_format(target_result)
                 else:
+                    role_valid = target_result.semantic_verification in {"supported", "not_requested"}
+                if not base_valid or not role_valid:
+                    raise PersistenceValidationError("required result dependency is incomplete or ineligible")
+                if dependency.dependency_role == "candidate_input":
+                    self.validate_prerequisite_results(result.workspace_id, (target_id,),
+                        eligibility="verification_candidate")
+                elif dependency.dependency_role == "required_premise":
+                    self.validate_prerequisite_results(result.workspace_id, (target_id,),
+                        eligibility="verified_finalization")
+                cycle = connection.execute("WITH RECURSIVE reaches(result_id) AS (SELECT ? UNION "
+                    "SELECT d.target_result_id FROM research_result_dependencies d JOIN reaches r ON d.result_id=r.result_id "
+                    "WHERE d.workspace_id=? AND d.dependency_kind='result') SELECT 1 FROM reaches WHERE result_id=? LIMIT 1",
+                    (target_id, result.workspace_id, result.result_id)).fetchone()
+                if cycle is not None:
+                    raise PersistenceValidationError("result dependency would create a circular relationship")
+            elif dependency.dependency_kind == "manifest":
+                target_manifest = self.load_manifest(result.workspace_id, dependency.manifest_id)
+                from scholarlens.core.research_scheduler import validate_authoritative_manifest
+                validate_authoritative_manifest(self.repository, target_manifest)
+            else:
+                try:
+                    extraction = self.repository.completed_snapshot(result.workspace_id, dependency.snapshot_id)
+                except Exception:
+                    raise PersistenceValidationError("required evidence dependency source is unavailable") from None
+                evidence_ids = {item.evidence_id for item in extraction.collection.evidence}
+                if dependency.evidence_id not in evidence_ids:
+                    raise PersistenceValidationError("required evidence dependency is absent from its snapshot")
+                with self.database.connection() as source_connection:
+                    assets = source_connection.execute("SELECT asset_id FROM evidence_assets WHERE workspace_id=? AND snapshot_id=? AND evidence_id=?",
+                        (result.workspace_id, dependency.snapshot_id, dependency.evidence_id)).fetchall()
+                for asset in assets:
                     try:
-                        extraction = self.repository.completed_snapshot(result.workspace_id, dependency.snapshot_id)
+                        self.repository.get_asset(result.workspace_id, asset["asset_id"])
                     except Exception:
-                        raise PersistenceValidationError("required evidence dependency source is unavailable") from None
-                    evidence_ids = {item.evidence_id for item in extraction.collection.evidence}
-                    if dependency.evidence_id not in evidence_ids:
-                        raise PersistenceValidationError("required evidence dependency is absent from its snapshot")
-                    with self.database.connection() as source_connection:
-                        assets = source_connection.execute("SELECT asset_id FROM evidence_assets WHERE workspace_id=? AND snapshot_id=? AND evidence_id=?",
-                            (result.workspace_id, dependency.snapshot_id, dependency.evidence_id)).fetchall()
-                    for asset in assets:
-                        try:
-                            self.repository.get_asset(result.workspace_id, asset["asset_id"])
-                        except Exception:
-                            raise PersistenceValidationError("required evidence dependency asset is unavailable") from None
-            if provenance.kind == "inference_attempt":
-                attempt = connection.execute("SELECT a.operation_id,a.stage_id,p.manifest_id,o.outcome "
-                    "FROM research_attempts a JOIN research_prepared_requests p ON p.workspace_id=a.workspace_id "
-                    "AND p.operation_id=a.operation_id AND p.stage_id=a.stage_id "
-                    "LEFT JOIN research_attempt_outcomes o USING(workspace_id,attempt_id) "
-                    "WHERE a.workspace_id=? AND a.attempt_id=?", (result.workspace_id, provenance.attempt_id)).fetchone()
-                if attempt is None or (attempt["operation_id"], attempt["stage_id"], attempt["manifest_id"]) != (
-                        result.operation_id, result.stage_id, result.manifest_id):
-                    raise PersistenceValidationError("result inference attempt does not match its operation stage")
-                expected_transport = {"succeeded": "succeeded", "provider_rejected": "rejected",
-                    "rate_limited": "rejected", "response_unusable": "unknown", "outcome_unknown": "unknown"}.get(attempt["outcome"])
-                if expected_transport is None or result.transport_outcome != expected_transport:
-                    raise PersistenceValidationError("result transport outcome differs from its persisted attempt")
-                if result.transport_outcome == "not_dispatched":
-                    raise PersistenceValidationError("inference-attempt result cannot claim a local transport outcome")
-            connection.execute("INSERT INTO research_result_provenance VALUES (?,?,?,?,?,?,?,?,?)", (
-                provenance.workspace_id, provenance.result_id, provenance.contract_version,
-                provenance.operation_id, provenance.stage_id, provenance.kind, provenance.attempt_id,
-                provenance.provenance_identity, binary_safe_dumps(provenance)))
-            connection.execute("INSERT INTO research_results VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", (
-                result.workspace_id, result.result_id, result.operation_id, result.stage_id,
-                result.manifest_id, result.contract_version, result.transport_outcome,
-                result.application_validation, result.semantic_verification, _sha256(payload.encode("utf-8")),
-                payload, _timestamp(result.created_at_utc)))
-            for dependency in dependencies:
-                connection.execute("INSERT INTO research_result_dependencies VALUES (?,?,?,?,?,?,?,?,?)", (
-                    dependency.workspace_id, dependency.result_id, dependency.dependency_number,
-                    dependency.dependency_kind, dependency.target_result_id, dependency.manifest_id,
-                    dependency.snapshot_id, dependency.evidence_id, dependency.dependency_identity))
+                        raise PersistenceValidationError("required evidence dependency asset is unavailable") from None
+        if provenance.kind == "inference_attempt":
+            attempt = connection.execute("SELECT a.operation_id,a.stage_id,p.manifest_id,o.outcome "
+                "FROM research_attempts a JOIN research_prepared_requests p ON p.workspace_id=a.workspace_id "
+                "AND p.operation_id=a.operation_id AND p.stage_id=a.stage_id "
+                "LEFT JOIN research_attempt_outcomes o USING(workspace_id,attempt_id) "
+                "WHERE a.workspace_id=? AND a.attempt_id=?", (result.workspace_id, provenance.attempt_id)).fetchone()
+            if attempt is None or (attempt["operation_id"], attempt["stage_id"], attempt["manifest_id"]) != (
+                    result.operation_id, result.stage_id, result.manifest_id):
+                raise PersistenceValidationError("result inference attempt does not match its operation stage")
+            expected_transport = {"succeeded": "succeeded", "provider_rejected": "rejected",
+                "rate_limited": "rejected", "response_unusable": "unknown", "outcome_unknown": "unknown"}.get(attempt["outcome"])
+            if expected_transport is None or result.transport_outcome != expected_transport:
+                raise PersistenceValidationError("result transport outcome differs from its persisted attempt")
+            if result.transport_outcome == "not_dispatched":
+                raise PersistenceValidationError("inference-attempt result cannot claim a local transport outcome")
+        connection.execute("INSERT INTO research_result_provenance VALUES (?,?,?,?,?,?,?,?,?)", (
+            provenance.workspace_id, provenance.result_id, provenance.contract_version,
+            provenance.operation_id, provenance.stage_id, provenance.kind, provenance.attempt_id,
+            provenance.provenance_identity, binary_safe_dumps(provenance)))
+        connection.execute("INSERT INTO research_results VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", (
+            result.workspace_id, result.result_id, result.operation_id, result.stage_id,
+            result.manifest_id, result.contract_version, result.transport_outcome,
+            result.application_validation, result.semantic_verification, _sha256(payload.encode("utf-8")),
+            payload, _timestamp(result.created_at_utc)))
+        for dependency in dependencies:
+            connection.execute("INSERT INTO research_result_dependencies VALUES (?,?,?,?,?,?,?,?,?)", (
+                dependency.workspace_id, dependency.result_id, dependency.dependency_number,
+                dependency.dependency_kind, dependency.target_result_id, dependency.manifest_id,
+                dependency.snapshot_id, dependency.evidence_id, dependency.dependency_identity))
+
+    def save_result_bundle(self, result: ResearchResultContract,
+                           dependencies: tuple[ResearchResultDependency, ...] = (), *,
+                           provenance: ResearchResultProvenance) -> None:
+        prepared = self._prepare_result_bundle(result, dependencies, provenance=provenance)
+        with self.database.transaction() as connection:
+            self._save_result_bundle_in_tx(connection, *prepared)
+
+    def save_result_bundles(
+        self,
+        bundles: tuple[tuple[ResearchResultContract, tuple[ResearchResultDependency, ...], ResearchResultProvenance], ...],
+    ) -> None:
+        """Persist multiple validated result bundles atomically in one transaction."""
+        if not bundles:
+            raise PersistenceValidationError("at least one result bundle is required")
+        prepared = tuple(
+            self._prepare_result_bundle(result, dependencies, provenance=provenance)
+            for result, dependencies, provenance in bundles
+        )
+        result_keys = {(item[0].workspace_id, item[0].result_id) for item in prepared}
+        if len(result_keys) != len(prepared):
+            raise PersistenceValidationError("result bundles contain duplicate result identities")
+        with self.database.transaction() as connection:
+            for item in prepared:
+                self._save_result_bundle_in_tx(connection, *item)
 
     def validate_prerequisite_results(self, workspace_id: str, result_ids: tuple[str, ...], *,
                                      eligibility: ResearchResultEligibility = "valid") -> tuple[ResearchResultContract, ...]:
@@ -1415,6 +1484,8 @@ class ResearchPersistence:
                     raise PersistenceValidationError("verification candidate is not an unverified result")
             elif requirement in {"verified_finalization", "supported_premise"} and result.semantic_verification != "supported":
                 raise PersistenceValidationError("verified finalization requires supported prerequisite findings")
+            elif requirement in {"verified_finalization", "supported_premise"} and _is_claim_verification_result(result):
+                _require_supported_claim_verification_format(result)
             elif historical and result.semantic_verification not in {"supported", "not_requested"}:
                 raise PersistenceValidationError("historical prerequisite is unsupported or incomplete")
             operation = self.load_operation_contract(workspace_id, result.operation_id)

@@ -1,0 +1,34 @@
+{
+  "persistence_format_version": "claim-verification-persistence-v1",
+  "storage_contracts": {
+    "schema_version": 8,
+    "result_envelope": "research-result-v1",
+    "result_provenance": "research-result-provenance-v1"
+  },
+  "result_contracts": {
+    "citation_only": "claim-verification-verdict-v1",
+    "supplementary": "claim-verification-verdict-v2"
+  },
+  "continuation_contracts": {
+    "citation_only": "claim-verification-continuation-v1",
+    "supplementary": "claim-verification-continuation-v2"
+  },
+  "internal_contracts": {
+    "candidate": "multimodal-verification-candidate-v1",
+    "supplementary_plan": "multimodal-verification-supplementary-plan-v1",
+    "supplementary_outcome": "multimodal-verification-supplementary-v1",
+    "assembly": "multimodal-verification-evidence-assembly-v2",
+    "prepared_batch": "multimodal-verification-batch-v1",
+    "plan": "multimodal-verification-plan-v2",
+    "decision": "multimodal-verification-decision-v2"
+  },
+  "identity_fixture": {
+    "algorithm": "sha256",
+    "canonical_json": "sorted keys, compact separators, UTF-8, no NaN; normalize bytes as base64; omit the identity field being calculated",
+    "value": {
+      "format_version": "claim-verification-persistence-v1",
+      "fixture": "current-contract"
+    },
+    "sha256": "e378f42e0fe3bbe6b0c83b724512ea3ed908d1ab4c68560df578dd47e5494815"
+  }
+}
