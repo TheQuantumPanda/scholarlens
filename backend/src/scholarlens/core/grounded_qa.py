@@ -642,81 +642,7 @@ class GroundedQAWorkflow:
         return continuation
 
     def _load_continuation(self, workspace_id: str, operation_id: str) -> GroundedQAContinuation:
-        operation = self.persistence.load_operation_contract(workspace_id, operation_id)
-        authorization = self.persistence.load_authorization(workspace_id, operation.authorization_id)
-        stage, _stage_state = self.persistence.load_stage(workspace_id, operation_id, QA_STAGE)
-        manifest = validate_authoritative_manifest(self.repository,
-            self.persistence.load_prepared_manifest(workspace_id, operation_id, QA_STAGE))
-        request, payload, accounting = self.persistence.load_prepared_request(
-            workspace_id, operation_id, QA_STAGE, manifest)
-        purpose_parts = authorization.purpose.split(":", maxsplit=2)
-        if len(purpose_parts) != 3 or purpose_parts[:2] != ["grounded_qa", "v1"]:
-            raise ValueError("durable Q&A authorization has no supported continuation descriptor")
-        token = purpose_parts[2]
-        try:
-            descriptor_json = base64.urlsafe_b64decode(token + "=" * (-len(token) % 4)).decode("utf-8")
-            descriptor = GroundedQAContinuationDescriptor.model_validate_json(descriptor_json)
-        except Exception as exc:
-            raise ValueError("durable Q&A continuation descriptor is invalid") from exc
-        permission = stage.stage_permission
-        evidence, representations, captions = manifest_permissions(manifest, request.selected_aliases)
-        schema = GroundedAnswerResponse.model_json_schema()
-        try:
-            request_schema = json.loads(request.response_schema_json or "null")
-        except (TypeError, json.JSONDecodeError):
-            raise ValueError("durable Q&A request schema is invalid") from None
-        prompt = _request_prompt(request)
-        expected_prompt = _question_prompt(descriptor.question, descriptor.task_kind,
-            descriptor.paper_ids, manifest, descriptor.representation_exclusions,
-            descriptor.capacity_exclusions)
-        configuration = _canonical_digest({"configuration": stage.configuration_identity,
-            "capability": stage.capability_profile_identity,
-            "accounting": stage.accounting_policy_identity, "settings": request.settings})
-        if ((descriptor.workspace_id, descriptor.paper_ids, operation.workspace_id,
-                manifest.scope.workspace_id, manifest.scope.paper_ids) !=
-                (workspace_id, authorization.paper_ids, workspace_id, workspace_id, descriptor.paper_ids) or
-                descriptor.manifest_id != manifest.manifest_id or request.manifest_id != manifest.manifest_id or
-                descriptor.request_identity != request.request_identity or
-                descriptor.payload_identity != payload.payload_identity or
-                descriptor.accounting_identity != accounting_identity(accounting) or
-                authorization.max_request_attempts != 1 or
-                authorization.max_reserved_tokens != accounting.total_token_reservation or
-                (permission.stage, permission.model_configuration_identity, permission.capability_profile_identity,
-                    permission.accounting_policy_identity, permission.initial_request_identity,
-                    permission.initial_payload_identity) !=
-                    (QA_STAGE, stage.configuration_identity, stage.capability_profile_identity,
-                     stage.accounting_policy_identity, request.request_identity, payload.payload_identity) or
-                (stage.configuration_identity, stage.capability_profile_identity, stage.accounting_policy_identity) !=
-                    (descriptor.client_configuration_identity, descriptor.capability_profile_identity,
-                     descriptor.accounting_policy_identity) or
-                (authorization.permitted_evidence_ids, authorization.permitted_representations,
-                    authorization.permitted_caption_relationships) != (evidence, representations, captions) or
-                configuration != descriptor.configuration_identity or
-                descriptor.workflow_identity != _canonical_digest({"version": QA_WORKFLOW_VERSION,
-                    "task_kind": descriptor.task_kind}) or
-                descriptor.prompt_identity != _canonical_digest({"version": QA_PROMPT_VERSION,
-                    "prompt": expected_prompt}) or prompt != expected_prompt or
-                descriptor.schema_identity != _canonical_digest(schema) or request_schema != schema or
-                accounting.total_token_reservation > descriptor.reservation_limit):
-            raise ValueError("durable Q&A authorization, descriptor, manifest, or request identities disagree")
-        expected_request = serialize_manifest_request(manifest,
-            selected_aliases=tuple(item.alias for item in manifest.aliases), prompt=expected_prompt,
-            settings=request.settings, response_schema=schema)
-        if expected_request != request:
-            raise ValueError("durable Q&A request differs from its manifest and continuation descriptor")
-        return GroundedQAContinuation(workspace_id=workspace_id, operation_id=operation_id,
-            plan_identity=descriptor.plan_identity, question=descriptor.question,
-            paper_ids=descriptor.paper_ids, task_kind=descriptor.task_kind, manifest=manifest,
-            request=request, payload=payload, accounting=accounting,
-            configuration_identity=descriptor.configuration_identity,
-            client_configuration_identity=descriptor.client_configuration_identity,
-            capability_profile_identity=descriptor.capability_profile_identity,
-            accounting_policy_identity=descriptor.accounting_policy_identity,
-            workflow_identity=descriptor.workflow_identity, prompt_identity=descriptor.prompt_identity,
-            schema_identity=descriptor.schema_identity, reservation_limit=descriptor.reservation_limit,
-            index_bindings=descriptor.index_bindings,
-            representation_exclusions=descriptor.representation_exclusions,
-            capacity_exclusions=descriptor.capacity_exclusions)
+        return _load_qa_continuation(self.persistence, workspace_id, operation_id)
 
     def _validate_continuation_indexes(self, continuation: GroundedQAContinuation) -> None:
         for binding in continuation.index_bindings:
@@ -791,20 +717,7 @@ class GroundedQAWorkflow:
 
     def _result_payload(self, plan: GroundedQuestionPlan | GroundedQAContinuation,
                         answer: GroundedAnswer) -> dict[str, object]:
-        return {"contract_version": QA_CONTRACT_VERSION, "answer": answer.model_dump(mode="python"),
-            "request_identity": plan.request.request_identity, "payload_identity": plan.payload.payload_identity,
-            "accounting_identity": accounting_identity(plan.accounting),
-            "configuration_identity": plan.configuration_identity,
-            "client_configuration_identity": plan.client_configuration_identity,
-            "capability_profile_identity": plan.capability_profile_identity,
-            "accounting_policy_identity": plan.accounting_policy_identity,
-            "workflow_identity": plan.workflow_identity, "prompt_identity": plan.prompt_identity,
-            "schema_identity": plan.schema_identity,
-            "index_bindings": tuple(item.model_dump(mode="json") for item in plan.index_bindings),
-            "covered_paper_ids": answer.covered_paper_ids,
-            "dispatched_aliases": plan.request.selected_aliases,
-            "representation_exclusions": plan.representation_exclusions,
-            "capacity_exclusions": plan.capacity_exclusions}
+        return _qa_result_payload(plan, answer)
 
     def _persist_result(self, plan: GroundedQuestionPlan | GroundedQAContinuation,
                         operation_id: str, attempt_id: str,
@@ -866,41 +779,149 @@ class GroundedQAWorkflow:
             required_reservation=getattr(plan, "required_reservation", None))
 
     def open_saved_answer(self, workspace_id: str, result_id: str) -> GroundedQAResult:
-        record = self.persistence.eligible_reusable_result(workspace_id, result_id,
-            eligibility="verification_candidate")
-        result, provenance = self.persistence.load_result(workspace_id, result_id)
-        if (record.stage_id != QA_STAGE or record.application_validation != "valid" or
-                record.semantic_verification != "unverified" or provenance.kind != "inference_attempt" or
-                provenance.attempt_id is None or not isinstance(record.result, dict)):
-            raise ValueError("saved result is not a valid unverified grounded Q&A answer")
-        continuation = self._load_continuation(workspace_id, record.operation_id)
-        manifest = continuation.manifest
-        stored_answer = GroundedAnswer.model_validate(record.result.get("answer"), strict=False)
-        if stored_answer.workspace_id != workspace_id or manifest.scope.paper_ids != stored_answer.paper_ids:
-            raise ValueError("saved answer scope does not match its authoritative manifest")
-        attempt = self.persistence.load_attempt(workspace_id, provenance.attempt_id)
-        outcome = self.persistence.load_attempt_outcome(workspace_id, provenance.attempt_id)
-        response = self.persistence.load_attempt_response(workspace_id, provenance.attempt_id)
-        if (record.result.get("request_identity"), record.result.get("payload_identity"),
-                record.result.get("accounting_identity"), response.request_identity,
-                attempt.operation_id, attempt.stage_id, attempt.request_identity,
-                attempt.payload_identity, outcome.outcome) != (
-                continuation.request.request_identity, continuation.payload.payload_identity,
-                accounting_identity(continuation.accounting), continuation.request.request_identity,
-                record.operation_id, QA_STAGE, continuation.request.request_identity,
-                continuation.payload.payload_identity, "succeeded"):
-            raise ValueError("saved answer provenance does not match its durable request and attempt")
-        checked = validate_grounded_answer(response.content, manifest, continuation.request,
-            continuation.question, continuation.task_kind, continuation.representation_exclusions)
-        if (checked != stored_answer or _canonical_digest(self._result_payload(continuation, checked)) !=
-                _canonical_digest(record.result)):
-            raise ValueError("saved answer differs from its revalidated provider response")
-        answer_status = {"complete": "answered", "partial": "partial", "abstained": "abstained"}[checked.completeness]
-        return GroundedQAResult(status=answer_status, question=checked.question, paper_ids=checked.paper_ids,
-            task_kind=checked.task_kind, answer=checked, result_id=result_id,
-            operation_id=record.operation_id, attempt_id=provenance.attempt_id, manifest_id=manifest.manifest_id,
-            execution_source="saved_history", representation_exclusions=checked.representation_exclusions,
-            capacity_exclusions=tuple(record.result.get("capacity_exclusions", ())))
+        return open_saved_answer(self.persistence, workspace_id, result_id)
+
+
+def _qa_result_payload(plan: GroundedQuestionPlan | GroundedQAContinuation,
+                       answer: GroundedAnswer) -> dict[str, object]:
+    return {"contract_version": QA_CONTRACT_VERSION, "answer": answer.model_dump(mode="python"),
+        "request_identity": plan.request.request_identity, "payload_identity": plan.payload.payload_identity,
+        "accounting_identity": accounting_identity(plan.accounting),
+        "configuration_identity": plan.configuration_identity,
+        "client_configuration_identity": plan.client_configuration_identity,
+        "capability_profile_identity": plan.capability_profile_identity,
+        "accounting_policy_identity": plan.accounting_policy_identity,
+        "workflow_identity": plan.workflow_identity, "prompt_identity": plan.prompt_identity,
+        "schema_identity": plan.schema_identity,
+        "index_bindings": tuple(item.model_dump(mode="json") for item in plan.index_bindings),
+        "covered_paper_ids": answer.covered_paper_ids,
+        "dispatched_aliases": plan.request.selected_aliases,
+        "representation_exclusions": plan.representation_exclusions,
+        "capacity_exclusions": plan.capacity_exclusions}
+
+
+def _load_qa_continuation(persistence: ResearchPersistence, workspace_id: str,
+                          operation_id: str) -> GroundedQAContinuation:
+    operation = persistence.load_operation_contract(workspace_id, operation_id)
+    authorization = persistence.load_authorization(workspace_id, operation.authorization_id)
+    stage, _stage_state = persistence.load_stage(workspace_id, operation_id, QA_STAGE)
+    manifest = validate_authoritative_manifest(persistence.repository,
+        persistence.load_prepared_manifest(workspace_id, operation_id, QA_STAGE))
+    request, payload, accounting = persistence.load_prepared_request(
+        workspace_id, operation_id, QA_STAGE, manifest)
+    purpose_parts = authorization.purpose.split(":", maxsplit=2)
+    if len(purpose_parts) != 3 or purpose_parts[:2] != ["grounded_qa", "v1"]:
+        raise ValueError("durable Q&A authorization has no supported continuation descriptor")
+    token = purpose_parts[2]
+    try:
+        descriptor_json = base64.urlsafe_b64decode(token + "=" * (-len(token) % 4)).decode("utf-8")
+        descriptor = GroundedQAContinuationDescriptor.model_validate_json(descriptor_json)
+    except Exception as exc:
+        raise ValueError("durable Q&A continuation descriptor is invalid") from exc
+    permission = stage.stage_permission
+    evidence, representations, captions = manifest_permissions(manifest, request.selected_aliases)
+    schema = GroundedAnswerResponse.model_json_schema()
+    try:
+        request_schema = json.loads(request.response_schema_json or "null")
+    except (TypeError, json.JSONDecodeError):
+        raise ValueError("durable Q&A request schema is invalid") from None
+    prompt = _request_prompt(request)
+    expected_prompt = _question_prompt(descriptor.question, descriptor.task_kind,
+        descriptor.paper_ids, manifest, descriptor.representation_exclusions,
+        descriptor.capacity_exclusions)
+    configuration = _canonical_digest({"configuration": stage.configuration_identity,
+        "capability": stage.capability_profile_identity,
+        "accounting": stage.accounting_policy_identity, "settings": request.settings})
+    if ((descriptor.workspace_id, descriptor.paper_ids, operation.workspace_id,
+            manifest.scope.workspace_id, manifest.scope.paper_ids) !=
+            (workspace_id, authorization.paper_ids, workspace_id, workspace_id, descriptor.paper_ids) or
+            descriptor.manifest_id != manifest.manifest_id or request.manifest_id != manifest.manifest_id or
+            descriptor.request_identity != request.request_identity or
+            descriptor.payload_identity != payload.payload_identity or
+            descriptor.accounting_identity != accounting_identity(accounting) or
+            authorization.max_request_attempts != 1 or
+            authorization.max_reserved_tokens != accounting.total_token_reservation or
+            (permission.stage, permission.model_configuration_identity, permission.capability_profile_identity,
+                permission.accounting_policy_identity, permission.initial_request_identity,
+                permission.initial_payload_identity) !=
+                (QA_STAGE, stage.configuration_identity, stage.capability_profile_identity,
+                 stage.accounting_policy_identity, request.request_identity, payload.payload_identity) or
+            (stage.configuration_identity, stage.capability_profile_identity, stage.accounting_policy_identity) !=
+                (descriptor.client_configuration_identity, descriptor.capability_profile_identity,
+                 descriptor.accounting_policy_identity) or
+            (authorization.permitted_evidence_ids, authorization.permitted_representations,
+                authorization.permitted_caption_relationships) != (evidence, representations, captions) or
+            configuration != descriptor.configuration_identity or
+            descriptor.workflow_identity != _canonical_digest({"version": QA_WORKFLOW_VERSION,
+                "task_kind": descriptor.task_kind}) or
+            descriptor.prompt_identity != _canonical_digest({"version": QA_PROMPT_VERSION,
+                "prompt": expected_prompt}) or prompt != expected_prompt or
+            descriptor.schema_identity != _canonical_digest(schema) or request_schema != schema or
+            accounting.total_token_reservation > descriptor.reservation_limit):
+        raise ValueError("durable Q&A authorization, descriptor, manifest, or request identities disagree")
+    expected_request = serialize_manifest_request(manifest,
+        selected_aliases=tuple(item.alias for item in manifest.aliases), prompt=expected_prompt,
+        settings=request.settings, response_schema=schema)
+    if expected_request != request:
+        raise ValueError("durable Q&A request differs from its manifest and continuation descriptor")
+    return GroundedQAContinuation(workspace_id=workspace_id, operation_id=operation_id,
+        plan_identity=descriptor.plan_identity, question=descriptor.question,
+        paper_ids=descriptor.paper_ids, task_kind=descriptor.task_kind, manifest=manifest,
+        request=request, payload=payload, accounting=accounting,
+        configuration_identity=descriptor.configuration_identity,
+        client_configuration_identity=descriptor.client_configuration_identity,
+        capability_profile_identity=descriptor.capability_profile_identity,
+        accounting_policy_identity=descriptor.accounting_policy_identity,
+        workflow_identity=descriptor.workflow_identity, prompt_identity=descriptor.prompt_identity,
+        schema_identity=descriptor.schema_identity, reservation_limit=descriptor.reservation_limit,
+        index_bindings=descriptor.index_bindings,
+        representation_exclusions=descriptor.representation_exclusions,
+        capacity_exclusions=descriptor.capacity_exclusions)
+
+
+def open_saved_answer(persistence: ResearchPersistence, workspace_id: str, result_id: str) -> GroundedQAResult:
+    """Reopen and revalidate a persisted grounded Q&A answer without requiring an in-memory plan."""
+    record = persistence.eligible_reusable_result(workspace_id, result_id,
+        eligibility="verification_candidate")
+    result, provenance = persistence.load_result(workspace_id, result_id)
+    if (record != result or record.workspace_id != workspace_id or record.result_id != result_id or
+            record.transport_outcome != "succeeded" or record.stage_id != QA_STAGE or
+            record.application_validation != "valid" or record.semantic_verification != "unverified" or
+            provenance.workspace_id != workspace_id or provenance.result_id != result_id or
+            provenance.operation_id != record.operation_id or provenance.stage_id != QA_STAGE or
+            provenance.kind != "inference_attempt" or provenance.attempt_id is None or
+            not isinstance(record.result, dict)):
+        raise ValueError("saved result is not a valid unverified grounded Q&A answer")
+    continuation = _load_qa_continuation(persistence, workspace_id, record.operation_id)
+    manifest = continuation.manifest
+    if record.manifest_id != manifest.manifest_id:
+        raise ValueError("saved answer manifest disagrees with its prepared stage")
+    stored_answer = GroundedAnswer.model_validate(record.result.get("answer"), strict=False)
+    if stored_answer.workspace_id != workspace_id or manifest.scope.paper_ids != stored_answer.paper_ids:
+        raise ValueError("saved answer scope does not match its authoritative manifest")
+    attempt = persistence.load_attempt(workspace_id, provenance.attempt_id)
+    outcome = persistence.load_attempt_outcome(workspace_id, provenance.attempt_id)
+    response = persistence.load_attempt_response(workspace_id, provenance.attempt_id)
+    if (record.result.get("request_identity"), record.result.get("payload_identity"),
+            record.result.get("accounting_identity"), response.request_identity,
+            attempt.operation_id, attempt.stage_id, attempt.request_identity,
+            attempt.payload_identity, attempt.accounting_identity, outcome.outcome) != (
+            continuation.request.request_identity, continuation.payload.payload_identity,
+            accounting_identity(continuation.accounting), continuation.request.request_identity,
+            record.operation_id, QA_STAGE, continuation.request.request_identity,
+            continuation.payload.payload_identity, accounting_identity(continuation.accounting), "succeeded"):
+        raise ValueError("saved answer provenance does not match its durable request and attempt")
+    checked = validate_grounded_answer(response.content, manifest, continuation.request,
+        continuation.question, continuation.task_kind, continuation.representation_exclusions)
+    if (checked != stored_answer or _canonical_digest(_qa_result_payload(continuation, checked)) !=
+            _canonical_digest(record.result)):
+        raise ValueError("saved answer differs from its revalidated provider response")
+    answer_status = {"complete": "answered", "partial": "partial", "abstained": "abstained"}[checked.completeness]
+    return GroundedQAResult(status=answer_status, question=checked.question, paper_ids=checked.paper_ids,
+        task_kind=checked.task_kind, answer=checked, result_id=result_id,
+        operation_id=record.operation_id, attempt_id=provenance.attempt_id, manifest_id=manifest.manifest_id,
+        execution_source="saved_history", representation_exclusions=checked.representation_exclusions,
+        capacity_exclusions=tuple(record.result.get("capacity_exclusions", ())))
 
 
 def _question_prompt(question: str, task_kind: str, paper_ids: tuple[str, ...], manifest,
