@@ -16,6 +16,7 @@ from scholarlens.core.claim_verification import (
     VERIFICATION_SCHEMA_VERSION,
     VERIFICATION_SUPPLEMENTARY_PROMPT_VERSION,
     CandidatePlanningStatus,
+    ClaimEvidencePermission,
     PreparedVerificationBatch,
     ValidatedVerificationDecision,
     VerificationBatchPlan,
@@ -314,6 +315,23 @@ class SavedVerificationBatch(StrictRecord):
     batch: PreparedVerificationBatch
     attempt_id: str
     claims: tuple[SavedVerificationClaim, ...]
+
+
+class SavedSupportedPremiseContext(StrictRecord):
+    """One supported verdict and its exact revalidated claim-verification batch context."""
+
+    claim: SavedVerificationClaim
+    batch: PreparedVerificationBatch
+    permission: ClaimEvidencePermission
+
+    @model_validator(mode="after")
+    def exact_membership(self):
+        if (self.claim.decision.verdict != "supported" or self.claim.semantic_verification != "supported" or
+                self.permission.candidate_id != self.claim.candidate.candidate_id or
+                self.batch.batch_identity != self.claim.batch_identity or
+                self.permission.parent_result_id != self.claim.candidate.parent_result_id):
+            raise ValueError("supported premise context does not match exact verified claim")
+        return self
 
 
 @dataclass(frozen=True)
@@ -1095,6 +1113,35 @@ def open_supported_verification_premise(
         raise ValueError("persisted verification claim is not a supported premise")
     persistence.validate_prerequisite_results(workspace_id, (result_id,), eligibility="verified_finalization")
     return claim
+
+
+def open_supported_verification_premise_context(
+    persistence: ResearchPersistence,
+    workspace_id: str,
+    result_id: str,
+) -> SavedSupportedPremiseContext:
+    """Reopen one supported result and its exact stage, without requiring sibling result rows."""
+    claim = open_supported_verification_premise(persistence, workspace_id, result_id)
+    _operation, authorization, descriptor = _load_operation_descriptor(
+        persistence, workspace_id, claim.operation_id
+    )
+    stage = _reconstruct_single_stage(
+        persistence, workspace_id, claim.operation_id, descriptor, authorization, claim.stage_id
+    )
+    decisions = _load_stage_decisions(
+        persistence, workspace_id, claim.operation_id, stage, claim.attempt_id
+    )
+    exact_claim = _verify_saved_claim_against_batch(
+        persistence, workspace_id, claim.operation_id, claim.stage_id, stage.batch,
+        claim.attempt_id, decisions, result_id,
+    )
+    permissions = [item for item in stage.batch.claim_permissions
+                   if item.candidate_id == exact_claim.candidate.candidate_id]
+    if len(permissions) != 1:
+        raise ValueError("supported premise has no unique exact stage permission")
+    if exact_claim != claim:
+        raise ValueError("supported premise changed while reopening its exact verification stage")
+    return SavedSupportedPremiseContext(claim=exact_claim, batch=stage.batch, permission=permissions[0])
 
 
 def open_saved_verification_batch(

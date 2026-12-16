@@ -260,6 +260,7 @@ class ResearchAttemptOutcome(StrictRecord):
 
 
 CLAIM_VERIFICATION_PERSISTENCE_FORMAT_VERSION = "claim-verification-persistence-v1"
+RELATIONSHIP_VERIFICATION_PERSISTENCE_FORMAT_VERSION = "relationship-verification-persistence-v1"
 
 
 def _is_claim_verification_result(result: ResearchResultContract) -> bool:
@@ -278,6 +279,27 @@ def _require_supported_claim_verification_format(result: ResearchResultContract)
         raise PersistenceValidationError(
             "unsupported verification persistence format; incompatible intermediate verification records "
             "cannot qualify as supported premises"
+        )
+
+
+def _is_relationship_verification_result(result: ResearchResultContract) -> bool:
+    payload = result.result
+    return result.stage_id.startswith("relationship_batch_") or (
+        isinstance(payload, dict)
+        and str(payload.get("contract_version", "")).startswith("relationship-verification-assessment-")
+    )
+
+
+def _require_supported_relationship_verification_format(result: ResearchResultContract) -> None:
+    if (
+        not isinstance(result.result, dict)
+        or result.result.get("persistence_format_version") != RELATIONSHIP_VERIFICATION_PERSISTENCE_FORMAT_VERSION
+        or result.result.get("verdict") != "supported"
+        or result.result.get("withheld") is not False
+        or result.result.get("eligible_supported") is not True
+    ):
+        raise PersistenceValidationError(
+            "unsupported or withheld relationship verification result cannot qualify for verified finalization"
         )
 
 
@@ -1364,6 +1386,8 @@ class ResearchPersistence:
                         target_result.semantic_verification == "supported")
                     if role_valid and _is_claim_verification_result(target_result):
                         _require_supported_claim_verification_format(target_result)
+                    if role_valid and _is_relationship_verification_result(target_result):
+                        _require_supported_relationship_verification_format(target_result)
                 else:
                     role_valid = target_result.semantic_verification in {"supported", "not_requested"}
                 if not base_valid or not role_valid:
@@ -1484,8 +1508,11 @@ class ResearchPersistence:
                     raise PersistenceValidationError("verification candidate is not an unverified result")
             elif requirement in {"verified_finalization", "supported_premise"} and result.semantic_verification != "supported":
                 raise PersistenceValidationError("verified finalization requires supported prerequisite findings")
-            elif requirement in {"verified_finalization", "supported_premise"} and _is_claim_verification_result(result):
-                _require_supported_claim_verification_format(result)
+            elif requirement in {"verified_finalization", "supported_premise"}:
+                if _is_claim_verification_result(result):
+                    _require_supported_claim_verification_format(result)
+                if _is_relationship_verification_result(result):
+                    _require_supported_relationship_verification_format(result)
             elif historical and result.semantic_verification not in {"supported", "not_requested"}:
                 raise PersistenceValidationError("historical prerequisite is unsupported or incomplete")
             operation = self.load_operation_contract(workspace_id, result.operation_id)

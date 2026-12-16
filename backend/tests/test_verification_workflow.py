@@ -229,9 +229,10 @@ def _default_limits() -> CapacityLimits:
 
 
 def _run_simple_analysis(repo: LocalRepository, paper_id: str, *, table_mode: str = "both", empty: bool = False,
-                         with_table_crop: bool = True, with_figure: bool = True):
+                         with_table_crop: bool = True, with_figure: bool = True, with_table_cells: bool = True):
     _doc, _snap, items, bind, cands = _add_paper_with_multimodal_evidence(
-        repo, paper_id, with_table_crop=with_table_crop, with_figure=with_figure
+        repo, paper_id, with_table_crop=with_table_crop, with_figure=with_figure,
+        with_table_cells=with_table_cells
     )
     t1 = items[0]
     table_or_t1 = items[3]
