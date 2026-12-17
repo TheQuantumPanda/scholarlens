@@ -37,7 +37,10 @@ def _authorization_key(authorization: "OperationAuthorization") -> str:
         "permitted_caption_relationships": authorization.permitted_caption_relationships,
         "stages": [item.model_dump(mode="json") for item in authorization.stages],
         "max_request_attempts": authorization.max_request_attempts,
-        "max_reserved_tokens": authorization.max_reserved_tokens})
+        "max_reserved_tokens": authorization.max_reserved_tokens,
+        "workflow_id": authorization.workflow_id,
+        "workflow_reservation_id": authorization.workflow_reservation_id,
+        "workflow_role": authorization.workflow_role})
 
 
 def representation_permission(evidence_id: str, modality: str, content_sha256: str) -> str:
@@ -68,6 +71,9 @@ class OperationAuthorization(StrictRecord):
     stages: tuple["StagePermission", ...] = Field(min_length=1)
     max_request_attempts: int = Field(ge=1)
     max_reserved_tokens: int = Field(ge=1)
+    workflow_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    workflow_reservation_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    workflow_role: Literal["grounded_generation", "claim_verification", "relationship_verification"] | None = None
     expires_at: float = Field(gt=0, allow_inf_nan=False)
 
     @model_validator(mode="after")
@@ -79,6 +85,8 @@ class OperationAuthorization(StrictRecord):
         stage_names = tuple(stage.stage for stage in self.stages)
         if len(set(stage_names)) != len(stage_names):
             raise ValueError("stage permissions must be unique")
+        if (self.workflow_id is None) != (self.workflow_reservation_id is None) or (self.workflow_id is None) != (self.workflow_role is None):
+            raise ValueError("workflow authorization requires a complete ledger binding")
         return self
 
     @property
@@ -413,6 +421,9 @@ class ResearchInferenceScheduler:
                 expiry = now_utc + timedelta(seconds=authorization.expires_at - self._now())
                 durable_auth = ResearchAuthorizationContract.build(workspace_id=authorization.workspace_id,
                     authorization_id="auth_" + secrets.token_hex(16), purpose=authorization.purpose,
+                    workflow_id=authorization.workflow_id,
+                    workflow_reservation_id=authorization.workflow_reservation_id,
+                    workflow_role=authorization.workflow_role,
                     paper_ids=authorization.paper_ids, permitted_evidence_ids=authorization.permitted_evidence_ids,
                     permitted_representations=authorization.permitted_representations,
                     permitted_caption_relationships=authorization.permitted_caption_relationships,
@@ -492,6 +503,9 @@ class ResearchInferenceScheduler:
             receipt_identity = _sha256(receipt.receipt_id.encode("utf-8"))
             durable_auth = ResearchAuthorizationContract.build(workspace_id=authorization.workspace_id,
                 authorization_id="auth_" + secrets.token_hex(16), purpose=authorization.purpose,
+                workflow_id=authorization.workflow_id,
+                workflow_reservation_id=authorization.workflow_reservation_id,
+                workflow_role=authorization.workflow_role,
                 paper_ids=authorization.paper_ids, permitted_evidence_ids=authorization.permitted_evidence_ids,
                 permitted_representations=authorization.permitted_representations,
                 permitted_caption_relationships=authorization.permitted_caption_relationships,

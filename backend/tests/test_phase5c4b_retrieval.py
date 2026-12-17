@@ -112,6 +112,11 @@ def _make_v3_db(path: Path, workspace_id: str, doc_id: str, snap_id: str, cfg: E
     """Downgrade a freshly indexed v4 DB to exact v3 layout (including FKs and indexes) for migration testing."""
     with sqlite3.connect(path) as db:
         db.execute("PRAGMA foreign_keys = OFF")
+        for table in ("research_workflow_finalizations", "research_workflow_results",
+                      "research_workflow_attempts", "research_workflow_relationship_candidates",
+                      "research_workflow_candidate_outcomes", "research_workflow_reservations",
+                      "research_workflows"):
+            db.execute(f"DROP TABLE IF EXISTS {table}")
         db.execute("DROP TABLE IF EXISTS research_provider_window_events")
         db.execute("DROP TABLE IF EXISTS research_attempt_responses")
         for table in ("research_executor_lease", "research_provider_quota_events", "research_provider_cooldowns",
@@ -221,7 +226,7 @@ def test_v3_to_v4_migration_preserves_provenance_exclusions_and_fk_cascade(tmp_p
     reopened = LocalRepository(SQLiteDatabase(db_path), AssetStore(assets_dir))
     reopened.initialize()
     with reopened.database.connection() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 8
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 9
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
         vrow = conn.execute("SELECT vector_format, vector_blob FROM retrieval_vectors WHERE index_id='idx-v3'").fetchone()
         assert vrow["vector_format"] == VECTOR_FORMAT_FLOAT32_LE

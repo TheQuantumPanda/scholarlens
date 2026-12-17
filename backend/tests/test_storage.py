@@ -39,6 +39,7 @@ from scholarlens.storage import (
     SnapshotStateError,
     UnsupportedSchemaVersion,
 )
+from scholarlens.storage.database import SCHEMA_VERSION
 
 
 def make_pdf(text: str = "synthetic research paper") -> bytes:
@@ -123,7 +124,7 @@ def test_database_initializes_repeatedly_enforces_foreign_keys_and_persists(syst
     repo, db, assets, db_path, root = system
     db.initialize()
     with db.connection() as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 8
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 9
         assert connection.execute("PRAGMA foreign_keys").fetchone()[0] == 1
     content = make_pdf()
     document = add_document(repo, content=content)
