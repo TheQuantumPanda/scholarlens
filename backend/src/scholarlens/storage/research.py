@@ -745,15 +745,20 @@ class ResearchPersistence:
             workflow_body = json.loads(workflow["workflow_json"])
             workflow_type = workflow_body.get("workflow_type")
             expected_contract = {
-                ("verified_qa", "grounded_generation"): ("grounded_qa", "grounded-qa-v1"),
+                ("verified_qa", "grounded_generation"): ("grounded_qa", ("grounded-qa-v1", "grounded-qa-v2")),
                 ("verified_analysis", "grounded_generation"): ("structured_analysis", "structured-paper-analysis-v1"),
                 ("verified_qa", "claim_verification"): ("claim_verification", "multimodal-claim-verification-v1"),
                 ("verified_analysis", "claim_verification"): ("claim_verification", "multimodal-claim-verification-v1"),
                 ("verified_qa", "relationship_verification"): ("relationship_verification", "multimodal-relationship-plan-v2"),
                 ("verified_analysis", "relationship_verification"): ("relationship_verification", "multimodal-relationship-plan-v2"),
             }.get((workflow_type, role))
-            if expected_contract is None or {item.get("name"): item.get("version")
-                    for item in workflow_body.get("contract_versions", ())}.get(expected_contract[0]) != expected_contract[1]:
+            actual_contract = {item.get("name"): item.get("version")
+                for item in workflow_body.get("contract_versions", ())}
+            expected_version = expected_contract[1] if expected_contract else None
+            version_matches = (actual_contract.get(expected_contract[0]) in expected_version
+                if isinstance(expected_version, tuple) else actual_contract.get(expected_contract[0]) == expected_version
+                if expected_contract else False)
+            if expected_contract is None or not version_matches:
                 raise PersistenceValidationError("workflow child role is incompatible with its workflow contract identity")
             if not paper_ids or any(paper not in scope for paper in paper_ids) or tuple(p for p in scope if p in paper_ids) != paper_ids:
                 raise OwnershipError("child operation paper scope is outside its workflow")

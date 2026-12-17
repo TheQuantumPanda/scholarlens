@@ -21,7 +21,11 @@ from scholarlens.core.relationship_workflow import (
     open_saved_relationship_assessment,
     open_supported_relationship_assessment,
 )
-from scholarlens.core.relationship_verification import RelationshipCandidate
+from scholarlens.core.relationship_verification import (
+    RelationshipCandidate,
+    RelationshipCandidateInput,
+    RelationshipProposition,
+)
 from scholarlens.storage.research import (
     PersistenceValidationError,
     ResearchPersistence,
@@ -35,6 +39,7 @@ from scholarlens.storage.research import (
 WORKFLOW_CONTRACT_VERSION = "verified-workflow-v1"
 LEGACY_FINALIZATION_CONTRACT_VERSION = "verified-finalization-v1"
 FINALIZATION_CONTRACT_VERSION = "verified-finalization-v2"
+QA_FINALIZATION_CONTRACT_VERSION = "verified-finalization-v3"
 
 
 def _digest(value: object) -> str:
@@ -55,20 +60,28 @@ def _same_canonical_value(left: object, right: object) -> bool:
     return _digest(left) == _digest(right)
 
 
+def _evidence_for_digest(evidence: "CandidateExecutionEvidence | None") -> object:
+    if evidence is None:
+        return None
+    if evidence.diagnostic_result_id is None:
+        return evidence.model_dump(mode="python", exclude={"diagnostic_result_id"})
+    return evidence
+
+
 def _snapshot_semantic_identity(snapshot: "VerifiedFinalizationSnapshot") -> str:
     claim_results = tuple((item.candidate.candidate_id, item.claim_result_id,
         item.scientific_outcome, item.execution_state, item.eligible_for_conclusion)
         if snapshot.contract_version == LEGACY_FINALIZATION_CONTRACT_VERSION else
         (item.candidate.candidate_id, item.claim_result_id, item.scientific_outcome,
-         item.execution_state, item.execution_evidence, item.eligible_for_conclusion)
+         item.execution_state, _evidence_for_digest(item.execution_evidence), item.eligible_for_conclusion)
         for item in snapshot.finding_coverage)
     relationship_results = tuple((item.candidate.candidate_id, item.result_id,
         item.scientific_outcome, item.execution_state, item.eligible_for_conclusion)
         if snapshot.contract_version == LEGACY_FINALIZATION_CONTRACT_VERSION else
         (item.candidate.candidate_id, item.result_id, item.scientific_outcome,
-         item.execution_state, item.execution_evidence, item.eligible_for_conclusion)
+         item.execution_state, _evidence_for_digest(item.execution_evidence), item.eligible_for_conclusion)
         for item in snapshot.relationship_coverage)
-    return _digest({"contract_version": snapshot.contract_version,
+    body = {"contract_version": snapshot.contract_version,
         "workflow_id": snapshot.workflow_id, "workflow_type": snapshot.workflow_type,
         "workspace_id": snapshot.workspace_id, "paper_ids": snapshot.paper_ids,
         "verification_scope": snapshot.verification_scope,
@@ -79,7 +92,30 @@ def _snapshot_semantic_identity(snapshot: "VerifiedFinalizationSnapshot") -> str
         "eligible_findings": tuple((item.candidate.candidate_id, item.claim_result_id)
             for item in snapshot.findings),
         "eligible_relationships": tuple((item.candidate.candidate_id, item.result_id,
-            item.premise_claim_result_ids) for item in snapshot.relationships)})
+            item.premise_claim_result_ids, item.proposition_ids)
+            if snapshot.contract_version == QA_FINALIZATION_CONTRACT_VERSION else
+            (item.candidate.candidate_id, item.result_id, item.premise_claim_result_ids)
+            for item in snapshot.relationships)}
+    if snapshot.contract_version == QA_FINALIZATION_CONTRACT_VERSION:
+        prop_digest_items = tuple(
+            {
+                **item.model_dump(mode="python"),
+                "execution_evidence": _evidence_for_digest(item.execution_evidence),
+            }
+            if item.execution_evidence is not None
+            else item
+            for item in snapshot.proposition_coverage
+        )
+        body.update({
+            "answer_completeness": snapshot.answer_completeness,
+            "covered_paper_ids": snapshot.covered_paper_ids,
+            "missing_paper_ids": snapshot.missing_paper_ids,
+            "representation_exclusions": snapshot.representation_exclusions,
+            "capacity_exclusions": snapshot.capacity_exclusions,
+            "proposition_coverage": prop_digest_items,
+            "exclusion_reasons": snapshot.exclusion_reasons,
+        })
+    return _digest(body)
 
 
 def finalization_dependencies(snapshot: "VerifiedFinalizationSnapshot", result_id: str
@@ -227,12 +263,14 @@ class CandidateExecutionEvidence(StrictRecord):
     operation_state_at_finalization: str | None = None
     stage_state_at_finalization: str | None = None
     attempts: tuple[ExecutionAttemptEvidence, ...] = ()
+    diagnostic_result_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     explicit_reason: str | None = None
 
     @model_validator(mode="after")
     def evidence_shape(self):
         if self.source == "none" and any((self.reservation_id, self.operation_id, self.stage_id,
-                self.authorization_identity, self.stage_binding_identity, self.attempts, self.explicit_reason)):
+                self.authorization_identity, self.stage_binding_identity, self.attempts,
+                self.diagnostic_result_id, self.explicit_reason)):
             raise ValueError("unreserved execution evidence cannot invent operation records")
         if self.source == "reservation" and (self.reservation_id is None or self.stage_id is None or
                 self.stage_binding_identity is None):
@@ -242,6 +280,12 @@ class CandidateExecutionEvidence(StrictRecord):
         if self.source == "explicit_outcome" and self.operation_id is not None and (
                 self.reservation_id is None or self.stage_id is None or self.stage_binding_identity is None):
             raise ValueError("bound explicit outcome must include its exact reserved stage evidence")
+        if self.diagnostic_result_id is not None and (
+                self.reservation_id is None or self.operation_id is None or self.stage_id is None or
+                self.execution_state != "operational_failure" or
+                self.stage_state_at_finalization != "completed" or
+                not any(item.durable_outcome == "succeeded" for item in self.attempts)):
+            raise ValueError("diagnostic result evidence requires a completed post-attempt operational failure")
         return self
 
 
@@ -273,6 +317,7 @@ class FinalizedRelationship(StrictRecord):
     result_id: str
     assessment: SavedRelationshipAssessment
     premise_claim_result_ids: tuple[str, ...]
+    proposition_ids: tuple[str, ...] = ()
 
 
 class RelationshipCoverage(StrictRecord):
@@ -285,21 +330,104 @@ class RelationshipCoverage(StrictRecord):
     eligible_for_conclusion: bool
 
 
+PropositionReasonCategory = Literal[
+    "supported",
+    "unsupported",
+    "insufficient_evidence",
+    "withheld",
+    "unsupported_premise",
+    "insufficient_premise",
+    "unverified_premise",
+    "authorization_denied_or_unavailable",
+    "capacity_limited",
+    "configuration_unavailable",
+    "cancelled",
+    "operational_failure",
+    "pending_persistence",
+    "unknown_remote_outcome",
+    "unverified",
+]
+
+
+class PropositionFinalizationCoverage(StrictRecord):
+    proposition_id: str = Field(pattern=r"^[0-9a-f]{64}$")
+    provider_ref: str = Field(min_length=1, max_length=64)
+    kind: Literal["agreement", "disagreement", "contradiction", "superiority", "contextual_difference"]
+    text: str
+    scientific_scope: str
+    material_dimensions: tuple[Literal["task", "dataset", "metric", "baseline", "method", "experimental_conditions", "scope"], ...]
+    target_dimensions: tuple[Literal["task", "dataset", "metric", "baseline", "method", "experimental_conditions", "scope"], ...] = ()
+    premise_finding_ids: tuple[str, ...]
+    premise_candidate_ids: tuple[str, ...]
+    premise_claim_result_ids: tuple[str | None, ...]
+    premise_scientific_outcomes: tuple[Literal["supported", "unsupported", "insufficient_evidence", "unverified"], ...]
+    premise_execution_states: tuple[Literal["completed", "not_attempted", "capacity_limited", "authorization_denied_or_unavailable",
+        "cancelled", "operational_failure", "unknown_remote_outcome"], ...]
+    canonical_request_identity: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    canonical_candidate_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    relationship_result_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    shared_with_proposition_ids: tuple[str, ...] = ()
+    scientific_outcome: Literal["supported", "unsupported", "insufficient_evidence", "withheld", "unverified"]
+    execution_state: Literal["completed", "not_attempted", "capacity_limited", "authorization_denied_or_unavailable",
+        "cancelled", "operational_failure", "unknown_remote_outcome", "blocked_by_premise"]
+    status_reason_category: PropositionReasonCategory
+    execution_evidence: CandidateExecutionEvidence | None = None
+    eligible_for_conclusion: bool
+    exclusion_or_withholding_reason: str | None = None
+
+    @model_validator(mode="after")
+    def validate_proposition_coverage(self):
+        n = len(self.premise_finding_ids)
+        if any(len(seq) != n for seq in (self.premise_candidate_ids, self.premise_claim_result_ids,
+                self.premise_scientific_outcomes, self.premise_execution_states)):
+            raise ValueError("proposition premise coverage tuples must share exact length")
+        if self.eligible_for_conclusion:
+            if (self.scientific_outcome != "supported" or self.execution_state != "completed" or
+                    self.status_reason_category != "supported" or self.relationship_result_id is None or
+                    self.canonical_candidate_id is None or self.canonical_request_identity is None):
+                raise ValueError("eligible proposition conclusion disagrees with its outcome or assessment")
+            if any(rid is None or out != "supported" or st != "completed" for rid, out, st in zip(
+                    self.premise_claim_result_ids, self.premise_scientific_outcomes,
+                    self.premise_execution_states, strict=True)):
+                raise ValueError("eligible proposition conclusion lacks supported completed premises")
+        if self.relationship_result_id is None:
+            if self.eligible_for_conclusion or self.scientific_outcome != "unverified" or self.execution_state == "completed":
+                raise ValueError("unassessed proposition cannot report a relationship verdict or completed state")
+        if self.execution_state != "blocked_by_premise" and self.execution_evidence is not None:
+            if self.execution_state != self.execution_evidence.execution_state:
+                raise ValueError("proposition execution state disagrees with captured execution evidence")
+            if self.canonical_candidate_id is None and (self.execution_evidence.source != "explicit_outcome" or
+                    self.execution_evidence.candidate_id != self.canonical_request_identity):
+                raise ValueError("unregistered proposition execution evidence lacks exact canonical binding")
+        if (self.canonical_candidate_id is None and self.execution_state != "blocked_by_premise" and
+                self.status_reason_category == "configuration_unavailable" and self.execution_evidence is None):
+            raise ValueError("configuration-unavailable proposition requires authoritative execution evidence")
+        return self
+
+
 class VerifiedFinalizationSnapshot(StrictRecord):
-    contract_version: Literal["verified-finalization-v1", "verified-finalization-v2"] = FINALIZATION_CONTRACT_VERSION
+    contract_version: Literal["verified-finalization-v1", "verified-finalization-v2",
+        "verified-finalization-v3"] = FINALIZATION_CONTRACT_VERSION
     semantic_identity: str = Field(pattern=r"^[0-9a-f]{64}$")
     workflow_id: str = Field(pattern=r"^[0-9a-f]{64}$")
     workflow_type: Literal["verified_qa", "verified_analysis", "research_synthesis"]
     workspace_id: str
     paper_ids: tuple[str, ...]
-    verification_scope: Literal["available_candidates_only"] = "available_candidates_only"
-    requested_operation_coverage: Literal["not_assessed"] = "not_assessed"
+    verification_scope: Literal["available_candidates_only", "complete_parent_inventory"] = "available_candidates_only"
+    requested_operation_coverage: Literal["not_assessed", "complete", "partial", "abstained", "unverified"] = "not_assessed"
+    answer_completeness: Literal["complete", "partial", "abstained"] | None = None
+    covered_paper_ids: tuple[str, ...] = ()
+    missing_paper_ids: tuple[str, ...] = ()
+    representation_exclusions: tuple[str, ...] = ()
+    capacity_exclusions: tuple[str, ...] = ()
     parent_result_ids: tuple[str, ...]
     candidates: tuple[VerificationCandidate, ...]
     findings: tuple[FinalizedFinding, ...]
     relationships: tuple[FinalizedRelationship, ...]
     finding_coverage: tuple[FinalizationCoverage, ...]
     relationship_coverage: tuple[RelationshipCoverage, ...]
+    proposition_coverage: tuple[PropositionFinalizationCoverage, ...] = ()
+    exclusion_reasons: tuple[str, ...] = ()
     status: Literal["complete", "partial", "abstained"]
     semantic_status: Literal["supported", "insufficient"]
 
@@ -314,13 +442,28 @@ class VerifiedFinalizationSnapshot(StrictRecord):
             raise ValueError("finalization abstention must match eligible conclusion presence")
         if self.semantic_status != ("supported" if self.findings or self.relationships else "insufficient"):
             raise ValueError("finalized semantic status disagrees with eligible conclusions")
-        if self.contract_version == FINALIZATION_CONTRACT_VERSION:
+        if self.contract_version in {FINALIZATION_CONTRACT_VERSION, QA_FINALIZATION_CONTRACT_VERSION}:
             if any(item.claim_result_id is None and item.execution_evidence is None
                     for item in self.finding_coverage):
-                raise ValueError("v2 missing-claim coverage requires revision-specific execution evidence")
+                raise ValueError("missing-claim coverage requires revision-specific execution evidence")
             if any(item.result_id is None and item.execution_evidence is None
                     for item in self.relationship_coverage):
-                raise ValueError("v2 missing-relationship coverage requires revision-specific execution evidence")
+                raise ValueError("missing-relationship coverage requires revision-specific execution evidence")
+        if self.contract_version == QA_FINALIZATION_CONTRACT_VERSION:
+            if self.workflow_type != "verified_qa":
+                raise ValueError("v3 finalization contract is reserved for verified Q&A workflows")
+            if any(item.relationship_result_id is None and item.canonical_candidate_id is not None and
+                    item.execution_evidence is None for item in self.proposition_coverage):
+                raise ValueError("v3 registered missing-relationship proposition requires execution evidence")
+            eligible_rel_ids = {item.result_id for item in self.relationships}
+            prop_rel_ids = {item.relationship_result_id for item in self.proposition_coverage if item.eligible_for_conclusion}
+            if eligible_rel_ids != prop_rel_ids:
+                raise ValueError("finalized relationships disagree with eligible proposition coverage")
+            for rel in self.relationships:
+                expected_pids = tuple(item.proposition_id for item in self.proposition_coverage
+                    if item.eligible_for_conclusion and item.relationship_result_id == rel.result_id)
+                if not expected_pids or rel.proposition_ids != expected_pids:
+                    raise ValueError("finalized relationship proposition mapping disagrees with coverage")
         return self
 
 
@@ -388,14 +531,55 @@ def register_relationship_proposition(persistence: ResearchPersistence, workflow
         workflow_id=workflow.workflow_id, candidate=candidate)
 
 
+def _authoritative_qa_proposition_request_ids(persistence: ResearchPersistence,
+        workflow: VerifiedWorkflowContract, candidates: tuple[VerificationCandidate, ...],
+        parent_data: dict[str, Any]) -> set[str]:
+    if workflow.workflow_type != "verified_qa":
+        return set()
+    v2_answers = [ans for ans in parent_data.values() if getattr(ans, "contract_version", None) == "grounded-qa-v2"
+        and getattr(ans, "relationships", ())]
+    if not v2_answers:
+        return set()
+    cand_by_finding = {item.finding_location.removeprefix("findings_by_id."): item.candidate_id for item in candidates}
+    supported_claims: dict[str, str] = {}
+    for row in persistence.workflow_results(workflow.workspace_id, workflow.workflow_id, role="claim_verification"):
+        claim = open_saved_verification_claim(persistence, workflow.workspace_id, row["result_id"])
+        if claim.decision.verdict == "supported":
+            open_supported_verification_premise(persistence, workflow.workspace_id, row["result_id"])
+            supported_claims[claim.candidate.candidate_id] = row["result_id"]
+    valid_ids: set[str] = set()
+    for ans in v2_answers:
+        for prop in ans.relationships:
+            prem_rids = [supported_claims.get(cand_by_finding.get(fid, "")) for fid in prop.premise_finding_ids]
+            if any(rid is None for rid in prem_rids):
+                continue
+            req = RelationshipCandidateInput(
+                premise_result_ids=tuple(rid for rid in prem_rids if rid is not None),
+                proposition=RelationshipProposition(
+                    kind=prop.kind, text=prop.text, scientific_scope=prop.scientific_scope,
+                    material_dimensions=prop.material_dimensions, target_dimensions=prop.target_dimensions,
+                ),
+            )
+            valid_ids.add(_digest(req))
+    return valid_ids
+
+
 def record_candidate_execution_outcome(persistence: ResearchPersistence, workflow: VerifiedWorkflowContract,
         candidate_id: str, execution_state: Literal["not_attempted", "capacity_limited",
             "authorization_denied_or_unavailable", "cancelled", "operational_failure", "unknown_remote_outcome"],
         *, operation_id: str | None = None, stage_id: str | None = None, reason: str | None = None) -> None:
     """Record non-scientific execution coverage only for an authoritative persisted candidate."""
-    _parents, candidates, _data = _authoritative_inventory(persistence, workflow)
-    if candidate_id not in {item.candidate_id for item in candidates}:
-        raise ValueError("candidate execution outcome is outside the authoritative original inventory")
+    _parents, candidates, parent_data = _authoritative_inventory(persistence, workflow)
+    original_ids = {item.candidate_id for item in candidates}
+    relationship_ids = {item["candidate_id"] for item in
+        persistence.workflow_relationship_candidate_records(workflow.workspace_id, workflow.workflow_id)}
+    if candidate_id not in original_ids | relationship_ids:
+        prop_req_ids = _authoritative_qa_proposition_request_ids(persistence, workflow, candidates, parent_data)
+        if candidate_id not in prop_req_ids:
+            raise ValueError("candidate execution outcome is outside the authoritative workflow inventory")
+        if operation_id is not None or stage_id is not None or execution_state not in {
+                "not_attempted", "capacity_limited", "authorization_denied_or_unavailable"}:
+            raise PersistenceValidationError("unregistered proposition execution outcome must be pre-dispatch")
     persistence.record_workflow_candidate_outcome(workspace_id=workflow.workspace_id,
         workflow_id=workflow.workflow_id, candidate_id=candidate_id, execution_state=execution_state,
         operation_id=operation_id, stage_id=stage_id, reason=reason)
@@ -426,6 +610,18 @@ def _authoritative_inventory(persistence: ResearchPersistence, workflow: Verifie
         *, qa_workflow=None, analysis_workflow=None,
         parent_result_ids: tuple[str, ...] | None = None,
         validate_current_execution_outcomes: bool = True) -> tuple[tuple[str, ...], tuple[VerificationCandidate, ...], dict[str, Any]]:
+    parent_ids, candidates, parent_data, _meta = _authoritative_inventory_with_meta(
+        persistence, workflow, qa_workflow=qa_workflow, analysis_workflow=analysis_workflow,
+        parent_result_ids=parent_result_ids,
+        validate_current_execution_outcomes=validate_current_execution_outcomes)
+    return parent_ids, candidates, parent_data
+
+
+def _authoritative_inventory_with_meta(persistence: ResearchPersistence, workflow: VerifiedWorkflowContract,
+        *, qa_workflow=None, analysis_workflow=None,
+        parent_result_ids: tuple[str, ...] | None = None,
+        validate_current_execution_outcomes: bool = True
+        ) -> tuple[tuple[str, ...], tuple[VerificationCandidate, ...], dict[str, Any], dict[str, tuple[str, ...]]]:
     role = "grounded_parent" if workflow.workflow_type == "verified_qa" else "analysis_group"
     associated_rows = persistence.workflow_results(workflow.workspace_id, workflow.workflow_id, role=role)
     if parent_result_ids is None:
@@ -437,15 +633,23 @@ def _authoritative_inventory(persistence: ResearchPersistence, workflow: Verifie
         parent_rows = tuple(by_id[item] for item in parent_result_ids)
     if not parent_rows:
         raise ValueError("verified workflow has no durably associated grounded parent results")
+    if workflow.workflow_type == "verified_qa" and len(parent_rows) != 1:
+        raise ValueError("verified Q&A workflow requires exactly one authoritative grounded parent")
     parent_ids = tuple(row["result_id"] for row in parent_rows)
     contract_versions = {item.name: item.version for item in workflow.contract_versions}
     if workflow.original_input is None or not isinstance(workflow.original_input, dict):
         raise ValueError("verified workflow lacks its immutable structured original input")
     if workflow.workflow_type == "verified_qa":
-        if contract_versions.get("grounded_qa") != "grounded-qa-v1":
+        if contract_versions.get("grounded_qa") not in {"grounded-qa-v1", "grounded-qa-v2"}:
             raise ValueError("Q&A parent contract version differs from workflow identity")
         if not isinstance(workflow.original_input.get("question"), str) or not isinstance(workflow.original_input.get("task_kind"), str):
             raise ValueError("verified Q&A original input must bind question and task kind")
+        input_kind = workflow.original_input.get("kind")
+        if input_kind == "existing_grounded_qa":
+            if parent_ids[0] != workflow.original_input.get("result_id"):
+                raise ValueError("verified Q&A parent differs from the workflow original result identity")
+        elif input_kind == "new_grounded_qa_v2" and contract_versions.get("grounded_qa") != "grounded-qa-v2":
+            raise ValueError("new verified Q&A workflow requires grounded-qa-v2 contract version")
     else:
         if contract_versions.get("structured_analysis") != "structured-paper-analysis-v1":
             raise ValueError("analysis parent contract version differs from workflow identity")
@@ -456,11 +660,12 @@ def _authoritative_inventory(persistence: ResearchPersistence, workflow: Verifie
             raise ValueError("verified analysis original input must bind exact papers and groups")
     candidates: list[VerificationCandidate] = []
     parent_data: dict[str, Any] = {}
+    parent_capacity_exclusions: dict[str, tuple[str, ...]] = {}
+    reservations = persistence.workflow_record(workflow.workspace_id, workflow.workflow_id)["reservations"]
     for result_id in parent_ids:
         assoc = next(row for row in parent_rows if row["result_id"] == result_id)
         result, _provenance = persistence.load_result(workflow.workspace_id, result_id)
-        reservation = next((item for item in persistence.workflow_record(workflow.workspace_id,
-            workflow.workflow_id)["reservations"] if item["reservation_id"] == assoc["reservation_id"]), None)
+        reservation = next((item for item in reservations if item["reservation_id"] == assoc["reservation_id"]), None)
         if reservation is None or reservation["association_kind"] != assoc["association_kind"]:
             raise ValueError("parent result association lacks its exact workflow reservation")
         expected_reservation_role = "grounded_generation" if role in {"grounded_parent", "analysis_group"} else role
@@ -469,24 +674,39 @@ def _authoritative_inventory(persistence: ResearchPersistence, workflow: Verifie
         if assoc["association_kind"] == "new_execution":
             if assoc["operation_id"] != result.operation_id or reservation["operation_id"] != result.operation_id:
                 raise ValueError("new parent result is not owned by its exact child operation")
+            op = persistence.load_operation_contract(workflow.workspace_id, result.operation_id)
+            auth = persistence.load_authorization(workflow.workspace_id, op.authorization_id)
+            if (auth.workflow_id, auth.workflow_role, auth.workflow_reservation_id) != (
+                    workflow.workflow_id, expected_reservation_role, reservation["reservation_id"]):
+                raise ValueError("new parent operation authorization does not belong to this workflow reservation")
         elif assoc["association_kind"] == "historical_reuse":
             if assoc["operation_id"] is not None or reservation["association_kind"] != "historical_reuse":
                 raise ValueError("historical parent association has an incompatible operation binding")
+            if workflow.workflow_type == "verified_qa" and workflow.original_input.get("kind") == "new_grounded_qa_v2":
+                raise ValueError("new grounded Q&A workflow cannot use historical parent association")
         else:
             raise ValueError("parent result association kind is unsupported")
         if workflow.workflow_type == "verified_qa":
+            if (workflow.original_input.get("kind") == "existing_grounded_qa" and
+                    assoc["association_kind"] != "historical_reuse"):
+                raise ValueError("existing grounded Q&A workflow requires historical parent association")
+            if (workflow.original_input.get("kind") == "new_grounded_qa_v2" and
+                    assoc["association_kind"] != "new_execution"):
+                raise ValueError("new grounded Q&A workflow requires new execution parent association")
             from scholarlens.core.grounded_qa import open_saved_answer
             saved = (qa_workflow.open_saved_answer(workflow.workspace_id, result_id) if qa_workflow is not None
                 else open_saved_answer(persistence, workflow.workspace_id, result_id))
             if saved.answer is None:
                 raise ValueError("grounded Q&A parent did not reopen with an answer")
             answer = saved.answer
-            if (not isinstance(result.result, dict) or result.result.get("contract_version") != "grounded-qa-v1" or
+            if (not isinstance(result.result, dict) or result.result.get("contract_version") != answer.contract_version or
+                    answer.contract_version != contract_versions.get("grounded_qa") or
                     answer.workspace_id != workflow.workspace_id or answer.paper_ids != workflow.paper_ids or
                     answer.question != workflow.original_input["question"] or
                     answer.task_kind != workflow.original_input["task_kind"]):
                 raise ValueError("grounded Q&A parent is incompatible with the workflow input or scope")
             parent_data[result_id] = saved.answer
+            parent_capacity_exclusions[result_id] = saved.capacity_exclusions
             if not saved.answer.findings:
                 continue
             candidates.extend(candidates_from_persisted_result(persistence, workflow.workspace_id,
@@ -518,15 +738,25 @@ def _authoritative_inventory(persistence: ResearchPersistence, workflow: Verifie
         raise ValueError("reopened candidate inventory is outside workflow scope")
     if validate_current_execution_outcomes:
         candidate_ids = {item.candidate_id for item in candidates}
+        relationship_ids = {item["candidate_id"] for item in
+            persistence.workflow_relationship_candidate_records(workflow.workspace_id, workflow.workflow_id)}
         outcome_records = persistence.workflow_candidate_outcomes(workflow.workspace_id, workflow.workflow_id)
-        if {item["candidate_id"] for item in outcome_records} - candidate_ids:
-            raise ValueError("workflow execution coverage contains a candidate outside its reopened parent results")
+        extra_outcome_ids = {item["candidate_id"] for item in outcome_records} - (candidate_ids | relationship_ids)
+        if extra_outcome_ids:
+            prop_req_ids = _authoritative_qa_proposition_request_ids(persistence, workflow, tuple(candidates), parent_data)
+            if extra_outcome_ids - prop_req_ids:
+                raise ValueError("workflow execution coverage contains a candidate outside its reopened parent results")
+            for item in outcome_records:
+                if item["candidate_id"] in extra_outcome_ids and (
+                        item["operation_id"] is not None or item["stage_id"] is not None or
+                        item["execution_state"] not in {"not_attempted", "capacity_limited", "authorization_denied_or_unavailable"}):
+                    raise PersistenceValidationError("unregistered proposition execution outcome must be pre-dispatch")
         for item in outcome_records:
             persistence.validate_workflow_candidate_outcome_record(workspace_id=workflow.workspace_id,
                 workflow_id=workflow.workflow_id, candidate_id=item["candidate_id"],
                 execution_state=item["execution_state"], operation_id=item["operation_id"],
                 stage_id=item["stage_id"])
-    return parent_ids, tuple(candidates), parent_data
+    return parent_ids, tuple(candidates), parent_data, parent_capacity_exclusions
 
 
 def _resolve_candidate_execution(persistence: ResearchPersistence, workflow_id: str,
@@ -552,7 +782,13 @@ def _resolve_candidate_execution(persistence: ResearchPersistence, workflow_id: 
                 if candidate_id in binding.get("candidate_ids", ()):
                     matching.append((reservation, binding))
         if len(matching) > 1:
-            raise PersistenceValidationError("candidate execution is ambiguously bound to multiple reservation stages")
+            non_released = [item for item in matching if item[0]["state"] != "released"]
+            if not non_released:
+                matching = [max(matching, key=lambda item: (item[0]["created_at_utc"], item[0]["reservation_id"]))]
+            elif len(non_released) == 1:
+                matching = non_released
+            else:
+                raise PersistenceValidationError("candidate execution is ambiguously bound to multiple reservation stages")
         if explicit is not None and explicit["operation_id"] is not None:
             if not matching or (matching[0][0]["operation_id"], matching[0][1]["stage_id"]) != (
                     explicit["operation_id"], explicit["stage_id"]):
@@ -575,6 +811,7 @@ def _resolve_candidate_execution(persistence: ResearchPersistence, workflow_id: 
         operation_state = None
         stage_state = None
         authorization_identity = None
+        diagnostic_result_id = None
         attempts: list[ExecutionAttemptEvidence] = []
         if operation_id is None:
             if reservation["state"] == "released":
@@ -619,6 +856,22 @@ def _resolve_candidate_execution(persistence: ResearchPersistence, workflow_id: 
                 state = "authorization_denied_or_unavailable"
             elif stage_state == "completed":
                 state = "operational_failure"
+                diag_rows = connection.execute(
+                    "SELECT result_id FROM research_results "
+                    "WHERE workspace_id=? AND operation_id=? AND stage_id=? AND application_validation='invalid' "
+                    "ORDER BY result_id",
+                    (workspace_id, operation_id, binding["stage_id"]),
+                ).fetchall()
+                succeeded_attempts = {item.attempt_id for item in attempts if item.durable_outcome == "succeeded"}
+                for diag_row in diag_rows:
+                    diag_res, diag_prov = persistence.load_result(workspace_id, diag_row["result_id"])
+                    if (diag_res.transport_outcome == "succeeded" and
+                            diag_res.application_validation == "invalid" and
+                            diag_res.semantic_verification == "unverified" and
+                            diag_prov.kind == "inference_attempt" and
+                            diag_prov.attempt_id in succeeded_attempts):
+                        diagnostic_result_id = diag_row["result_id"]
+                        break
             elif stage_state in {"pending", "skipped"}:
                 state = "not_attempted"
             else:
@@ -633,7 +886,8 @@ def _resolve_candidate_execution(persistence: ResearchPersistence, workflow_id: 
             authorization_identity=authorization_identity, stage_binding_identity=_digest(binding),
             reservation_state_at_finalization=reservation["state"],
             operation_state_at_finalization=operation_state, stage_state_at_finalization=stage_state,
-            attempts=tuple(attempts), explicit_reason=explicit["reason"] if explicit is not None else None)
+            attempts=tuple(attempts), diagnostic_result_id=diagnostic_result_id,
+            explicit_reason=explicit["reason"] if explicit is not None and explicit["operation_id"] is not None else None)
 
 
 def _execution_state_for_missing_claim(persistence: ResearchPersistence, workflow_id: str,
@@ -648,6 +902,322 @@ def _execution_state_for_missing_relationship(persistence: ResearchPersistence, 
         "relationship_verification").execution_state
 
 
+def _execution_reason_category(evidence: CandidateExecutionEvidence | None) -> PropositionReasonCategory:
+    if evidence is None:
+        return "unverified"
+    state = evidence.execution_state
+    if state == "capacity_limited":
+        return "capacity_limited"
+    if state == "authorization_denied_or_unavailable":
+        if "configuration" in (evidence.explicit_reason or "").lower():
+            return "configuration_unavailable"
+        return "authorization_denied_or_unavailable"
+    if state == "cancelled":
+        return "cancelled"
+    if state == "unknown_remote_outcome":
+        return "unknown_remote_outcome"
+    if state == "operational_failure":
+        if evidence.stage_state_at_finalization == "completed" and evidence.diagnostic_result_id is None:
+            return "pending_persistence"
+        return "operational_failure"
+    return "unverified"
+
+
+def _blocked_premise_reason_category(premise_coverages: tuple[FinalizationCoverage, ...]) -> PropositionReasonCategory:
+    if any(item.scientific_outcome == "unsupported" for item in premise_coverages):
+        return "unsupported_premise"
+    if any(item.scientific_outcome == "insufficient_evidence" for item in premise_coverages):
+        return "insufficient_premise"
+    priority = {
+        "unknown_remote_outcome": 0,
+        "pending_persistence": 1,
+        "operational_failure": 2,
+        "cancelled": 3,
+        "authorization_denied_or_unavailable": 4,
+        "configuration_unavailable": 5,
+        "capacity_limited": 6,
+        "unverified": 7,
+    }
+    categories: list[PropositionReasonCategory] = []
+    for item in premise_coverages:
+        if item.eligible_for_conclusion and item.scientific_outcome == "supported":
+            continue
+        if item.claim_result_id is None:
+            cat = _execution_reason_category(item.execution_evidence)
+            categories.append("unverified_premise" if cat == "unverified" else cat)
+        else:
+            categories.append("unverified_premise")
+    if not categories:
+        return "unverified_premise"
+    return min(categories, key=lambda cat: priority.get(cat, 99))
+
+
+def _build_qa_proposition_coverage(
+        persistence: ResearchPersistence,
+        workflow: VerifiedWorkflowContract,
+        *,
+        parent_answer: Any,
+        candidates: tuple[VerificationCandidate, ...],
+        claim_coverage: tuple[FinalizationCoverage, ...],
+        registered_relationships: tuple[RelationshipCandidate, ...],
+        relationship_coverage: tuple[RelationshipCoverage, ...],
+        final_relationships: tuple[FinalizedRelationship, ...],
+        assessments_by_cid: dict[str, tuple[SavedRelationshipAssessment, str]],
+        unregistered_outcomes: dict[str, CandidateExecutionEvidence] | None = None,
+        unregistered_default_reason: PropositionReasonCategory = "unverified",
+        ) -> tuple[tuple[PropositionFinalizationCoverage, ...], tuple[FinalizedRelationship, ...]]:
+    if parent_answer.contract_version == "grounded-qa-v1":
+        if registered_relationships or relationship_coverage or final_relationships:
+            raise ValueError("grounded Q&A v1 workflow cannot include relationship propositions or assessments")
+        return (), final_relationships
+
+    candidate_by_finding = {item.finding_location.removeprefix("findings_by_id."): item for item in candidates}
+    finding_cov_by_cid = {item.candidate.candidate_id: item for item in claim_coverage}
+    registered_by_input: dict[str, RelationshipCandidate] = {}
+    for reg in registered_relationships:
+        req = RelationshipCandidateInput(
+            premise_result_ids=tuple(p.result_id for p in reg.premises),
+            proposition=reg.proposition,
+        )
+        req_key = _digest(req)
+        if req_key in registered_by_input:
+            raise ValueError("workflow contains duplicate registered relationship inputs")
+        registered_by_input[req_key] = reg
+    rel_cov_by_cid = {item.candidate.candidate_id: item for item in relationship_coverage}
+
+    expected_by_input: dict[str, list[Any]] = {}
+    for prop in parent_answer.relationships:
+        prem_cands = [candidate_by_finding.get(fid) for fid in prop.premise_finding_ids]
+        if any(c is None for c in prem_cands):
+            raise ValueError("grounded v2 relationship references a missing finding candidate")
+        prem_covs = tuple(finding_cov_by_cid[c.candidate_id] for c in prem_cands if c is not None)
+        if all(c.eligible_for_conclusion and c.scientific_outcome == "supported" and c.claim_result_id is not None
+                for c in prem_covs):
+            req = RelationshipCandidateInput(
+                premise_result_ids=tuple(c.claim_result_id for c in prem_covs if c.claim_result_id is not None),
+                proposition=RelationshipProposition(
+                    kind=prop.kind,
+                    text=prop.text,
+                    scientific_scope=prop.scientific_scope,
+                    material_dimensions=prop.material_dimensions,
+                    target_dimensions=prop.target_dimensions,
+                ),
+            )
+            expected_by_input.setdefault(_digest(req), []).append(prop)
+
+    if set(registered_by_input) - set(expected_by_input):
+        raise ValueError("registered relationship proposition is absent from or incompatible with the authoritative grounded answer")
+
+    proposition_coverage: list[PropositionFinalizationCoverage] = []
+    for prop in parent_answer.relationships:
+        prem_cands = tuple(candidate_by_finding[fid] for fid in prop.premise_finding_ids)
+        prem_cids = tuple(c.candidate_id for c in prem_cands)
+        prem_covs = tuple(finding_cov_by_cid[cid] for cid in prem_cids)
+        prem_rids = tuple(c.claim_result_id for c in prem_covs)
+        prem_outcomes = tuple(c.scientific_outcome for c in prem_covs)
+        prem_states = tuple(c.execution_state for c in prem_covs)
+        all_supported = all(
+            c.eligible_for_conclusion and c.scientific_outcome == "supported" and c.claim_result_id is not None
+            for c in prem_covs
+        )
+        if not all_supported:
+            reason_cat = _blocked_premise_reason_category(prem_covs)
+            proposition_coverage.append(PropositionFinalizationCoverage(
+                proposition_id=prop.relationship_id,
+                provider_ref=prop.provider_ref,
+                kind=prop.kind,
+                text=prop.text,
+                scientific_scope=prop.scientific_scope,
+                material_dimensions=prop.material_dimensions,
+                target_dimensions=prop.target_dimensions,
+                premise_finding_ids=prop.premise_finding_ids,
+                premise_candidate_ids=prem_cids,
+                premise_claim_result_ids=prem_rids,
+                premise_scientific_outcomes=prem_outcomes,
+                premise_execution_states=prem_states,
+                scientific_outcome="unverified",
+                execution_state="blocked_by_premise",
+                status_reason_category=reason_cat,
+                eligible_for_conclusion=False,
+                exclusion_or_withholding_reason="one or more exact proposition premises lack an authoritatively supported claim result",
+            ))
+            continue
+
+        req = RelationshipCandidateInput(
+            premise_result_ids=tuple(rid for rid in prem_rids if rid is not None),
+            proposition=RelationshipProposition(
+                kind=prop.kind,
+                text=prop.text,
+                scientific_scope=prop.scientific_scope,
+                material_dimensions=prop.material_dimensions,
+                target_dimensions=prop.target_dimensions,
+            ),
+        )
+        req_key = _digest(req)
+        shared_ids = tuple(item.relationship_id for item in expected_by_input[req_key]
+            if item.relationship_id != prop.relationship_id)
+        reg = registered_by_input.get(req_key)
+        if reg is None:
+            unreg_ev = None if unregistered_outcomes is None else unregistered_outcomes.get(req_key)
+            if unreg_ev is not None:
+                unreg_exec_state = unreg_ev.execution_state
+                unreg_reason_cat = _execution_reason_category(unreg_ev)
+                unreg_excl_reason = unreg_ev.explicit_reason or "relationship proposition was not prepared or registered"
+            else:
+                unreg_exec_state = "not_attempted"
+                unreg_reason_cat = unregistered_default_reason
+                unreg_excl_reason = (
+                    "workflow verification budget exhausted before relationship preparation"
+                    if unregistered_default_reason == "capacity_limited"
+                    else "relationship proposition was not prepared or registered"
+                )
+            proposition_coverage.append(PropositionFinalizationCoverage(
+                proposition_id=prop.relationship_id,
+                provider_ref=prop.provider_ref,
+                kind=prop.kind,
+                text=prop.text,
+                scientific_scope=prop.scientific_scope,
+                material_dimensions=prop.material_dimensions,
+                target_dimensions=prop.target_dimensions,
+                premise_finding_ids=prop.premise_finding_ids,
+                premise_candidate_ids=prem_cids,
+                premise_claim_result_ids=prem_rids,
+                premise_scientific_outcomes=prem_outcomes,
+                premise_execution_states=prem_states,
+                canonical_request_identity=req_key,
+                shared_with_proposition_ids=shared_ids,
+                scientific_outcome="unverified",
+                execution_state=unreg_exec_state,
+                status_reason_category=unreg_reason_cat,
+                execution_evidence=unreg_ev,
+                eligible_for_conclusion=False,
+                exclusion_or_withholding_reason=unreg_excl_reason,
+            ))
+            continue
+
+        rcov = rel_cov_by_cid[reg.candidate_id]
+        if rcov.result_id is not None:
+            saved_rel, _rid = assessments_by_cid[reg.candidate_id]
+            reason_cat: PropositionReasonCategory = (
+                "withheld" if saved_rel.assessment.withheld else rcov.scientific_outcome
+            )
+            excl_reason = saved_rel.assessment.withholding_reason
+            if not rcov.eligible_for_conclusion and excl_reason is None:
+                excl_reason = saved_rel.assessment.justification
+        else:
+            reason_cat = _execution_reason_category(rcov.execution_evidence)
+            excl_reason = None if rcov.execution_evidence is None else rcov.execution_evidence.explicit_reason
+        proposition_coverage.append(PropositionFinalizationCoverage(
+            proposition_id=prop.relationship_id,
+            provider_ref=prop.provider_ref,
+            kind=prop.kind,
+            text=prop.text,
+            scientific_scope=prop.scientific_scope,
+            material_dimensions=prop.material_dimensions,
+            target_dimensions=prop.target_dimensions,
+            premise_finding_ids=prop.premise_finding_ids,
+            premise_candidate_ids=prem_cids,
+            premise_claim_result_ids=prem_rids,
+            premise_scientific_outcomes=prem_outcomes,
+            premise_execution_states=prem_states,
+            canonical_request_identity=req_key,
+            canonical_candidate_id=reg.candidate_id,
+            relationship_result_id=rcov.result_id,
+            shared_with_proposition_ids=shared_ids,
+            scientific_outcome=rcov.scientific_outcome,
+            execution_state=rcov.execution_state,
+            status_reason_category=reason_cat,
+            execution_evidence=rcov.execution_evidence,
+            eligible_for_conclusion=rcov.eligible_for_conclusion,
+            exclusion_or_withholding_reason=excl_reason,
+        ))
+
+    updated_relationships = []
+    for rel in final_relationships:
+        req = RelationshipCandidateInput(
+            premise_result_ids=rel.premise_claim_result_ids,
+            proposition=rel.candidate.proposition,
+        )
+        pids = tuple(item.relationship_id for item in expected_by_input[_digest(req)])
+        updated_relationships.append(rel.model_copy(update={"proposition_ids": pids}))
+    return tuple(proposition_coverage), tuple(updated_relationships)
+
+
+def _qa_requested_coverage_and_exclusions(
+        workflow: VerifiedWorkflowContract,
+        *,
+        parent_answer: Any,
+        capacity_exclusions: tuple[str, ...],
+        candidates: tuple[VerificationCandidate, ...],
+        claim_coverage: tuple[FinalizationCoverage, ...],
+        proposition_coverage: tuple[PropositionFinalizationCoverage, ...],
+        findings: tuple[FinalizedFinding, ...],
+        relationships: tuple[FinalizedRelationship, ...],
+        ) -> tuple[
+            Literal["available_candidates_only", "complete_parent_inventory"],
+            Literal["not_assessed", "complete", "partial", "abstained", "unverified"],
+            Literal["complete", "partial", "abstained"],
+            tuple[str, ...],
+            tuple[str, ...],
+        ]:
+    covered_papers = parent_answer.covered_paper_ids
+    missing_papers = tuple(paper for paper in workflow.paper_ids if paper not in covered_papers)
+    rep_exclusions = parent_answer.representation_exclusions
+    if (parent_answer.completeness == "abstained" and not rep_exclusions and not capacity_exclusions and
+            not candidates and not proposition_coverage):
+        requested_cov: Literal["not_assessed", "complete", "partial", "abstained", "unverified"] = "abstained"
+    elif not candidates:
+        requested_cov = "partial" if (rep_exclusions or capacity_exclusions) else "unverified"
+    else:
+        all_claims_done = all(item.claim_result_id is not None for item in claim_coverage)
+        all_props_done = all(item.relationship_result_id is not None for item in proposition_coverage)
+        answer_complete = (
+            parent_answer.completeness == "complete"
+            and not rep_exclusions
+            and not capacity_exclusions
+            and (parent_answer.task_kind != "cross_paper" or covered_papers == workflow.paper_ids)
+        )
+        if answer_complete and all_claims_done and all_props_done:
+            requested_cov = "complete"
+        elif (any(item.claim_result_id is not None for item in claim_coverage) or
+                any(item.relationship_result_id is not None for item in proposition_coverage)):
+            requested_cov = "partial"
+        else:
+            requested_cov = "unverified"
+
+    if not findings and not relationships:
+        status: Literal["complete", "partial", "abstained"] = "abstained"
+    elif (all(item.eligible_for_conclusion for item in claim_coverage) and
+            all(item.eligible_for_conclusion for item in proposition_coverage) and
+            requested_cov == "complete"):
+        status = "complete"
+    else:
+        status = "partial"
+
+    reasons: list[str] = []
+    if parent_answer.completeness == "abstained":
+        reasons.append("grounded_answer_abstained")
+    elif parent_answer.completeness == "partial":
+        reasons.append("grounded_answer_partial")
+    if missing_papers:
+        reasons.append(f"missing_paper_coverage:{','.join(missing_papers)}")
+    if rep_exclusions:
+        reasons.append(f"representation_exclusions:{len(rep_exclusions)}")
+    if capacity_exclusions:
+        reasons.append(f"capacity_exclusions:{len(capacity_exclusions)}")
+    if parent_answer.contract_version == "grounded-qa-v1" and len(parent_answer.paper_ids) > 1 and candidates:
+        reasons.append("legacy_cross_paper_qa_v1_excluded")
+    if any(not item.eligible_for_conclusion for item in claim_coverage):
+        reasons.append("ineligible_or_unverified_findings")
+    if any(item.scientific_outcome == "withheld" for item in proposition_coverage):
+        reasons.append("withheld_relationship_assessments")
+    if any(not item.eligible_for_conclusion for item in proposition_coverage):
+        reasons.append("ineligible_or_unverified_propositions")
+    if status == "abstained" and candidates:
+        reasons.append("no_eligible_verified_conclusions")
+    return "complete_parent_inventory", requested_cov, status, missing_papers, tuple(reasons)
+
+
 def build_verified_finalization(persistence: ResearchPersistence, workflow: VerifiedWorkflowContract,
         *, qa_workflow=None, analysis_workflow=None) -> VerifiedFinalizationSnapshot:
     """Reopen the full ledger inventory and deterministically assemble eligible supported results."""
@@ -655,8 +1225,8 @@ def build_verified_finalization(persistence: ResearchPersistence, workflow: Veri
     if not _same_canonical_value(VerifiedWorkflowContract.model_validate_json(
             json.dumps(record["workflow_json"])), workflow):
         raise ValueError("finalization workflow contract differs from its durable identity")
-    parent_ids, candidates, parent_data = _authoritative_inventory(persistence, workflow,
-        qa_workflow=qa_workflow, analysis_workflow=analysis_workflow)
+    parent_ids, candidates, parent_data, parent_capacity = _authoritative_inventory_with_meta(
+        persistence, workflow, qa_workflow=qa_workflow, analysis_workflow=analysis_workflow)
     candidate_by_id = {item.candidate_id: item for item in candidates}
     claim_rows = persistence.workflow_results(workflow.workspace_id, workflow.workflow_id, role="claim_verification")
     claims: dict[str, SavedVerificationClaim] = {}
@@ -692,7 +1262,8 @@ def build_verified_finalization(persistence: ResearchPersistence, workflow: Veri
             if supported != claim or supported.candidate != candidate:
                 raise ValueError("supported claim premise differs from its authoritative parent candidate")
             parent_answer = parent_data.get(candidate.parent_result_id)
-            if workflow.workflow_type == "verified_qa" and parent_answer is not None and len(parent_answer.paper_ids) > 1:
+            if (workflow.workflow_type == "verified_qa" and parent_answer is not None and
+                    parent_answer.contract_version == "grounded-qa-v1" and len(parent_answer.paper_ids) > 1):
                 # V1 Q&A records have no explicit relationship dependency references.
                 eligible = False
         claim_coverage.append(FinalizationCoverage(candidate=candidate, claim_result_id=result_id,
@@ -787,15 +1358,82 @@ def build_verified_finalization(persistence: ResearchPersistence, workflow: Veri
     candidate_ids = tuple(item.candidate_id for item in candidates)
     coverage_by_id = {item.candidate.candidate_id: item for item in claim_coverage}
     claim_coverage = [coverage_by_id[item] for item in candidate_ids]
-    status = "abstained" if not findings and not final_relationships else (
-        "complete" if all(item.eligible_for_conclusion for item in claim_coverage) and
-            all(item.eligible_for_conclusion for item in relationship_coverage) else "partial")
-    provisional = VerifiedFinalizationSnapshot(semantic_identity="0" * 64, workflow_id=workflow.workflow_id,
-        workflow_type=workflow.workflow_type, workspace_id=workflow.workspace_id, paper_ids=workflow.paper_ids,
-        parent_result_ids=parent_ids, candidates=candidates, findings=tuple(findings),
-        relationships=tuple(final_relationships), finding_coverage=tuple(claim_coverage),
-        relationship_coverage=tuple(relationship_coverage), status=status,
-        semantic_status="supported" if findings or final_relationships else "insufficient")
+    if workflow.workflow_type == "verified_qa":
+        parent_answer = parent_data[parent_ids[0]]
+        cap_exclusions = parent_capacity.get(parent_ids[0], ())
+        budget_exhausted = (
+            record["tokens_reserved"] + record["tokens_consumed"] >= record["token_ceiling"] or
+            record["requests_reserved"] + record["request_attempts"] >= record["request_ceiling"] or
+            bool(record["budget_overrun"])
+        )
+        unregistered_outcomes = {
+            row["candidate_id"]: CandidateExecutionEvidence(
+                candidate_id=row["candidate_id"],
+                execution_state=row["execution_state"],
+                source="explicit_outcome",
+                explicit_reason=row["reason"],
+            )
+            for row in persistence.workflow_candidate_outcomes(workflow.workspace_id, workflow.workflow_id)
+            if row["operation_id"] is None and row["stage_id"] is None
+        }
+        prop_cov, final_rels_tuple = _build_qa_proposition_coverage(
+            persistence,
+            workflow,
+            parent_answer=parent_answer,
+            candidates=candidates,
+            claim_coverage=tuple(claim_coverage),
+            registered_relationships=registered_relationships,
+            relationship_coverage=tuple(relationship_coverage),
+            final_relationships=tuple(final_relationships),
+            assessments_by_cid=relationships_by_candidate,
+            unregistered_outcomes=unregistered_outcomes,
+            unregistered_default_reason="capacity_limited" if budget_exhausted else "unverified",
+        )
+        ver_scope, req_cov, status, missing_papers, excl_reasons = _qa_requested_coverage_and_exclusions(
+            workflow,
+            parent_answer=parent_answer,
+            capacity_exclusions=cap_exclusions,
+            candidates=candidates,
+            claim_coverage=tuple(claim_coverage),
+            proposition_coverage=prop_cov,
+            findings=tuple(findings),
+            relationships=final_rels_tuple,
+        )
+        provisional = VerifiedFinalizationSnapshot(
+            contract_version=QA_FINALIZATION_CONTRACT_VERSION,
+            semantic_identity="0" * 64,
+            workflow_id=workflow.workflow_id,
+            workflow_type=workflow.workflow_type,
+            workspace_id=workflow.workspace_id,
+            paper_ids=workflow.paper_ids,
+            verification_scope=ver_scope,
+            requested_operation_coverage=req_cov,
+            answer_completeness=parent_answer.completeness,
+            covered_paper_ids=parent_answer.covered_paper_ids,
+            missing_paper_ids=missing_papers,
+            representation_exclusions=parent_answer.representation_exclusions,
+            capacity_exclusions=cap_exclusions,
+            parent_result_ids=parent_ids,
+            candidates=candidates,
+            findings=tuple(findings),
+            relationships=final_rels_tuple,
+            finding_coverage=tuple(claim_coverage),
+            relationship_coverage=tuple(relationship_coverage),
+            proposition_coverage=prop_cov,
+            exclusion_reasons=excl_reasons,
+            status=status,
+            semantic_status="supported" if findings or final_rels_tuple else "insufficient",
+        )
+    else:
+        status = "abstained" if not findings and not final_relationships else (
+            "complete" if all(item.eligible_for_conclusion for item in claim_coverage) and
+                all(item.eligible_for_conclusion for item in relationship_coverage) else "partial")
+        provisional = VerifiedFinalizationSnapshot(semantic_identity="0" * 64, workflow_id=workflow.workflow_id,
+            workflow_type=workflow.workflow_type, workspace_id=workflow.workspace_id, paper_ids=workflow.paper_ids,
+            parent_result_ids=parent_ids, candidates=candidates, findings=tuple(findings),
+            relationships=tuple(final_relationships), finding_coverage=tuple(claim_coverage),
+            relationship_coverage=tuple(relationship_coverage), status=status,
+            semantic_status="supported" if findings or final_relationships else "insufficient")
     semantic_identity = _snapshot_semantic_identity(provisional)
     return provisional.model_copy(update={"semantic_identity": semantic_identity})
 
@@ -818,7 +1456,7 @@ def persist_verified_finalization(persistence: ResearchPersistence, workflow: Ve
         operation_id=parent.operation_id, stage_id=parent.stage_id, manifest_id=parent.manifest_id,
         transport_outcome="not_dispatched", application_validation="valid",
         semantic_verification="supported" if snapshot.semantic_status == "supported" else "insufficient",
-        result={"contract_version": FINALIZATION_CONTRACT_VERSION,
+        result={"contract_version": snapshot.contract_version,
             "semantic_identity": snapshot.semantic_identity,
             "snapshot": snapshot.model_dump(mode="json")},
         created_at_utc=now_utc or datetime.now(timezone.utc))
@@ -859,9 +1497,28 @@ def _validate_revision_execution_evidence(persistence: ResearchPersistence, work
     with persistence.database.connection() as connection:
         reservation = connection.execute("SELECT * FROM research_workflow_reservations WHERE workspace_id=? AND workflow_id=? AND reservation_id=?",
             (workspace_id, workflow_id, evidence.reservation_id)).fetchone()
-        if (reservation is None or reservation["association_kind"] != "new_execution" or
-                reservation["role"] != role or reservation["operation_id"] != evidence.operation_id):
+        if reservation is None or reservation["association_kind"] != "new_execution" or reservation["role"] != role:
             raise PersistenceValidationError("revision execution evidence references an incompatible reservation")
+        if evidence.operation_id is not None:
+            if reservation["operation_id"] != evidence.operation_id:
+                raise PersistenceValidationError("revision execution evidence references an incompatible reservation")
+        elif reservation["operation_id"] is not None:
+            if evidence.reservation_state_at_finalization != "reserved" or execution_state != "not_attempted":
+                raise PersistenceValidationError("revision execution evidence references an incompatible reservation")
+            later_auth_row = connection.execute(
+                "SELECT a.authorization_json FROM research_operations o "
+                "JOIN research_authorizations a USING(workspace_id,authorization_id) "
+                "WHERE o.workspace_id=? AND o.operation_id=?",
+                (workspace_id, reservation["operation_id"]),
+            ).fetchone()
+            if later_auth_row is None:
+                raise PersistenceValidationError("revision execution evidence later operation lacks authorization")
+            later_auth = deserialize_binary_record(later_auth_row["authorization_json"], ResearchAuthorizationContract)
+            if (later_auth.workflow_id != workflow_id or later_auth.workflow_role != role or
+                    later_auth.workflow_reservation_id != evidence.reservation_id or
+                    later_auth.purpose != reservation["purpose"] or evidence.stage_id not in
+                    {item.stage for item in later_auth.stages}):
+                raise PersistenceValidationError("revision execution evidence later authorization binding is incompatible")
         bindings = json.loads(reservation["stage_bindings_json"])
         binding = next((item for item in bindings if item.get("stage_id") == evidence.stage_id), None)
         if (binding is None or candidate.candidate_id not in binding.get("candidate_ids", ()) or
@@ -905,16 +1562,27 @@ def _validate_revision_execution_evidence(persistence: ResearchPersistence, work
                 raise PersistenceValidationError("revision execution evidence attempt outcome is internally inconsistent")
             if attempt.durable_outcome is not None and durable["durable_outcome"] != attempt.durable_outcome:
                 raise PersistenceValidationError("revision execution evidence durable attempt outcome is missing or changed")
+        if evidence.diagnostic_result_id is not None:
+            diag_res, diag_prov = persistence.load_result(workspace_id, evidence.diagnostic_result_id)
+            succeeded_attempts = {item.attempt_id for item in evidence.attempts if item.durable_outcome == "succeeded"}
+            if (execution_state != "operational_failure" or evidence.stage_state_at_finalization != "completed" or
+                    diag_res.workspace_id != workspace_id or diag_res.operation_id != evidence.operation_id or
+                    diag_res.stage_id != evidence.stage_id or diag_res.transport_outcome != "succeeded" or
+                    diag_res.application_validation != "invalid" or diag_res.semantic_verification != "unverified" or
+                    diag_prov.kind != "inference_attempt" or diag_prov.attempt_id not in succeeded_attempts):
+                raise PersistenceValidationError("revision execution evidence diagnostic binding is invalid")
         if evidence.source in {"reservation", "explicit_outcome"}:
             if execution_state == "unknown_remote_outcome" and not (
                     any(item.durable_outcome == "outcome_unknown" for item in evidence.attempts) or
                     evidence.stage_state_at_finalization == "in_flight" and any(
                         item.outcome == "in_flight" and item.durable_outcome is None for item in evidence.attempts)):
                 raise PersistenceValidationError("historical unknown outcome lacks its durable attempt outcome")
-            if execution_state == "operational_failure" and not any(
-                    item.durable_outcome in {"provider_rejected", "response_unusable"} or
-                    item.outcome in {"provider_rejected", "response_unusable", "rate_limited"}
-                    for item in evidence.attempts):
+            if execution_state == "operational_failure" and not (
+                    any(item.durable_outcome in {"provider_rejected", "response_unusable"} or
+                        item.outcome in {"provider_rejected", "response_unusable", "rate_limited"}
+                        for item in evidence.attempts) or
+                    (evidence.stage_state_at_finalization == "completed" and
+                        any(item.durable_outcome == "succeeded" for item in evidence.attempts))):
                 raise PersistenceValidationError("historical operational failure lacks failed-attempt evidence")
             if execution_state == "cancelled" and evidence.operation_state_at_finalization not in {"cancelled", "revoked"}:
                 raise PersistenceValidationError("historical cancellation lacks revision-specific operation evidence")
@@ -938,7 +1606,11 @@ def open_finalized_workflow_result(persistence: ResearchPersistence, workspace_i
         if row is None:
             raise PersistenceValidationError("finalized workflow result is not registered in this workspace")
     result, provenance = persistence.load_result(workspace_id, result_id)
-    allowed_result_versions = {FINALIZATION_CONTRACT_VERSION, LEGACY_FINALIZATION_CONTRACT_VERSION}
+    allowed_result_versions = {
+        FINALIZATION_CONTRACT_VERSION,
+        LEGACY_FINALIZATION_CONTRACT_VERSION,
+        QA_FINALIZATION_CONTRACT_VERSION,
+    }
     if (result.workspace_id != workspace_id or result.result_id != result_id or
             result.transport_outcome != "not_dispatched" or result.application_validation != "valid" or
             not isinstance(result.result, dict) or result.result.get("contract_version") not in allowed_result_versions or
@@ -955,8 +1627,10 @@ def open_finalized_workflow_result(persistence: ResearchPersistence, workspace_i
     if (workflow.workflow_id != snapshot.workflow_id or workflow.workflow_type != snapshot.workflow_type or
             workflow.workspace_id != snapshot.workspace_id or workflow.paper_ids != snapshot.paper_ids):
         raise PersistenceValidationError("finalization revision is incompatible with its immutable workflow contract")
-    parent_ids, authoritative_candidates, parent_data = _authoritative_inventory(persistence, workflow,
-        qa_workflow=qa_workflow, analysis_workflow=analysis_workflow,
+    if snapshot.contract_version == QA_FINALIZATION_CONTRACT_VERSION and workflow.workflow_type != "verified_qa":
+        raise PersistenceValidationError("v3 finalization revision is reserved for verified Q&A workflows")
+    parent_ids, authoritative_candidates, parent_data, parent_capacity = _authoritative_inventory_with_meta(
+        persistence, workflow, qa_workflow=qa_workflow, analysis_workflow=analysis_workflow,
         parent_result_ids=snapshot.parent_result_ids, validate_current_execution_outcomes=False)
     if parent_ids != snapshot.parent_result_ids or authoritative_candidates != snapshot.candidates:
         raise PersistenceValidationError("historical revision candidate inventory differs from its exact parent results")
@@ -969,12 +1643,13 @@ def open_finalized_workflow_result(persistence: ResearchPersistence, workspace_i
         if coverage.candidate != candidate:
             raise PersistenceValidationError("historical finding coverage altered original scientific content")
         parent_answer = parent_data.get(candidate.parent_result_id)
-        legacy_cross_paper = workflow.workflow_type == "verified_qa" and parent_answer is not None and len(parent_answer.paper_ids) > 1
+        legacy_cross_paper = (workflow.workflow_type == "verified_qa" and parent_answer is not None and
+            parent_answer.contract_version == "grounded-qa-v1" and len(parent_answer.paper_ids) > 1)
         if coverage.claim_result_id is None:
             if (coverage.eligible_for_conclusion or coverage.scientific_outcome != "unverified" or
                     coverage.execution_state == "completed"):
                 raise PersistenceValidationError("missing claim verification is misrepresented in historical coverage")
-            if snapshot.contract_version == FINALIZATION_CONTRACT_VERSION:
+            if snapshot.contract_version in {FINALIZATION_CONTRACT_VERSION, QA_FINALIZATION_CONTRACT_VERSION}:
                 _validate_revision_execution_evidence(persistence, workflow.workflow_id, workspace_id,
                     candidate, coverage.execution_state, coverage.execution_evidence, "claim_verification")
             continue
@@ -1025,11 +1700,12 @@ def open_finalized_workflow_result(persistence: ResearchPersistence, workspace_i
             if supported != premise_claim:
                 raise PersistenceValidationError("historical relationship premise failed authoritative claim reopening")
     expected_relationships: list[FinalizedRelationship] = []
+    assessments_by_cid: dict[str, tuple[SavedRelationshipAssessment, str]] = {}
     for coverage in snapshot.relationship_coverage:
         if coverage.result_id is None:
             if coverage.eligible_for_conclusion or coverage.scientific_outcome != "unverified" or coverage.execution_state == "completed":
                 raise PersistenceValidationError("missing relationship assessment is misrepresented in coverage")
-            if snapshot.contract_version == FINALIZATION_CONTRACT_VERSION:
+            if snapshot.contract_version in {FINALIZATION_CONTRACT_VERSION, QA_FINALIZATION_CONTRACT_VERSION}:
                 _validate_revision_execution_evidence(persistence, workflow.workflow_id, workspace_id,
                     coverage.candidate, coverage.execution_state, coverage.execution_evidence,
                     "relationship_verification")
@@ -1039,6 +1715,7 @@ def open_finalized_workflow_result(persistence: ResearchPersistence, workspace_i
         saved = open_saved_relationship_assessment(persistence, workspace_id, coverage.result_id)
         if saved.candidate != coverage.candidate:
             raise PersistenceValidationError("historical relationship assessment is bound to another proposition")
+        assessments_by_cid[coverage.candidate.candidate_id] = (saved, coverage.result_id)
         premise_ids = tuple(item.result_id for item in saved.candidate.premises)
         assessment = saved.assessment
         outcome = ("withheld" if assessment.withheld else "supported" if assessment.verdict == "supported"
@@ -1056,14 +1733,96 @@ def open_finalized_workflow_result(persistence: ResearchPersistence, workspace_i
             expected_relationships.append(FinalizedRelationship(candidate=saved.candidate,
                 result_id=coverage.result_id, assessment=supported,
                 premise_claim_result_ids=premise_ids))
-    if tuple(expected_relationships) != snapshot.relationships:
-        raise PersistenceValidationError("historical relationship conclusions differ from authoritative assessments")
-    eligible_any = bool(expected_findings or expected_relationships)
-    expected_status = ("abstained" if not eligible_any else "complete" if
-        all(item.eligible_for_conclusion for item in snapshot.finding_coverage) and
-        all(item.eligible_for_conclusion for item in snapshot.relationship_coverage) else "partial")
-    if snapshot.status != expected_status or snapshot.semantic_status != ("supported" if eligible_any else "insufficient"):
-        raise PersistenceValidationError("historical finalization outcome does not match full coverage")
+    if snapshot.contract_version == QA_FINALIZATION_CONTRACT_VERSION:
+        parent_answer = parent_data[parent_ids[0]]
+        cap_exclusions = parent_capacity.get(parent_ids[0], ())
+        if (snapshot.answer_completeness != parent_answer.completeness or
+                snapshot.covered_paper_ids != parent_answer.covered_paper_ids or
+                snapshot.representation_exclusions != parent_answer.representation_exclusions or
+                snapshot.capacity_exclusions != cap_exclusions):
+            raise PersistenceValidationError("historical v3 finalization metadata disagrees with authoritative grounded parent")
+        rev_unregistered_outcomes: dict[str, CandidateExecutionEvidence] = {}
+        for item in snapshot.proposition_coverage:
+            if item.canonical_candidate_id is None and item.canonical_request_identity is not None and item.execution_evidence is not None:
+                ev = item.execution_evidence
+                if (ev.candidate_id != item.canonical_request_identity or ev.source != "explicit_outcome" or
+                        ev.reservation_id is not None or ev.operation_id is not None or ev.stage_id is not None or
+                        ev.execution_state not in {"not_attempted", "capacity_limited", "authorization_denied_or_unavailable"}):
+                    raise PersistenceValidationError("historical unregistered proposition execution evidence is incompatible")
+                with persistence.database.connection() as connection:
+                    explicit = connection.execute(
+                        "SELECT execution_state,operation_id,stage_id,reason FROM research_workflow_candidate_outcomes "
+                        "WHERE workspace_id=? AND workflow_id=? AND candidate_id=?",
+                        (workspace_id, workflow.workflow_id, ev.candidate_id),
+                    ).fetchone()
+                if explicit is None or (explicit["execution_state"], explicit["operation_id"],
+                        explicit["stage_id"], explicit["reason"]) != (
+                        ev.execution_state, None, None, ev.explicit_reason):
+                    raise PersistenceValidationError("historical unregistered proposition differs from its immutable outcome")
+                rev_unregistered_outcomes[item.canonical_request_identity] = ev
+        budget_exhausted = (
+            workflow_record["tokens_reserved"] + workflow_record["tokens_consumed"] >= workflow_record["token_ceiling"] or
+            workflow_record["requests_reserved"] + workflow_record["request_attempts"] >= workflow_record["request_ceiling"] or
+            bool(workflow_record["budget_overrun"])
+        )
+        try:
+            expected_props, updated_rels = _build_qa_proposition_coverage(
+                persistence,
+                workflow,
+                parent_answer=parent_answer,
+                candidates=authoritative_candidates,
+                claim_coverage=snapshot.finding_coverage,
+                registered_relationships=relationship_candidates,
+                relationship_coverage=snapshot.relationship_coverage,
+                final_relationships=tuple(expected_relationships),
+                assessments_by_cid=assessments_by_cid,
+                unregistered_outcomes=rev_unregistered_outcomes,
+            )
+        except ValueError as exc:
+            raise PersistenceValidationError("historical v3 proposition coverage disagrees with authoritative parent or assessments") from exc
+        if len(expected_props) != len(snapshot.proposition_coverage):
+            raise PersistenceValidationError("historical v3 finalization omits or duplicates original propositions")
+        for expected_prop, actual_prop in zip(expected_props, snapshot.proposition_coverage, strict=True):
+            if (actual_prop.canonical_candidate_id is None and actual_prop.canonical_request_identity is not None and
+                    actual_prop.execution_evidence is None):
+                if actual_prop.status_reason_category == "capacity_limited" and budget_exhausted:
+                    expected_prop = expected_prop.model_copy(update={
+                        "status_reason_category": "capacity_limited",
+                        "exclusion_or_withholding_reason": "workflow verification budget exhausted before relationship preparation",
+                    })
+                elif actual_prop.status_reason_category != "unverified":
+                    raise PersistenceValidationError("historical unregistered proposition lacks authoritative exclusion evidence")
+            if actual_prop != expected_prop:
+                raise PersistenceValidationError("historical v3 proposition coverage disagrees with authoritative reconstruction")
+        if updated_rels != snapshot.relationships:
+            raise PersistenceValidationError("historical relationship conclusions differ from authoritative assessments")
+        ver_scope, req_cov, expected_status, expected_missing, expected_reasons = _qa_requested_coverage_and_exclusions(
+            workflow,
+            parent_answer=parent_answer,
+            capacity_exclusions=cap_exclusions,
+            candidates=authoritative_candidates,
+            claim_coverage=snapshot.finding_coverage,
+            proposition_coverage=snapshot.proposition_coverage,
+            findings=tuple(expected_findings),
+            relationships=updated_rels,
+        )
+        eligible_any = bool(expected_findings or updated_rels)
+        if (snapshot.verification_scope != ver_scope or
+                snapshot.requested_operation_coverage != req_cov or
+                snapshot.missing_paper_ids != expected_missing or
+                snapshot.exclusion_reasons != expected_reasons or
+                snapshot.status != expected_status or
+                snapshot.semantic_status != ("supported" if eligible_any else "insufficient")):
+            raise PersistenceValidationError("historical v3 finalization outcome does not match full coverage")
+    else:
+        if tuple(expected_relationships) != snapshot.relationships:
+            raise PersistenceValidationError("historical relationship conclusions differ from authoritative assessments")
+        eligible_any = bool(expected_findings or expected_relationships)
+        expected_status = ("abstained" if not eligible_any else "complete" if
+            all(item.eligible_for_conclusion for item in snapshot.finding_coverage) and
+            all(item.eligible_for_conclusion for item in snapshot.relationship_coverage) else "partial")
+        if snapshot.status != expected_status or snapshot.semantic_status != ("supported" if eligible_any else "insufficient"):
+            raise PersistenceValidationError("historical finalization outcome does not match full coverage")
     persistence.validate_prerequisite_results(workspace_id, (result_id,), eligibility="valid")
     expected_dependencies = finalization_dependencies(snapshot, result_id)
     with persistence.database.connection() as connection:
@@ -1079,8 +1838,9 @@ def open_finalized_workflow_result(persistence: ResearchPersistence, workspace_i
 
 
 __all__ = ["VerifiedWorkflowContract", "WorkflowParentRef", "WorkflowStageBinding", "WorkflowOperationBinding",
-    "WorkflowBudgetSnapshot", "WorkflowExecutionState", "FinalizationCoverage", "VerifiedFinalizationSnapshot",
-    "FinalizedFinding", "FinalizedRelationship", "RelationshipCoverage", "create_verified_workflow",
-    "reserve_workflow_operation", "reuse_historical_result", "register_relationship_proposition",
-    "record_candidate_execution_outcome", "load_verified_workflow", "build_verified_finalization",
-    "persist_verified_finalization", "open_finalized_workflow_result"]
+    "WorkflowBudgetSnapshot", "WorkflowExecutionState", "FinalizationCoverage", "PropositionFinalizationCoverage",
+    "VerifiedFinalizationSnapshot", "FinalizedFinding", "FinalizedRelationship", "RelationshipCoverage",
+    "QA_FINALIZATION_CONTRACT_VERSION", "create_verified_workflow", "reserve_workflow_operation",
+    "reuse_historical_result", "register_relationship_proposition", "record_candidate_execution_outcome",
+    "load_verified_workflow", "build_verified_finalization", "persist_verified_finalization",
+    "open_finalized_workflow_result"]

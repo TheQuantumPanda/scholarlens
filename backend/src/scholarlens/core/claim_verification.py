@@ -198,17 +198,25 @@ def _reopen_parent(
             raise ValueError("reopened grounded Q&A result is not an authoritative unverified answer")
         manifest_id = saved.manifest_id
         parent_papers = saved.answer.paper_ids
-        findings = [
-            (
-                f"findings[{i}]",
-                finding.paper_id,
-                finding.text,
-                finding.scientific_conditions,
-                finding.relevant_limitations,
-                tuple(citation.evidence for citation in finding.citations),
-            )
-            for i, finding in enumerate(saved.answer.findings)
-        ]
+        if saved.answer.contract_version == "grounded-qa-v2":
+            findings = [
+                (f"findings_by_id.{finding.finding_id}", finding.paper_id, finding.text,
+                 finding.scientific_conditions, finding.relevant_limitations,
+                 tuple(citation.evidence for citation in finding.citations))
+                for finding in saved.answer.findings
+            ]
+        else:
+            findings = [
+                (
+                    f"findings[{i}]",
+                    finding.paper_id,
+                    finding.text,
+                    finding.scientific_conditions,
+                    finding.relevant_limitations,
+                    tuple(citation.evidence for citation in finding.citations),
+                )
+                for i, finding in enumerate(saved.answer.findings)
+            ]
     elif workflow == "structured_analysis":
         if qa_workflow is not None:
             raise ValueError("structured analysis candidate reconstruction cannot use a Q&A workflow")
@@ -1447,9 +1455,16 @@ def _build_verification_prompt(
             }
             for claim_alias, candidate, perm in zip(claim_aliases, candidates, claim_permissions, strict=True)
         ]
-        return VERIFICATION_PROMPT + "\nClaims and evidence alias permissions (untrusted JSON): " + json.dumps(
+        prompt = VERIFICATION_PROMPT + "\nClaims and evidence alias permissions (untrusted JSON): " + json.dumps(
             prompt_claims, ensure_ascii=False, separators=(",", ":")
         )
+        if any(candidate.finding_location.startswith("findings_by_id.") for candidate in candidates):
+            prompt += ("\nVerified Q&A v2 defensive policy (version 1): assess only the supplied individual finding "
+                "against its exact paper-scoped permitted evidence. A supported individual finding does not "
+                "establish a derived cross-paper relationship. If the finding's material assertion depends on "
+                "a comparison or relationship outside this candidate's permitted evidence, do not mark it supported. "
+                "Do not decompose or rewrite the finding and do not discover relationships.")
+        return prompt
     prompt_claims = [
         {
             "claim_alias": claim_alias,
