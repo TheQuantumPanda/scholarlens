@@ -730,7 +730,7 @@ class ResearchPersistence:
         if role not in {"grounded_generation", "claim_verification", "relationship_verification"}:
             raise PersistenceValidationError("unknown verified workflow child role")
         allowed_purpose_prefixes = {
-            "grounded_generation": ("grounded_qa:v1:", "structured_analysis:"),
+            "grounded_generation": ("grounded_qa:v1:", "structured_analysis:", "grounded_synthesis:v1:"),
             "claim_verification": ("claim_verification:v1:",),
             "relationship_verification": ("relationship_verification:v1:",),
         }
@@ -747,10 +747,20 @@ class ResearchPersistence:
             expected_contract = {
                 ("verified_qa", "grounded_generation"): ("grounded_qa", ("grounded-qa-v1", "grounded-qa-v2")),
                 ("verified_analysis", "grounded_generation"): ("structured_analysis", "structured-paper-analysis-v1"),
+                ("research_synthesis", "grounded_generation"): ("grounded_synthesis", "grounded-synthesis-v1"),
                 ("verified_qa", "claim_verification"): ("claim_verification", "multimodal-claim-verification-v1"),
                 ("verified_analysis", "claim_verification"): ("claim_verification", "multimodal-claim-verification-v1"),
                 ("verified_qa", "relationship_verification"): ("relationship_verification", "multimodal-relationship-plan-v2"),
                 ("verified_analysis", "relationship_verification"): ("relationship_verification", "multimodal-relationship-plan-v2"),
+            }.get((workflow_type, role))
+            expected_purpose_prefix = {
+                ("verified_qa", "grounded_generation"): "grounded_qa:v1:",
+                ("verified_analysis", "grounded_generation"): "structured_analysis:",
+                ("research_synthesis", "grounded_generation"): "grounded_synthesis:v1:",
+                ("verified_qa", "claim_verification"): "claim_verification:v1:",
+                ("verified_analysis", "claim_verification"): "claim_verification:v1:",
+                ("verified_qa", "relationship_verification"): "relationship_verification:v1:",
+                ("verified_analysis", "relationship_verification"): "relationship_verification:v1:",
             }.get((workflow_type, role))
             actual_contract = {item.get("name"): item.get("version")
                 for item in workflow_body.get("contract_versions", ())}
@@ -758,7 +768,9 @@ class ResearchPersistence:
             version_matches = (actual_contract.get(expected_contract[0]) in expected_version
                 if isinstance(expected_version, tuple) else actual_contract.get(expected_contract[0]) == expected_version
                 if expected_contract else False)
-            if expected_contract is None or not version_matches:
+            if (expected_contract is None or not version_matches or
+                    association_kind == "new_execution" and
+                    (expected_purpose_prefix is None or not purpose.startswith(expected_purpose_prefix))):
                 raise PersistenceValidationError("workflow child role is incompatible with its workflow contract identity")
             if not paper_ids or any(paper not in scope for paper in paper_ids) or tuple(p for p in scope if p in paper_ids) != paper_ids:
                 raise OwnershipError("child operation paper scope is outside its workflow")
