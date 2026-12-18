@@ -494,12 +494,12 @@ class StructuredAnalysisWorkflow:
             raise ValueError("cached group status or normalized findings disagree with response validation")
         return checked
 
-    async def execute(self, plan: AnalysisBatchPlan) -> AnalysisWorkflowResult:
+    async def execute(self, plan: AnalysisBatchPlan, *, authorization_transform=None) -> AnalysisWorkflowResult:
         """Obtain one batch confirmation, authorize paper scopes, then run sequentially."""
         async with self._execution_lock:
-            return await self._execute_locked(plan)
+            return await self._execute_locked(plan, authorization_transform=authorization_transform)
 
-    async def _execute_locked(self, plan: AnalysisBatchPlan) -> AnalysisWorkflowResult:
+    async def _execute_locked(self, plan: AnalysisBatchPlan, *, authorization_transform=None) -> AnalysisWorkflowResult:
         plan = AnalysisBatchPlan.model_validate(plan.model_dump(mode="python"))
         if _plan_identity(plan) != plan.plan_identity:
             raise AnalysisPlanningError("analysis plan changed after construction")
@@ -641,6 +641,9 @@ class StructuredAnalysisWorkflow:
                 raise AnalysisPlanningError("analysis plan changed before batch authorization")
             ordered_authorizations = tuple(new_authorizations[paper.paper_id]
                 for paper in plan.papers if paper.paper_id in new_authorizations)
+            if authorization_transform is not None:
+                ordered_authorizations = tuple(authorization_transform(ordered_authorizations, plan))
+                new_authorizations = {auth.paper_ids[0]: auth for auth in ordered_authorizations}
             receipt = await self.consent.obtain_batch_confirmation(plan, ordered_authorizations, existing_bindings)
             if receipt is None:
                 return without_dispatch("cancelled", "batch consent was denied")

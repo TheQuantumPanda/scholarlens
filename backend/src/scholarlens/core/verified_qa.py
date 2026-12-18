@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from typing import Literal
 
 from pydantic import Field
@@ -111,6 +112,8 @@ PropositionCoverageStatus = Literal[
     "unknown_remote_outcome",
 ]
 
+_logger = logging.getLogger(__name__)
+
 _SCIENTIFIC_BLOCK_PRIORITY = {
     "unsupported_premise": 0,
     "insufficient_premise": 1,
@@ -212,7 +215,10 @@ class VerifiedQAWorkflow:
             configuration_identity=configuration_identity,
             requirements=requirements,
             limits=limits,
-            reservation_limit=min(token_ceiling, reservation_limit or token_ceiling),
+            reservation_limit=min(
+                token_ceiling,
+                reservation_limit if reservation_limit is not None else token_ceiling,
+            ),
             authorization_expires_at=authorization_expires_at,
             response_version=QA_V2_CONTRACT_VERSION,
         )
@@ -288,8 +294,8 @@ class VerifiedQAWorkflow:
         bind = self._make_authorization_binder(workflow, "grounded_generation")
         try:
             grounded = await self.qa.execute(prepared.grounded_plan, authorization_transform=bind)
-        except BaseException:
-            self._release_unattached(workflow, bind.reservation)
+        except BaseException as exc:
+            self._release_unattached(workflow, bind.reservation, primary_exception=exc)
             raise
         if not grounded.operation_id:
             self._release_unattached(workflow, bind.reservation)
@@ -484,21 +490,26 @@ class VerifiedQAWorkflow:
                     aggregate_token_budget=remaining_tokens,
                     max_requests=request_cap,
                 )
+                resolved_claim_expires_at = (
+                    authorization_expires_at
+                    if authorization_expires_at is not None
+                    else (self.claims.monotonic() + 3600)
+                )
                 if not claim_plan.batches or claim_plan.status == "failed":
                     claim_result = await self.claims.execute(
                         claim_plan,
-                        authorization_expires_at=authorization_expires_at or (self.claims.monotonic() + 3600),
+                        authorization_expires_at=resolved_claim_expires_at,
                     )
                 else:
                     claim_bind = self._make_authorization_binder(workflow, "claim_verification")
                     try:
                         claim_result = await self.claims.execute(
                             claim_plan,
-                            authorization_expires_at=authorization_expires_at or (self.claims.monotonic() + 3600),
+                            authorization_expires_at=resolved_claim_expires_at,
                             authorization_transform=claim_bind,
                         )
-                    except BaseException:
-                        self._release_unattached(workflow, claim_bind.reservation)
+                    except BaseException as exc:
+                        self._release_unattached(workflow, claim_bind.reservation, primary_exception=exc)
                         raise
                     if not claim_result.operation_id:
                         self._release_unattached(workflow, claim_bind.reservation)
@@ -1318,12 +1329,24 @@ class VerifiedQAWorkflow:
     def _can_record_dispatched_outcome(
         self,
         workspace_id: str,
+        workflow_id: str,
         operation_id: str,
         stage_id: str,
         execution_state: str,
     ) -> bool:
-        if execution_state in {"not_attempted", "capacity_limited", "authorization_denied_or_unavailable"}:
-            with self.persistence.database.connection() as connection:
+        with self.persistence.database.connection() as connection:
+            reservation = connection.execute(
+                "SELECT reservation_id,stage_bindings_json FROM research_workflow_reservations "
+                "WHERE workspace_id=? AND workflow_id=? AND operation_id=? AND association_kind='new_execution'",
+                (workspace_id, workflow_id, operation_id),
+            ).fetchone()
+            if reservation is None:
+                return False
+            bindings = json.loads(reservation["stage_bindings_json"])
+            if not any(item.get("stage_id") == stage_id for item in bindings):
+                return False
+            reservation_id = reservation["reservation_id"]
+            if execution_state in {"not_attempted", "capacity_limited", "authorization_denied_or_unavailable"}:
                 stage = connection.execute(
                     "SELECT state FROM research_stage_state WHERE workspace_id=? AND operation_id=? AND stage_id=?",
                     (workspace_id, operation_id, stage_id),
@@ -1332,27 +1355,28 @@ class VerifiedQAWorkflow:
                     "SELECT 1 FROM research_attempts WHERE workspace_id=? AND operation_id=? AND stage_id=?",
                     (workspace_id, operation_id, stage_id),
                 ).fetchone()
-            return stage is not None and stage["state"] == "pending" and attempts is None
-        if execution_state == "unknown_remote_outcome":
-            with self.persistence.database.connection() as connection:
+                return stage is not None and stage["state"] == "pending" and attempts is None
+            if execution_state == "unknown_remote_outcome":
                 stage = connection.execute(
                     "SELECT state FROM research_stage_state WHERE workspace_id=? AND operation_id=? AND stage_id=?",
                     (workspace_id, operation_id, stage_id),
                 ).fetchone()
                 attempt = connection.execute(
-                    "SELECT 1 FROM research_workflow_attempts WHERE workspace_id=? AND stage_id=? AND outcome='outcome_unknown'",
-                    (workspace_id, stage_id),
+                    "SELECT 1 FROM research_workflow_attempts wa "
+                    "JOIN research_attempts ra USING(workspace_id,attempt_id) "
+                    "WHERE wa.workspace_id=? AND wa.workflow_id=? AND wa.reservation_id=? "
+                    "AND wa.stage_id=? AND wa.outcome='outcome_unknown' "
+                    "AND ra.operation_id=? AND ra.stage_id=?",
+                    (workspace_id, workflow_id, reservation_id, stage_id, operation_id, stage_id),
                 ).fetchone()
-            return stage is not None and stage["state"] == "outcome_unknown" and attempt is not None
-        if execution_state == "cancelled":
-            with self.persistence.database.connection() as connection:
+                return stage is not None and stage["state"] == "outcome_unknown" and attempt is not None
+            if execution_state == "cancelled":
                 op = connection.execute(
                     "SELECT state FROM research_operation_state WHERE workspace_id=? AND operation_id=?",
                     (workspace_id, operation_id),
                 ).fetchone()
-            return op is not None and op["state"] in {"cancelled", "revoked"}
-        if execution_state == "operational_failure":
-            with self.persistence.database.connection() as connection:
+                return op is not None and op["state"] in {"cancelled", "revoked"}
+            if execution_state == "operational_failure":
                 stage = connection.execute(
                     "SELECT state FROM research_stage_state WHERE workspace_id=? AND operation_id=? AND stage_id=?",
                     (workspace_id, operation_id, stage_id),
@@ -1362,7 +1386,7 @@ class VerifiedQAWorkflow:
                     "WHERE a.workspace_id=? AND a.operation_id=? AND a.stage_id=? AND o.outcome IN ('provider_rejected','response_unusable')",
                     (workspace_id, operation_id, stage_id),
                 ).fetchone()
-            return stage is not None and stage["state"] == "failed" and attempt is not None
+                return stage is not None and stage["state"] == "failed" and attempt is not None
         return False
 
     def _record_claim_execution_outcomes(
@@ -1391,7 +1415,9 @@ class VerifiedQAWorkflow:
             )
             reason = None if item is None else "; ".join(item.reasons) or None
             if op_id is not None and stage_id is not None:
-                if not self._can_record_dispatched_outcome(workflow.workspace_id, op_id, stage_id, state):
+                if not self._can_record_dispatched_outcome(
+                    workflow.workspace_id, workflow.workflow_id, op_id, stage_id, state
+                ):
                     continue
             self._record_outcome_if_absent(
                 workflow,
@@ -1559,23 +1585,26 @@ class VerifiedQAWorkflow:
                         registered_by_key[_digest(outcome.request)] = outcome.candidate
                 self._advance_checkpoint(workflow, "relationship_verification_prepared")
 
+                resolved_rel_expires_at = (
+                    authorization_expires_at
+                    if authorization_expires_at is not None
+                    else (self.relationships.monotonic() + 3600)
+                )
                 if not plan.batches or plan.status == "failed":
                     rel_result = await self.relationships.execute(
                         plan,
-                        authorization_expires_at=authorization_expires_at
-                        or (self.relationships.monotonic() + 3600),
+                        authorization_expires_at=resolved_rel_expires_at,
                     )
                 else:
                     relation_bind = self._make_authorization_binder(workflow, "relationship_verification")
                     try:
                         rel_result = await self.relationships.execute(
                             plan,
-                            authorization_expires_at=authorization_expires_at
-                            or (self.relationships.monotonic() + 3600),
+                            authorization_expires_at=resolved_rel_expires_at,
                             authorization_transform=relation_bind,
                         )
-                    except BaseException:
-                        self._release_unattached(workflow, relation_bind.reservation)
+                    except BaseException as exc:
+                        self._release_unattached(workflow, relation_bind.reservation, primary_exception=exc)
                         raise
                     if rel_result.operation_id:
                         reservation = self._require_reservation(relation_bind.reservation)
@@ -1617,7 +1646,7 @@ class VerifiedQAWorkflow:
                         if op_id is None or (
                             stage_id is not None
                             and self._can_record_dispatched_outcome(
-                                workflow.workspace_id, op_id, stage_id, exec_state
+                                workflow.workspace_id, workflow.workflow_id, op_id, stage_id, exec_state
                             )
                         ):
                             self._record_outcome_if_absent(
@@ -1943,15 +1972,49 @@ class VerifiedQAWorkflow:
             raise ValueError("child workflow completed without its exact workflow reservation")
         return reservation
 
-    def _release_unattached(self, workflow: VerifiedWorkflowContract, reservation: str | None) -> None:
+    def _release_unattached(
+        self,
+        workflow: VerifiedWorkflowContract,
+        reservation: str | None,
+        *,
+        primary_exception: BaseException | None = None,
+    ) -> None:
         if not reservation:
             return
-        try:
+        if primary_exception is None:
+            record = self.persistence.workflow_record(workflow.workspace_id, workflow.workflow_id)
+            row = next(
+                (item for item in record["reservations"] if item["reservation_id"] == reservation),
+                None,
+            )
+            if row is None or row["operation_id"] is not None or row["state"] != "reserved":
+                return
             self.persistence.release_unattached_workflow_reservation(
                 workflow.workspace_id, workflow.workflow_id, reservation
             )
-        except Exception:
-            pass
+            return
+        try:
+            record = self.persistence.workflow_record(workflow.workspace_id, workflow.workflow_id)
+            row = next(
+                (item for item in record["reservations"] if item["reservation_id"] == reservation),
+                None,
+            )
+            if row is None or row["operation_id"] is not None or row["state"] != "reserved":
+                return
+            self.persistence.release_unattached_workflow_reservation(
+                workflow.workspace_id, workflow.workflow_id, reservation
+            )
+        except Exception as cleanup_exc:
+            _logger.warning(
+                "Failed to release unattached workflow reservation %s for workflow %s during unwinding",
+                reservation,
+                workflow.workflow_id,
+                exc_info=cleanup_exc,
+            )
+            primary_exception.add_note(
+                f"Failed to release unattached reservation {reservation}: "
+                f"{type(cleanup_exc).__name__}: {cleanup_exc}"
+            )
 
     def _advance_checkpoint(self, workflow: VerifiedWorkflowContract, checkpoint: str) -> None:
         record = self.persistence.workflow_record(workflow.workspace_id, workflow.workflow_id)

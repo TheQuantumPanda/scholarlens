@@ -1884,3 +1884,167 @@ def test_partial_grounded_answer_and_status_distinctions(tmp_path, monkeypatch):
     assert cancelled_exec.relationships.operation_id is not None
     assert cancelled_exec.proposition_coverage[0].status == "cancelled"
     assert coord3.proposition_inventory(prep3.workflow.workflow_id, "w")[0].status == "cancelled"
+
+
+
+def test_verified_qa_expiry_zero_release_observability_and_exact_unknown_attempt_ownership(
+    tmp_path, monkeypatch, caplog
+):
+    from scholarlens.core.claim_verification import candidates_from_persisted_result, plan_verification_batches
+
+    # 1) Explicit reservation_limit=0 fails closed; explicit authorization_expires_at=0.0 is rejected before claim consent/dispatch.
+    env = _harness(tmp_path / "r1_qa")
+    coord = env["coordinator"]
+    with pytest.raises(ValueError):
+        coord.prepare_new(
+            env["search"],
+            env["request"],
+            configuration_identity=env["cfg_id"],
+            requirements=AssemblyRequirements(),
+            limits=env["limits"],
+            token_ceiling=100_000,
+            request_ceiling=6,
+            authorization_expires_at=1000.0,
+            reservation_limit=0,
+        )
+
+    prep = coord.prepare_new(
+        env["search"],
+        env["request"],
+        configuration_identity=env["cfg_id"],
+        requirements=AssemblyRequirements(),
+        limits=env["limits"],
+        token_ceiling=100_000,
+        request_ceiling=6,
+        authorization_expires_at=1000.0,
+    )
+    with pytest.raises(ValueError, match="future"):
+        asyncio.run(
+            coord.execute_new(
+                prep,
+                continue_verification=True,
+                claim_configuration_identity=env["cfg_id"],
+                relationship_configuration_identity=env["cfg_id"],
+                limits=env["limits"],
+                authorization_expires_at=0.0,
+            )
+        )
+    assert [c["kind"] for c in env["calls"]] == ["qa"]
+    assert [e[0] for e in env["consent"].events] == ["grounded_generation"]
+
+    # 2) Post-denial cleanup surfaces injected persistence errors and unwinding preserves primary exception + note/warning.
+    env["consent"].allow_claims = False
+    orig_release = coord.persistence.release_unattached_workflow_reservation
+    monkeypatch.setattr(
+        coord.persistence,
+        "release_unattached_workflow_reservation",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("injected qa release failure")),
+    )
+    with pytest.raises(RuntimeError, match="injected qa release failure"):
+        asyncio.run(
+            coord.verify_existing(
+                prep.workflow,
+                claim_configuration_identity=env["cfg_id"],
+                relationship_configuration_identity=env["cfg_id"],
+                limits=env["limits"],
+                authorization_expires_at=1000.0,
+            )
+        )
+    monkeypatch.setattr(coord.persistence, "release_unattached_workflow_reservation", orig_release)
+    for item in coord.persistence.workflow_record("w", prep.workflow.workflow_id)["reservations"]:
+        if item["role"] == "claim_verification" and item["state"] == "reserved" and item["operation_id"] is None:
+            orig_release("w", prep.workflow.workflow_id, item["reservation_id"])
+
+    # Normal cleanup releases cleanly after restoration.
+    denied_res = asyncio.run(
+        coord.verify_existing(
+            prep.workflow,
+            claim_configuration_identity=env["cfg_id"],
+            relationship_configuration_identity=env["cfg_id"],
+            limits=env["limits"],
+            authorization_expires_at=1000.0,
+        )
+    )
+    assert denied_res.claims is not None and denied_res.claims.status == "cancelled"
+
+    # Unwinding preserves primary error and attaches note + warning.
+    monkeypatch.setattr(
+        coord.persistence,
+        "release_unattached_workflow_reservation",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("unwinding db error")),
+    )
+
+    async def boom_qa_claims(plan, *, authorization_expires_at, authorization_transform=None):
+        auth = env["claims"]._build_authorization(plan, authorization_expires_at=authorization_expires_at)
+        authorization_transform(auth, plan)
+        raise RuntimeError("primary qa claim crash")
+
+    monkeypatch.setattr(env["claims"], "execute", boom_qa_claims)
+    with caplog.at_level("WARNING"):
+        with pytest.raises(RuntimeError, match="primary qa claim crash") as exc_info:
+            asyncio.run(
+                coord.verify_existing(
+                    prep.workflow,
+                    claim_configuration_identity=env["cfg_id"],
+                    relationship_configuration_identity=env["cfg_id"],
+                    limits=env["limits"],
+                    authorization_expires_at=1000.0,
+                )
+            )
+    assert any("Failed to release unattached reservation" in note for note in getattr(exc_info.value, "__notes__", []))
+    assert any("Failed to release unattached workflow reservation" in rec.message for rec in caplog.records)
+
+    # 3) _can_record_dispatched_outcome isolates unknown_remote_outcome by exact workflow/reservation/operation.
+    env_t = _harness(tmp_path / "r4_qa_real", fail_stage="claims", fail_status=0)
+    coord_t = env_t["coordinator"]
+    prep_ta = coord_t.prepare_new(
+        env_t["search"],
+        env_t["request"],
+        configuration_identity=env_t["cfg_id"],
+        requirements=AssemblyRequirements(),
+        limits=env_t["limits"],
+        token_ceiling=200_000,
+        request_ceiling=6,
+        authorization_expires_at=1000.0,
+    )
+    exec_ta = asyncio.run(
+        coord_t.execute_new(
+            prep_ta,
+            continue_verification=True,
+            claim_configuration_identity=env_t["cfg_id"],
+            relationship_configuration_identity=env_t["cfg_id"],
+            limits=env_t["limits"],
+            authorization_expires_at=1000.0,
+        )
+    )
+    assert exec_ta.claims is not None and exec_ta.claims.operation_id is not None
+    op_ta = exec_ta.claims.operation_id
+    assert coord_t._can_record_dispatched_outcome(
+        "w", prep_ta.workflow.workflow_id, op_ta, "verification_batch_0", "unknown_remote_outcome"
+    )
+
+    wf_tb = coord_t.start_existing("w", exec_ta.parent_result_id, token_ceiling=100_000, request_ceiling=5)
+    cands_tb = candidates_from_persisted_result(coord_t.persistence, "w", exec_ta.parent_result_id, "grounded_qa")
+    plan_tb = plan_verification_batches(
+        coord_t.persistence,
+        ResearchScope(workspace_id="w", paper_ids=("p1", "p2")),
+        cands_tb,
+        registration=env_t["scheduler"].registered_client(env_t["cfg_id"]),
+        limits=env_t["limits"],
+        aggregate_token_budget=100_000,
+    )
+    bind_tb = coord_t._make_authorization_binder(wf_tb, "claim_verification")
+    auth_tb = bind_tb(env_t["claims"]._build_authorization(plan_tb, authorization_expires_at=1000.0), plan_tb)
+    grant_tb = asyncio.run(env_t["consent"].confirm_exact_verification(plan_tb, auth_tb))
+    op_tb = asyncio.run(env_t["scheduler"].authorize_operation(auth_tb, expected_receipt_id=grant_tb.receipt_id))
+    with env_t["repo"].database.transaction() as db:
+        db.execute(
+            "UPDATE research_stage_state SET state='outcome_unknown' WHERE workspace_id=? AND operation_id=? AND stage_id=?",
+            ("w", op_tb, "verification_batch_0"),
+        )
+    assert not coord_t._can_record_dispatched_outcome(
+        "w", wf_tb.workflow_id, op_tb, "verification_batch_0", "unknown_remote_outcome"
+    )
+    assert not coord_t._can_record_dispatched_outcome(
+        "w", wf_tb.workflow_id, op_ta, "verification_batch_0", "unknown_remote_outcome"
+    )

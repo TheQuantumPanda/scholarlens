@@ -40,6 +40,7 @@ WORKFLOW_CONTRACT_VERSION = "verified-workflow-v1"
 LEGACY_FINALIZATION_CONTRACT_VERSION = "verified-finalization-v1"
 FINALIZATION_CONTRACT_VERSION = "verified-finalization-v2"
 QA_FINALIZATION_CONTRACT_VERSION = "verified-finalization-v3"
+ANALYSIS_FINALIZATION_CONTRACT_VERSION = "verified-finalization-analysis-v1"
 
 
 def _digest(value: object) -> str:
@@ -113,6 +114,21 @@ def _snapshot_semantic_identity(snapshot: "VerifiedFinalizationSnapshot") -> str
             "representation_exclusions": snapshot.representation_exclusions,
             "capacity_exclusions": snapshot.capacity_exclusions,
             "proposition_coverage": prop_digest_items,
+            "exclusion_reasons": snapshot.exclusion_reasons,
+        })
+    elif snapshot.contract_version == ANALYSIS_FINALIZATION_CONTRACT_VERSION:
+        group_digest_items = tuple(
+            {
+                **item.model_dump(mode="python"),
+                "execution_evidence": _evidence_for_digest(item.execution_evidence),
+            }
+            if item.execution_evidence is not None
+            else item
+            for item in snapshot.analysis_group_coverage
+        )
+        body.update({
+            "analysis_group_coverage": group_digest_items,
+            "analysis_field_coverage": snapshot.analysis_field_coverage,
             "exclusion_reasons": snapshot.exclusion_reasons,
         })
     return _digest(body)
@@ -405,9 +421,123 @@ class PropositionFinalizationCoverage(StrictRecord):
         return self
 
 
+AnalysisGroupStatus = Literal[
+    "completed",
+    "insufficient_evidence",
+    "capacity_limited",
+    "preparation_failed",
+    "authorization_denied_or_unavailable",
+    "cancelled",
+    "operational_failure",
+    "pending_persistence",
+    "unknown_remote_outcome",
+    "not_attempted",
+    "missing",
+]
+
+
+AnalysisFieldStatus = Literal[
+    "complete_supported",
+    "partial_supported",
+    "unsupported",
+    "insufficient_evidence",
+    "unverified",
+    "not_extracted",
+]
+
+
+class AnalysisGroupExecutionEvidence(StrictRecord):
+    paper_id: str
+    group_name: str
+    reservation_id: str = Field(pattern=r"^[0-9a-f]{64}$")
+    operation_id: str | None = None
+    stage_id: str
+    authorization_identity: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    stage_binding_identity: str = Field(pattern=r"^[0-9a-f]{64}$")
+    reservation_state_at_finalization: str
+    operation_state_at_finalization: str | None = None
+    stage_state_at_finalization: str | None = None
+    attempts: tuple[ExecutionAttemptEvidence, ...] = ()
+    diagnostic_result_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    explicit_reason: str | None = None
+
+    @model_validator(mode="after")
+    def group_evidence_shape(self):
+        if self.stage_id != self.group_name:
+            raise ValueError("analysis group execution evidence stage must match group name")
+        if (self.operation_id is None) != (self.authorization_identity is None):
+            raise ValueError("group execution evidence operation and authorization identities must be paired")
+        if self.diagnostic_result_id is not None and (
+                self.operation_id is None or
+                self.stage_state_at_finalization != "completed" or
+                not any(item.durable_outcome == "succeeded" for item in self.attempts)):
+            raise ValueError("analysis group diagnostic evidence requires a completed post-attempt failure")
+        return self
+
+
+class AnalysisGroupFinalizationCoverage(StrictRecord):
+    paper_id: str
+    group_name: str
+    planned_status: Literal["ready", "cached", "insufficient_evidence", "capacity_limited", "preparation_failed", "existing"]
+    group_status: AnalysisGroupStatus
+    extraction_status: Literal["extracted", "partial_evidence", "insufficient_evidence"] | None = None
+    result_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    operation_id: str | None = None
+    representation_exclusions: tuple[str, ...] = ()
+    execution_evidence: AnalysisGroupExecutionEvidence | None = None
+    finding_count: int = Field(ge=0)
+    supported_finding_count: int = Field(ge=0)
+    all_findings_verified: bool
+    all_findings_supported: bool
+    reason: str | None = None
+
+    @model_validator(mode="after")
+    def group_coverage_shape(self):
+        if (self.group_status == "completed") != (self.result_id is not None and self.extraction_status is not None):
+            raise ValueError("completed analysis group requires persisted result and extraction status")
+        if self.result_id is not None and self.execution_evidence is not None:
+            raise ValueError("completed analysis group cannot include failure execution evidence")
+        if self.supported_finding_count > self.finding_count:
+            raise ValueError("supported finding count cannot exceed extracted finding count")
+        return self
+
+
+class AnalysisFieldFinalizationCoverage(StrictRecord):
+    paper_id: str
+    group_name: str
+    field_name: str
+    extraction_status: Literal["extracted", "partial_evidence", "insufficient_evidence"] | None = None
+    finding_ids: tuple[str, ...] = ()
+    claim_result_ids: tuple[str | None, ...] = ()
+    scientific_outcomes: tuple[Literal["supported", "unsupported", "insufficient_evidence", "unverified"], ...] = ()
+    execution_states: tuple[Literal["completed", "not_attempted", "capacity_limited", "authorization_denied_or_unavailable",
+        "cancelled", "operational_failure", "unknown_remote_outcome"], ...] = ()
+    supported_count: int = Field(ge=0)
+    unsupported_count: int = Field(ge=0)
+    insufficient_count: int = Field(ge=0)
+    unverified_count: int = Field(ge=0)
+    field_status: AnalysisFieldStatus
+    all_findings_supported: bool
+
+    @model_validator(mode="after")
+    def field_coverage_shape(self):
+        n = len(self.finding_ids)
+        if any(len(seq) != n for seq in (self.claim_result_ids, self.scientific_outcomes, self.execution_states)):
+            raise ValueError("analysis field finding coverage tuples must share exact length")
+        if self.supported_count + self.unsupported_count + self.insufficient_count + self.unverified_count != n:
+            raise ValueError("analysis field outcome counts disagree with finding count")
+        if self.extraction_status is None:
+            if self.field_status != "not_extracted" or n != 0 or self.all_findings_supported:
+                raise ValueError("missing analysis field cannot claim extracted findings or support")
+        elif self.extraction_status == "insufficient_evidence":
+            if self.field_status != "insufficient_evidence" or n != 0 or self.all_findings_supported:
+                raise ValueError("insufficient analysis field cannot claim findings or full support")
+        return self
+
+
 class VerifiedFinalizationSnapshot(StrictRecord):
     contract_version: Literal["verified-finalization-v1", "verified-finalization-v2",
-        "verified-finalization-v3"] = FINALIZATION_CONTRACT_VERSION
+        "verified-finalization-v3", "verified-finalization-analysis-v1"] = FINALIZATION_CONTRACT_VERSION
     semantic_identity: str = Field(pattern=r"^[0-9a-f]{64}$")
     workflow_id: str = Field(pattern=r"^[0-9a-f]{64}$")
     workflow_type: Literal["verified_qa", "verified_analysis", "research_synthesis"]
@@ -427,6 +557,8 @@ class VerifiedFinalizationSnapshot(StrictRecord):
     finding_coverage: tuple[FinalizationCoverage, ...]
     relationship_coverage: tuple[RelationshipCoverage, ...]
     proposition_coverage: tuple[PropositionFinalizationCoverage, ...] = ()
+    analysis_group_coverage: tuple[AnalysisGroupFinalizationCoverage, ...] = ()
+    analysis_field_coverage: tuple[AnalysisFieldFinalizationCoverage, ...] = ()
     exclusion_reasons: tuple[str, ...] = ()
     status: Literal["complete", "partial", "abstained"]
     semantic_status: Literal["supported", "insufficient"]
@@ -442,7 +574,8 @@ class VerifiedFinalizationSnapshot(StrictRecord):
             raise ValueError("finalization abstention must match eligible conclusion presence")
         if self.semantic_status != ("supported" if self.findings or self.relationships else "insufficient"):
             raise ValueError("finalized semantic status disagrees with eligible conclusions")
-        if self.contract_version in {FINALIZATION_CONTRACT_VERSION, QA_FINALIZATION_CONTRACT_VERSION}:
+        if self.contract_version in {FINALIZATION_CONTRACT_VERSION, QA_FINALIZATION_CONTRACT_VERSION,
+                ANALYSIS_FINALIZATION_CONTRACT_VERSION}:
             if any(item.claim_result_id is None and item.execution_evidence is None
                     for item in self.finding_coverage):
                 raise ValueError("missing-claim coverage requires revision-specific execution evidence")
@@ -464,6 +597,11 @@ class VerifiedFinalizationSnapshot(StrictRecord):
                     if item.eligible_for_conclusion and item.relationship_result_id == rel.result_id)
                 if not expected_pids or rel.proposition_ids != expected_pids:
                     raise ValueError("finalized relationship proposition mapping disagrees with coverage")
+        if self.contract_version == ANALYSIS_FINALIZATION_CONTRACT_VERSION:
+            if self.workflow_type != "verified_analysis":
+                raise ValueError("analysis finalization contract is reserved for verified analysis workflows")
+            if self.relationships or self.relationship_coverage or self.proposition_coverage:
+                raise ValueError("verified structured analysis cannot include relationship verification conclusions")
         return self
 
 
@@ -617,6 +755,82 @@ def _authoritative_inventory(persistence: ResearchPersistence, workflow: Verifie
     return parent_ids, candidates, parent_data
 
 
+def _validate_analysis_parents_compatible(persistence: ResearchPersistence, workflow: VerifiedWorkflowContract,
+        parent_rows: tuple[dict, ...], parent_ids: tuple[str, ...], parent_data: dict[str, Any],
+        reservations: tuple[dict, ...]) -> None:
+    if workflow.workflow_type != "verified_analysis":
+        return
+    input_kind = workflow.original_input.get("kind")
+    if input_kind not in {"new_structured_analysis", "existing_structured_analysis"}:
+        return
+    seen_slots: set[tuple[str, str]] = set()
+    config_keys: set[str] = set()
+    snapshots_by_paper: dict[str, tuple[str, ...]] = {}
+    expected_by_slot: dict[tuple[str, str], dict] = {}
+    if input_kind == "existing_structured_analysis":
+        expected_rids = tuple(workflow.original_input.get("result_ids", ()))
+        if not expected_rids or len(set(expected_rids)) != len(expected_rids):
+            raise ValueError("existing verified analysis requires unique original parent result identities")
+        if any(item not in expected_rids for item in parent_ids):
+            raise ValueError("verified analysis parent differs from the workflow original result inventory")
+    else:
+        raw_expected = workflow.original_input.get("expected_groups")
+        if not isinstance(raw_expected, list) or not raw_expected:
+            raise ValueError("new verified analysis requires structured expected group inventory")
+        expected_by_slot = {(item["paper_id"], item["group_name"]): item for item in raw_expected}
+
+    for row, result_id in zip(parent_rows, parent_ids, strict=True):
+        saved = parent_data[result_id]
+        slot = (saved.paper_id, saved.group_name)
+        if slot in seen_slots:
+            raise ValueError("verified analysis workflow has duplicate paper/group parent results")
+        seen_slots.add(slot)
+        result, _prov = persistence.load_result(workflow.workspace_id, result_id)
+        stage, _stage_state = persistence.load_stage(workflow.workspace_id, result.operation_id, saved.group_name)
+        manifest = persistence.load_manifest(workflow.workspace_id, result.manifest_id)
+        req, _payload, _acc = persistence.load_prepared_request(
+            workflow.workspace_id, result.operation_id, saved.group_name, manifest)
+        cfg_digest = _digest({"configuration": stage.configuration_identity,
+            "capability": stage.capability_profile_identity,
+            "accounting": stage.accounting_policy_identity,
+            "settings": req.settings})
+        config_keys.add(cfg_digest)
+        if len(config_keys) > 1:
+            raise ValueError("verified analysis cannot combine groups with incompatible configurations")
+        paper_snapshots = tuple(sorted({b.candidate.snapshot_id for b in manifest.candidate_bindings
+            if b.candidate.paper_id == saved.paper_id}))
+        prior_snaps = snapshots_by_paper.get(saved.paper_id)
+        if prior_snaps is not None and prior_snaps != paper_snapshots:
+            raise ValueError("verified analysis cannot combine groups from different source snapshots for a paper")
+        snapshots_by_paper[saved.paper_id] = paper_snapshots
+
+        if input_kind == "existing_structured_analysis":
+            if row["association_kind"] != "historical_reuse":
+                raise ValueError("existing verified analysis requires historical parent associations")
+        else:
+            expected = expected_by_slot.get(slot)
+            if expected is None or expected.get("planned_status") not in {"ready", "cached"}:
+                raise ValueError("verified analysis parent belongs to an excluded or unexpected group slot")
+            if cfg_digest != expected.get("configuration_identity") or list(paper_snapshots) != expected.get("source_snapshot_ids"):
+                raise ValueError("verified analysis parent configuration or source snapshots differ from original plan")
+            if row["association_kind"] == "historical_reuse":
+                if expected.get("planned_status") == "cached":
+                    if result_id != expected.get("cache_result_id"):
+                        raise ValueError("cached analysis parent differs from the planned cache identity")
+                elif (result.manifest_id, req.request_identity) != (expected.get("manifest_id"), expected.get("request_identity")):
+                    raise ValueError("historically reused analysis parent differs from the planned request")
+            elif row["association_kind"] == "new_execution":
+                if expected.get("planned_status") != "ready":
+                    raise ValueError("newly executed analysis parent attached to a non-ready planned slot")
+                reservation = next((item for item in reservations if item["reservation_id"] == row["reservation_id"]), None)
+                if reservation is None or tuple(json.loads(reservation["paper_ids_json"])) != (saved.paper_id,):
+                    raise ValueError("analysis parent reservation paper scope differs from its group paper")
+                stage_bindings = json.loads(reservation["stage_bindings_json"])
+                if not any(b.get("stage_id") == saved.group_name and b.get("request_identity") == req.request_identity
+                        for b in stage_bindings):
+                    raise ValueError("analysis parent reservation does not bind its exact group stage request")
+
+
 def _authoritative_inventory_with_meta(persistence: ResearchPersistence, workflow: VerifiedWorkflowContract,
         *, qa_workflow=None, analysis_workflow=None,
         parent_result_ids: tuple[str, ...] | None = None,
@@ -658,6 +872,19 @@ def _authoritative_inventory_with_meta(persistence: ResearchPersistence, workflo
                 not workflow.original_input["group_names"] or
                 len(set(workflow.original_input["group_names"])) != len(workflow.original_input["group_names"])):
             raise ValueError("verified analysis original input must bind exact papers and groups")
+        input_kind = workflow.original_input.get("kind")
+        if input_kind == "existing_structured_analysis":
+            expected_rids = workflow.original_input.get("result_ids")
+            if (not isinstance(expected_rids, (tuple, list)) or not expected_rids or
+                    len(set(expected_rids)) != len(expected_rids)):
+                raise ValueError("existing verified analysis must bind unique original result identities")
+            if parent_result_ids is None and set(parent_ids) != set(expected_rids):
+                raise ValueError("verified analysis parents differ from the workflow original result inventory")
+        elif input_kind == "new_structured_analysis":
+            if not isinstance(workflow.original_input.get("plan_identity"), str) or len(workflow.original_input["plan_identity"]) != 64:
+                raise ValueError("new verified analysis requires its exact analysis plan identity")
+        elif input_kind is not None:
+            raise ValueError("unsupported verified analysis workflow input kind")
     candidates: list[VerificationCandidate] = []
     parent_data: dict[str, Any] = {}
     parent_capacity_exclusions: dict[str, tuple[str, ...]] = {}
@@ -724,6 +951,7 @@ def _authoritative_inventory_with_meta(persistence: ResearchPersistence, workflo
                 continue
             candidates.extend(candidates_from_persisted_result(persistence, workflow.workspace_id,
                 result_id, "structured_analysis", analysis_workflow=analysis_workflow))
+    _validate_analysis_parents_compatible(persistence, workflow, parent_rows, parent_ids, parent_data, reservations)
     if len({item.candidate_id for item in candidates}) != len(candidates):
         raise ValueError("authoritative parent results contain duplicate candidate identities")
     if workflow.workflow_type == "verified_analysis":
@@ -1218,6 +1446,505 @@ def _qa_requested_coverage_and_exclusions(
     return "complete_parent_inventory", requested_cov, status, missing_papers, tuple(reasons)
 
 
+def _resolve_analysis_group_execution(
+        persistence: ResearchPersistence,
+        workflow_id: str,
+        workspace_id: str,
+        paper_id: str,
+        group_name: str,
+        planned_status: str,
+        planned_reason: str | None,
+        ) -> tuple[AnalysisGroupStatus, AnalysisGroupExecutionEvidence | None, str | None]:
+    if planned_status in {"insufficient_evidence", "capacity_limited", "preparation_failed"}:
+        return planned_status, None, planned_reason
+    with persistence.database.connection() as connection:
+        reservations = connection.execute(
+            "SELECT * FROM research_workflow_reservations WHERE workspace_id=? AND workflow_id=? "
+            "AND role='grounded_generation' AND association_kind='new_execution' ORDER BY reservation_id",
+            (workspace_id, workflow_id),
+        ).fetchall()
+        matching: list[tuple[Any, dict]] = []
+        for reservation in reservations:
+            if tuple(json.loads(reservation["paper_ids_json"])) != (paper_id,):
+                continue
+            bindings = json.loads(reservation["stage_bindings_json"])
+            if not isinstance(bindings, list):
+                raise PersistenceValidationError("analysis reservation has incompatible stage bindings")
+            for binding in bindings:
+                if binding.get("stage_id") == group_name:
+                    matching.append((reservation, binding))
+        if len(matching) > 1:
+            non_released = [item for item in matching if item[0]["state"] != "released"]
+            if not non_released:
+                matching = [max(matching, key=lambda item: (item[0]["created_at_utc"], item[0]["reservation_id"]))]
+            elif len(non_released) == 1:
+                matching = non_released
+            else:
+                raise PersistenceValidationError("analysis group is ambiguously bound to multiple reservations")
+        if not matching:
+            return "missing", None, planned_reason or "analysis group result is absent from workflow"
+        reservation, binding = matching[0]
+        operation_id = reservation["operation_id"]
+        reservation_id = reservation["reservation_id"]
+        operation_state = None
+        stage_state = None
+        authorization_identity = None
+        diagnostic_result_id = None
+        attempts: list[ExecutionAttemptEvidence] = []
+        reason = None
+        if operation_id is None:
+            if reservation["state"] == "released":
+                group_status: AnalysisGroupStatus = "authorization_denied_or_unavailable"
+                reason = "analysis generation authorization was denied or unavailable"
+            elif reservation["state"] == "reserved":
+                group_status = "not_attempted"
+                reason = "pending analysis generation reservation"
+            else:
+                raise PersistenceValidationError("unattached analysis reservation has an incompatible state")
+        else:
+            op = connection.execute(
+                "SELECT o.authorization_id,a.authorization_json,s.state FROM research_operations o "
+                "JOIN research_authorizations a ON a.workspace_id=o.workspace_id AND a.authorization_id=o.authorization_id "
+                "LEFT JOIN research_operation_state s ON s.workspace_id=o.workspace_id AND s.operation_id=o.operation_id "
+                "WHERE o.workspace_id=? AND o.operation_id=?",
+                (workspace_id, operation_id),
+            ).fetchone()
+            stage = connection.execute(
+                "SELECT state FROM research_stage_state WHERE workspace_id=? AND operation_id=? AND stage_id=?",
+                (workspace_id, operation_id, group_name),
+            ).fetchone()
+            if op is None or stage is None:
+                raise PersistenceValidationError("analysis reservation references a missing operation or stage")
+            authorization = deserialize_binary_record(op["authorization_json"], ResearchAuthorizationContract)
+            if (authorization.workflow_id != workflow_id or authorization.workflow_role != "grounded_generation" or
+                    authorization.workflow_reservation_id != reservation_id or
+                    authorization.paper_ids != (paper_id,) or
+                    authorization.purpose != reservation["purpose"] or
+                    group_name not in {item.stage for item in authorization.stages}):
+                raise PersistenceValidationError("analysis reservation authorization is incompatible")
+            authorization_identity = authorization.authorization_identity
+            operation_state, stage_state = op["state"], stage["state"]
+            attempt_rows = connection.execute(
+                "SELECT wa.attempt_id,wa.request_identity,wa.payload_identity,wa.accounting_identity,wa.estimated_tokens,wa.outcome,ao.outcome AS durable_outcome "
+                "FROM research_workflow_attempts wa JOIN research_attempts ra USING(workspace_id,attempt_id) "
+                "LEFT JOIN research_attempt_outcomes ao USING(workspace_id,attempt_id) "
+                "WHERE wa.workspace_id=? AND wa.workflow_id=? AND wa.reservation_id=? AND wa.stage_id=? ORDER BY ra.attempt_number",
+                (workspace_id, workflow_id, reservation_id, group_name),
+            ).fetchall()
+            attempts = [
+                ExecutionAttemptEvidence(
+                    attempt_id=item["attempt_id"],
+                    request_identity=item["request_identity"],
+                    payload_identity=item["payload_identity"],
+                    accounting_identity=item["accounting_identity"],
+                    estimated_reserved_tokens=item["estimated_tokens"],
+                    outcome=item["outcome"],
+                    durable_outcome=item["durable_outcome"],
+                )
+                for item in attempt_rows
+            ]
+            if stage_state == "outcome_unknown" or (stage_state == "in_flight" and attempts):
+                group_status = "unknown_remote_outcome"
+            elif stage_state == "failed" or (stage_state == "pending" and attempts):
+                group_status = "operational_failure"
+            elif operation_state in {"cancelled", "revoked"}:
+                group_status = "cancelled"
+            elif operation_state == "expired":
+                group_status = "authorization_denied_or_unavailable"
+            elif stage_state == "completed":
+                diag_rows = connection.execute(
+                    "SELECT result_id FROM research_results "
+                    "WHERE workspace_id=? AND operation_id=? AND stage_id=? AND application_validation='invalid' "
+                    "ORDER BY result_id",
+                    (workspace_id, operation_id, group_name),
+                ).fetchall()
+                succeeded_attempts = {item.attempt_id for item in attempts if item.durable_outcome == "succeeded"}
+                for diag_row in diag_rows:
+                    diag_res, diag_prov = persistence.load_result(workspace_id, diag_row["result_id"])
+                    if (diag_res.application_validation == "invalid" and
+                            diag_res.semantic_verification == "unverified" and
+                            diag_prov.kind == "inference_attempt" and
+                            diag_prov.attempt_id in succeeded_attempts):
+                        diagnostic_result_id = diag_row["result_id"]
+                        break
+                group_status = "operational_failure" if diagnostic_result_id is not None else "pending_persistence"
+            elif stage_state in {"pending", "skipped"}:
+                group_status = "not_attempted"
+            else:
+                raise PersistenceValidationError("analysis group stage execution state is incompatible")
+        return group_status, AnalysisGroupExecutionEvidence(
+            paper_id=paper_id,
+            group_name=group_name,
+            reservation_id=reservation_id,
+            operation_id=operation_id,
+            stage_id=group_name,
+            authorization_identity=authorization_identity,
+            stage_binding_identity=_digest(binding),
+            reservation_state_at_finalization=reservation["state"],
+            operation_state_at_finalization=operation_state,
+            stage_state_at_finalization=stage_state,
+            attempts=tuple(attempts),
+            diagnostic_result_id=diagnostic_result_id,
+            explicit_reason=reason,
+        ), reason
+
+
+def _validate_revision_group_execution_evidence(
+        persistence: ResearchPersistence,
+        workflow_id: str,
+        workspace_id: str,
+        paper_id: str,
+        group_name: str,
+        group_status: AnalysisGroupStatus,
+        evidence: AnalysisGroupExecutionEvidence | None,
+        *,
+        planned_status: str,
+        ) -> None:
+    if planned_status in {"insufficient_evidence", "capacity_limited", "preparation_failed"}:
+        if group_status != planned_status or evidence is not None:
+            raise PersistenceValidationError("planned excluded analysis group disagrees with its execution coverage")
+        return
+    if evidence is None:
+        if group_status != "missing":
+            raise PersistenceValidationError("missing analysis group lacks revision execution evidence")
+        return
+    if (evidence.paper_id, evidence.group_name) != (paper_id, group_name):
+        raise PersistenceValidationError("analysis group execution evidence identity mismatch")
+    with persistence.database.connection() as connection:
+        reservation = connection.execute(
+            "SELECT * FROM research_workflow_reservations WHERE workspace_id=? AND workflow_id=? AND reservation_id=?",
+            (workspace_id, workflow_id, evidence.reservation_id),
+        ).fetchone()
+        if (reservation is None or reservation["association_kind"] != "new_execution" or
+                reservation["role"] != "grounded_generation" or
+                tuple(json.loads(reservation["paper_ids_json"])) != (paper_id,)):
+            raise PersistenceValidationError("analysis group execution evidence references an incompatible reservation")
+        if evidence.operation_id is not None:
+            if reservation["operation_id"] != evidence.operation_id:
+                raise PersistenceValidationError("analysis group execution evidence operation mismatch")
+        elif reservation["operation_id"] is not None:
+            if evidence.reservation_state_at_finalization != "reserved" or group_status != "not_attempted":
+                raise PersistenceValidationError("analysis group pre-authorization evidence is incompatible")
+            later_auth_row = connection.execute(
+                "SELECT a.authorization_json FROM research_operations o "
+                "JOIN research_authorizations a USING(workspace_id,authorization_id) "
+                "WHERE o.workspace_id=? AND o.operation_id=?",
+                (workspace_id, reservation["operation_id"]),
+            ).fetchone()
+            if later_auth_row is None:
+                raise PersistenceValidationError("analysis group later operation lacks authorization")
+            later_auth = deserialize_binary_record(later_auth_row["authorization_json"], ResearchAuthorizationContract)
+            if (later_auth.workflow_id != workflow_id or later_auth.workflow_role != "grounded_generation" or
+                    later_auth.workflow_reservation_id != evidence.reservation_id or
+                    later_auth.paper_ids != (paper_id,) or
+                    later_auth.purpose != reservation["purpose"] or
+                    group_name not in {item.stage for item in later_auth.stages}):
+                raise PersistenceValidationError("analysis group later authorization binding is incompatible")
+        bindings = json.loads(reservation["stage_bindings_json"])
+        binding = next((item for item in bindings if item.get("stage_id") == group_name), None)
+        if binding is None or _digest(binding) != evidence.stage_binding_identity:
+            raise PersistenceValidationError("analysis group execution evidence differs from exact stage binding")
+        if evidence.operation_id is not None:
+            auth_row = connection.execute(
+                "SELECT a.authorization_json FROM research_operations o "
+                "JOIN research_authorizations a USING(workspace_id,authorization_id) "
+                "WHERE o.workspace_id=? AND o.operation_id=?",
+                (workspace_id, evidence.operation_id),
+            ).fetchone()
+            if auth_row is None:
+                raise PersistenceValidationError("analysis group execution evidence references missing authorization")
+            authorization = deserialize_binary_record(auth_row["authorization_json"], ResearchAuthorizationContract)
+            if (authorization.workflow_id != workflow_id or authorization.workflow_role != "grounded_generation" or
+                    authorization.workflow_reservation_id != evidence.reservation_id or
+                    authorization.paper_ids != (paper_id,) or
+                    authorization.authorization_identity != evidence.authorization_identity or
+                    authorization.purpose != reservation["purpose"] or
+                    group_name not in {item.stage for item in authorization.stages}):
+                raise PersistenceValidationError("analysis group authorization binding is incompatible")
+        elif evidence.authorization_identity is not None:
+            raise PersistenceValidationError("unattached analysis group evidence invents authorization")
+        for attempt in evidence.attempts:
+            durable = connection.execute(
+                "SELECT ra.operation_id,ra.stage_id,ra.request_identity,ra.payload_identity,ra.accounting_identity,"
+                "ra.estimated_reserved_tokens,wa.reservation_id,wa.workflow_id,ao.outcome AS durable_outcome "
+                "FROM research_attempts ra JOIN research_workflow_attempts wa USING(workspace_id,attempt_id) "
+                "LEFT JOIN research_attempt_outcomes ao USING(workspace_id,attempt_id) "
+                "WHERE ra.workspace_id=? AND ra.attempt_id=?",
+                (workspace_id, attempt.attempt_id),
+            ).fetchone()
+            if (durable is None or (durable["operation_id"], durable["stage_id"], durable["request_identity"],
+                    durable["payload_identity"], durable["accounting_identity"], durable["estimated_reserved_tokens"],
+                    durable["reservation_id"], durable["workflow_id"]) != (evidence.operation_id, group_name,
+                    attempt.request_identity, attempt.payload_identity, attempt.accounting_identity,
+                    attempt.estimated_reserved_tokens, evidence.reservation_id, workflow_id)):
+                raise PersistenceValidationError("analysis group attempt identity is substituted")
+            if (attempt.durable_outcome is None and attempt.outcome != "in_flight" or
+                    attempt.durable_outcome is not None and attempt.outcome != attempt.durable_outcome):
+                raise PersistenceValidationError("analysis group attempt outcome is internally inconsistent")
+            if attempt.durable_outcome is not None and durable["durable_outcome"] != attempt.durable_outcome:
+                raise PersistenceValidationError("analysis group durable attempt outcome is missing or changed")
+        if evidence.diagnostic_result_id is not None:
+            diag_res, diag_prov = persistence.load_result(workspace_id, evidence.diagnostic_result_id)
+            succeeded_attempts = {item.attempt_id for item in evidence.attempts if item.durable_outcome == "succeeded"}
+            if (group_status != "operational_failure" or evidence.stage_state_at_finalization != "completed" or
+                    diag_res.workspace_id != workspace_id or diag_res.operation_id != evidence.operation_id or
+                    diag_res.stage_id != group_name or diag_res.application_validation != "invalid" or
+                    diag_res.semantic_verification != "unverified" or diag_prov.kind != "inference_attempt" or
+                    diag_prov.attempt_id not in succeeded_attempts):
+                raise PersistenceValidationError("analysis group diagnostic binding is invalid")
+        if group_status == "unknown_remote_outcome" and not (
+                any(item.durable_outcome == "outcome_unknown" for item in evidence.attempts) or
+                (evidence.stage_state_at_finalization == "in_flight" and any(
+                    item.outcome == "in_flight" and item.durable_outcome is None for item in evidence.attempts))):
+            raise PersistenceValidationError("historical analysis unknown outcome lacks durable attempt evidence")
+        if group_status == "operational_failure" and not (
+                any(item.durable_outcome in {"provider_rejected", "response_unusable"} or
+                    item.outcome in {"provider_rejected", "response_unusable", "rate_limited"}
+                    for item in evidence.attempts) or
+                (evidence.diagnostic_result_id is not None and evidence.stage_state_at_finalization == "completed")):
+            raise PersistenceValidationError("historical analysis operational failure lacks failed-attempt or diagnostic evidence")
+        if group_status == "pending_persistence" and not (
+                evidence.diagnostic_result_id is None and evidence.stage_state_at_finalization == "completed" and
+                any(item.durable_outcome == "succeeded" for item in evidence.attempts)):
+            raise PersistenceValidationError("historical analysis pending persistence lacks completed attempt evidence")
+        if group_status == "cancelled" and evidence.operation_state_at_finalization not in {"cancelled", "revoked"}:
+            raise PersistenceValidationError("historical analysis cancellation lacks operation evidence")
+        if group_status == "authorization_denied_or_unavailable" and not (
+                (evidence.reservation_state_at_finalization == "released" and evidence.operation_id is None) or
+                evidence.operation_state_at_finalization == "expired"):
+            raise PersistenceValidationError("historical analysis authorization denial lacks reservation evidence")
+        if group_status == "not_attempted":
+            valid_unattached = evidence.operation_id is None and evidence.reservation_state_at_finalization == "reserved"
+            valid_stage = evidence.operation_id is not None and evidence.stage_state_at_finalization in {"pending", "skipped"} and not evidence.attempts
+            if not (valid_unattached or valid_stage):
+                raise PersistenceValidationError("historical analysis undispatched state contradicts stage evidence")
+
+
+def _build_analysis_finalization_coverage(
+        persistence: ResearchPersistence,
+        workflow: VerifiedWorkflowContract,
+        *,
+        parent_ids: tuple[str, ...],
+        parent_data: dict[str, Any],
+        candidates: tuple[VerificationCandidate, ...],
+        claim_coverage: tuple[FinalizationCoverage, ...],
+        findings: tuple[FinalizedFinding, ...],
+        existing_group_evidence: dict[tuple[str, str], tuple[AnalysisGroupStatus, AnalysisGroupExecutionEvidence | None, str | None]] | None = None,
+        ) -> tuple[
+            tuple[AnalysisGroupFinalizationCoverage, ...],
+            tuple[AnalysisFieldFinalizationCoverage, ...],
+            Literal["available_candidates_only", "complete_parent_inventory"],
+            Literal["not_assessed", "complete", "partial", "abstained", "unverified"],
+            Literal["complete", "partial", "abstained"],
+            tuple[str, ...],
+            tuple[str, ...],
+        ]:
+    from scholarlens.core.analysis import EXTRACTION_GROUPS
+
+    input_kind = workflow.original_input.get("kind")
+    group_names = tuple(workflow.original_input.get("group_names", ()))
+    expected_by_slot: dict[tuple[str, str], dict] = {}
+    if input_kind == "new_structured_analysis":
+        expected_by_slot = {
+            (item["paper_id"], item["group_name"]): item
+            for item in workflow.original_input.get("expected_groups", ())
+        }
+    group_defs = {item.name: item for item in EXTRACTION_GROUPS}
+    parent_by_slot = {(parent_data[pid].paper_id, parent_data[pid].group_name): parent_data[pid] for pid in parent_ids}
+    cov_by_loc = {
+        (item.candidate.parent_result_id, item.candidate.finding_location): item
+        for item in claim_coverage
+    }
+
+    group_coverages: list[AnalysisGroupFinalizationCoverage] = []
+    field_coverages: list[AnalysisFieldFinalizationCoverage] = []
+    for paper_id in workflow.paper_ids:
+        for group_name in group_names:
+            group_def = group_defs.get(group_name)
+            if group_def is None:
+                raise ValueError(f"unknown structured analysis extraction group: {group_name}")
+            slot_meta = expected_by_slot.get((paper_id, group_name), {})
+            planned_status = slot_meta.get("planned_status", "existing") if input_kind == "new_structured_analysis" else "existing"
+            planned_reason = slot_meta.get("reason")
+            saved = parent_by_slot.get((paper_id, group_name))
+            if saved is None:
+                if existing_group_evidence is not None and (paper_id, group_name) in existing_group_evidence:
+                    grp_status, grp_evidence, grp_reason = existing_group_evidence[(paper_id, group_name)]
+                else:
+                    grp_status, grp_evidence, grp_reason = _resolve_analysis_group_execution(
+                        persistence,
+                        workflow.workflow_id,
+                        workflow.workspace_id,
+                        paper_id,
+                        group_name,
+                        planned_status,
+                        planned_reason,
+                    )
+                group_coverages.append(AnalysisGroupFinalizationCoverage(
+                    paper_id=paper_id,
+                    group_name=group_name,
+                    planned_status=planned_status,
+                    group_status=grp_status,
+                    extraction_status=None,
+                    result_id=None,
+                    operation_id=None if grp_evidence is None else grp_evidence.operation_id,
+                    representation_exclusions=(),
+                    execution_evidence=grp_evidence,
+                    finding_count=0,
+                    supported_finding_count=0,
+                    all_findings_verified=False,
+                    all_findings_supported=False,
+                    reason=grp_reason,
+                ))
+                for field_def in group_def.fields:
+                    field_coverages.append(AnalysisFieldFinalizationCoverage(
+                        paper_id=paper_id,
+                        group_name=group_name,
+                        field_name=field_def.name,
+                        extraction_status=None,
+                        supported_count=0,
+                        unsupported_count=0,
+                        insufficient_count=0,
+                        unverified_count=0,
+                        field_status="not_extracted",
+                        all_findings_supported=False,
+                    ))
+                continue
+
+            grp_findings = 0
+            grp_supported = 0
+            grp_verified = 0
+            for field_def in group_def.fields:
+                field_res = saved.result.fields[field_def.name]
+                fcovs = [
+                    cov_by_loc[(saved.result_id, f"fields.{field_def.name}.findings[{idx}]")]
+                    for idx in range(len(field_res.findings))
+                ]
+                grp_findings += len(fcovs)
+                f_ids = tuple(item.candidate.candidate_id for item in fcovs)
+                c_rids = tuple(item.claim_result_id for item in fcovs)
+                outcomes = tuple(item.scientific_outcome for item in fcovs)
+                exec_states = tuple(item.execution_state for item in fcovs)
+                sup = sum(1 for item in fcovs if item.eligible_for_conclusion and item.scientific_outcome == "supported")
+                unsup = sum(1 for item in fcovs if item.scientific_outcome == "unsupported")
+                insuf = sum(1 for item in fcovs if item.scientific_outcome == "insufficient_evidence")
+                unv = sum(1 for item in fcovs if item.scientific_outcome == "unverified")
+                grp_supported += sup
+                grp_verified += sum(1 for item in fcovs if item.claim_result_id is not None)
+                if field_res.status == "insufficient_evidence":
+                    f_status: AnalysisFieldStatus = "insufficient_evidence"
+                    f_all_sup = False
+                elif sup == len(fcovs) and field_res.status == "extracted":
+                    f_status = "complete_supported"
+                    f_all_sup = True
+                elif sup > 0:
+                    f_status = "partial_supported"
+                    f_all_sup = False
+                elif unsup > 0:
+                    f_status = "unsupported"
+                    f_all_sup = False
+                elif insuf == len(fcovs):
+                    f_status = "insufficient_evidence"
+                    f_all_sup = False
+                else:
+                    f_status = "unverified"
+                    f_all_sup = False
+                field_coverages.append(AnalysisFieldFinalizationCoverage(
+                    paper_id=paper_id,
+                    group_name=group_name,
+                    field_name=field_def.name,
+                    extraction_status=field_res.status,
+                    finding_ids=f_ids,
+                    claim_result_ids=c_rids,
+                    scientific_outcomes=outcomes,
+                    execution_states=exec_states,
+                    supported_count=sup,
+                    unsupported_count=unsup,
+                    insufficient_count=insuf,
+                    unverified_count=unv,
+                    field_status=f_status,
+                    all_findings_supported=f_all_sup,
+                ))
+            group_coverages.append(AnalysisGroupFinalizationCoverage(
+                paper_id=paper_id,
+                group_name=group_name,
+                planned_status=planned_status,
+                group_status="completed",
+                extraction_status=saved.status,
+                result_id=saved.result_id,
+                operation_id=saved.operation_id,
+                representation_exclusions=saved.representation_exclusions,
+                execution_evidence=None,
+                finding_count=grp_findings,
+                supported_finding_count=grp_supported,
+                all_findings_verified=(grp_verified == grp_findings),
+                all_findings_supported=(grp_findings > 0 and grp_supported == grp_findings and saved.status == "extracted"),
+                reason=None,
+            ))
+
+    missing_papers = tuple(
+        paper_id
+        for paper_id in workflow.paper_ids
+        if not any(g.paper_id == paper_id and g.group_status == "completed" for g in group_coverages)
+    )
+    all_groups_done = all(g.group_status == "completed" for g in group_coverages)
+    no_rep_exclusions = not any(g.representation_exclusions for g in group_coverages)
+    if not candidates:
+        if all_groups_done and no_rep_exclusions:
+            requested_cov: Literal["not_assessed", "complete", "partial", "abstained", "unverified"] = "abstained"
+        elif any(g.group_status == "completed" or g.group_status in {"insufficient_evidence", "capacity_limited"}
+                 for g in group_coverages):
+            requested_cov = "partial"
+        else:
+            requested_cov = "unverified"
+    else:
+        all_claims_done = all(item.claim_result_id is not None for item in claim_coverage)
+        if all_groups_done and no_rep_exclusions and all_claims_done:
+            requested_cov = "complete"
+        elif (any(item.claim_result_id is not None for item in claim_coverage) or
+              any(g.group_status == "completed" for g in group_coverages)):
+            requested_cov = "partial"
+        else:
+            requested_cov = "unverified"
+
+    if not findings:
+        status: Literal["complete", "partial", "abstained"] = "abstained"
+    elif (requested_cov == "complete" and
+          all(f.field_status == "complete_supported" for f in field_coverages)):
+        status = "complete"
+    else:
+        status = "partial"
+
+    reasons: list[str] = []
+    incomplete_count = sum(1 for g in group_coverages if g.group_status != "completed")
+    if incomplete_count:
+        reasons.append(f"incomplete_groups:{incomplete_count}")
+    if missing_papers:
+        reasons.append(f"missing_paper_coverage:{','.join(missing_papers)}")
+    rep_excl_count = sum(len(g.representation_exclusions) for g in group_coverages)
+    if rep_excl_count:
+        reasons.append(f"representation_exclusions:{rep_excl_count}")
+    partial_fields = sum(1 for f in field_coverages if f.extraction_status == "partial_evidence")
+    if partial_fields:
+        reasons.append(f"partial_evidence_fields:{partial_fields}")
+    insuf_fields = sum(1 for f in field_coverages if f.extraction_status == "insufficient_evidence")
+    if insuf_fields:
+        reasons.append(f"insufficient_evidence_fields:{insuf_fields}")
+    if any(not item.eligible_for_conclusion for item in claim_coverage):
+        reasons.append("ineligible_or_unverified_findings")
+    if status == "abstained" and (candidates or any(g.group_status == "completed" for g in group_coverages)):
+        reasons.append("no_eligible_verified_conclusions")
+    return (
+        tuple(group_coverages),
+        tuple(field_coverages),
+        "complete_parent_inventory",
+        requested_cov,
+        status,
+        missing_papers,
+        tuple(reasons),
+    )
+
+
 def build_verified_finalization(persistence: ResearchPersistence, workflow: VerifiedWorkflowContract,
         *, qa_workflow=None, analysis_workflow=None) -> VerifiedFinalizationSnapshot:
     """Reopen the full ledger inventory and deterministically assemble eligible supported results."""
@@ -1424,6 +2151,42 @@ def build_verified_finalization(persistence: ResearchPersistence, workflow: Veri
             status=status,
             semantic_status="supported" if findings or final_rels_tuple else "insufficient",
         )
+    elif workflow.workflow_type == "verified_analysis" and workflow.original_input.get("kind") in {
+            "new_structured_analysis", "existing_structured_analysis"}:
+        if registered_relationships or relationship_coverage or final_relationships:
+            raise ValueError("verified structured analysis cannot contain relationship assessments")
+        group_cov, field_cov, ver_scope, req_cov, status, missing_papers, excl_reasons = _build_analysis_finalization_coverage(
+            persistence,
+            workflow,
+            parent_ids=parent_ids,
+            parent_data=parent_data,
+            candidates=candidates,
+            claim_coverage=tuple(claim_coverage),
+            findings=tuple(findings),
+            existing_group_evidence=None,
+        )
+        provisional = VerifiedFinalizationSnapshot(
+            contract_version=ANALYSIS_FINALIZATION_CONTRACT_VERSION,
+            semantic_identity="0" * 64,
+            workflow_id=workflow.workflow_id,
+            workflow_type=workflow.workflow_type,
+            workspace_id=workflow.workspace_id,
+            paper_ids=workflow.paper_ids,
+            verification_scope=ver_scope,
+            requested_operation_coverage=req_cov,
+            missing_paper_ids=missing_papers,
+            parent_result_ids=parent_ids,
+            candidates=candidates,
+            findings=tuple(findings),
+            relationships=(),
+            finding_coverage=tuple(claim_coverage),
+            relationship_coverage=(),
+            analysis_group_coverage=group_cov,
+            analysis_field_coverage=field_cov,
+            exclusion_reasons=excl_reasons,
+            status=status,
+            semantic_status="supported" if findings else "insufficient",
+        )
     else:
         status = "abstained" if not findings and not final_relationships else (
             "complete" if all(item.eligible_for_conclusion for item in claim_coverage) and
@@ -1610,6 +2373,7 @@ def open_finalized_workflow_result(persistence: ResearchPersistence, workspace_i
         FINALIZATION_CONTRACT_VERSION,
         LEGACY_FINALIZATION_CONTRACT_VERSION,
         QA_FINALIZATION_CONTRACT_VERSION,
+        ANALYSIS_FINALIZATION_CONTRACT_VERSION,
     }
     if (result.workspace_id != workspace_id or result.result_id != result_id or
             result.transport_outcome != "not_dispatched" or result.application_validation != "valid" or
@@ -1629,6 +2393,8 @@ def open_finalized_workflow_result(persistence: ResearchPersistence, workspace_i
         raise PersistenceValidationError("finalization revision is incompatible with its immutable workflow contract")
     if snapshot.contract_version == QA_FINALIZATION_CONTRACT_VERSION and workflow.workflow_type != "verified_qa":
         raise PersistenceValidationError("v3 finalization revision is reserved for verified Q&A workflows")
+    if snapshot.contract_version == ANALYSIS_FINALIZATION_CONTRACT_VERSION and workflow.workflow_type != "verified_analysis":
+        raise PersistenceValidationError("analysis finalization revision is reserved for verified analysis workflows")
     parent_ids, authoritative_candidates, parent_data, parent_capacity = _authoritative_inventory_with_meta(
         persistence, workflow, qa_workflow=qa_workflow, analysis_workflow=analysis_workflow,
         parent_result_ids=snapshot.parent_result_ids, validate_current_execution_outcomes=False)
@@ -1649,7 +2415,8 @@ def open_finalized_workflow_result(persistence: ResearchPersistence, workspace_i
             if (coverage.eligible_for_conclusion or coverage.scientific_outcome != "unverified" or
                     coverage.execution_state == "completed"):
                 raise PersistenceValidationError("missing claim verification is misrepresented in historical coverage")
-            if snapshot.contract_version in {FINALIZATION_CONTRACT_VERSION, QA_FINALIZATION_CONTRACT_VERSION}:
+            if snapshot.contract_version in {FINALIZATION_CONTRACT_VERSION, QA_FINALIZATION_CONTRACT_VERSION,
+                    ANALYSIS_FINALIZATION_CONTRACT_VERSION}:
                 _validate_revision_execution_evidence(persistence, workflow.workflow_id, workspace_id,
                     candidate, coverage.execution_state, coverage.execution_evidence, "claim_verification")
             continue
@@ -1814,6 +2581,46 @@ def open_finalized_workflow_result(persistence: ResearchPersistence, workspace_i
                 snapshot.status != expected_status or
                 snapshot.semantic_status != ("supported" if eligible_any else "insufficient")):
             raise PersistenceValidationError("historical v3 finalization outcome does not match full coverage")
+    elif snapshot.contract_version == ANALYSIS_FINALIZATION_CONTRACT_VERSION:
+        if expected_relationships or snapshot.relationships or snapshot.relationship_coverage:
+            raise PersistenceValidationError("historical analysis finalization cannot include relationships")
+        existing_group_evidence: dict[tuple[str, str], tuple[AnalysisGroupStatus, AnalysisGroupExecutionEvidence | None, str | None]] = {}
+        for item in snapshot.analysis_group_coverage:
+            if item.result_id is None:
+                _validate_revision_group_execution_evidence(
+                    persistence,
+                    workflow.workflow_id,
+                    workspace_id,
+                    item.paper_id,
+                    item.group_name,
+                    item.group_status,
+                    item.execution_evidence,
+                    planned_status=item.planned_status,
+                )
+                existing_group_evidence[(item.paper_id, item.group_name)] = (
+                    item.group_status,
+                    item.execution_evidence,
+                    item.reason,
+                )
+        expected_groups, expected_fields, ver_scope, req_cov, expected_status, expected_missing, expected_reasons = _build_analysis_finalization_coverage(
+            persistence,
+            workflow,
+            parent_ids=parent_ids,
+            parent_data=parent_data,
+            candidates=authoritative_candidates,
+            claim_coverage=snapshot.finding_coverage,
+            findings=tuple(expected_findings),
+            existing_group_evidence=existing_group_evidence,
+        )
+        if (snapshot.analysis_group_coverage != expected_groups or
+                snapshot.analysis_field_coverage != expected_fields or
+                snapshot.verification_scope != ver_scope or
+                snapshot.requested_operation_coverage != req_cov or
+                snapshot.missing_paper_ids != expected_missing or
+                snapshot.exclusion_reasons != expected_reasons or
+                snapshot.status != expected_status or
+                snapshot.semantic_status != ("supported" if expected_findings else "insufficient")):
+            raise PersistenceValidationError("historical analysis finalization differs from authoritative coverage")
     else:
         if tuple(expected_relationships) != snapshot.relationships:
             raise PersistenceValidationError("historical relationship conclusions differ from authoritative assessments")
@@ -1839,8 +2646,10 @@ def open_finalized_workflow_result(persistence: ResearchPersistence, workspace_i
 
 __all__ = ["VerifiedWorkflowContract", "WorkflowParentRef", "WorkflowStageBinding", "WorkflowOperationBinding",
     "WorkflowBudgetSnapshot", "WorkflowExecutionState", "FinalizationCoverage", "PropositionFinalizationCoverage",
+    "AnalysisGroupExecutionEvidence", "AnalysisGroupFinalizationCoverage", "AnalysisFieldFinalizationCoverage",
     "VerifiedFinalizationSnapshot", "FinalizedFinding", "FinalizedRelationship", "RelationshipCoverage",
-    "QA_FINALIZATION_CONTRACT_VERSION", "create_verified_workflow", "reserve_workflow_operation",
+    "QA_FINALIZATION_CONTRACT_VERSION", "ANALYSIS_FINALIZATION_CONTRACT_VERSION",
+    "create_verified_workflow", "reserve_workflow_operation",
     "reuse_historical_result", "register_relationship_proposition", "record_candidate_execution_outcome",
     "load_verified_workflow", "build_verified_finalization", "persist_verified_finalization",
     "open_finalized_workflow_result"]
