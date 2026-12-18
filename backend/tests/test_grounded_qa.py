@@ -57,7 +57,7 @@ class _Search:
 
 def _qa_system(tmp_path, *, task_kind="single_paper", multimodal=False, paper_count=1,
                response="findings", deny=False, empty=False, omit_papers=(), limits=None,
-               reservation_limit=100_000):
+               reservation_limit=100_000, response_version="grounded-qa-v1"):
     repo, retrieval, client, consent, _scheduler, _workflow, _old_plan, _old_calls = _setup(
         tmp_path, two_papers=paper_count == 2, multimodal=multimodal)
     original_bindings = retrieval.query_results[0].result.index_bindings
@@ -106,13 +106,24 @@ def _qa_system(tmp_path, *, task_kind="single_paper", multimodal=False, paper_co
             selected_papers = plan.paper_ids[:1] if response in {"partial", "general_subset"} else plan.paper_ids
             for index, paper_id in enumerate(selected_papers, 1):
                 evidence_id = next(key for key, owner in source_papers.items() if owner == paper_id)
-                findings.append({"paper_ref": f"P{index}",
+                item = {"paper_ref": f"P{index}",
                     "text": "Accuracy was 91.2% under five-fold validation.",
                     "evidence_aliases": [aliases[evidence_id]],
                     "scientific_conditions": ["five-fold validation"],
-                    "relevant_limitations": ["single synthetic cohort"]})
+                    "relevant_limitations": ["single synthetic cohort"]}
+                if response_version == "grounded-qa-v2":
+                    item["finding_ref"] = f"finding-{index}"
+                findings.append(item)
             body = {"completeness": "partial" if response == "partial" else "complete",
                 "findings": findings}
+            if response_version == "grounded-qa-v2":
+                rel = {"relationship_ref": "rel-1", "kind": "agreement",
+                    "text": "Both papers report results under their stated conditions.",
+                    "scientific_scope": "Reported validation results", "material_dimensions": ["task", "metric"],
+                    "target_dimensions": [], "premise_refs": ["finding-1", "finding-2"]}
+                body["relationships"] = ([rel, dict(rel, relationship_ref="rel-2", kind="contextual_difference",
+                    text="The stated contexts differ.", target_dimensions=["dataset"])]
+                    if response == "multiple_relationships" else [rel] if response == "relationship" else [])
         payload = json.loads(http_request.content)
         return httpx.Response(200, json={"model": payload["model"], "choices": [{"index": 0,
             "finish_reason": "stop", "message": {"role": "assistant", "content": json.dumps(body)}}],
@@ -147,7 +158,8 @@ def _qa_system(tmp_path, *, task_kind="single_paper", multimodal=False, paper_co
         configuration_identity=groq_configuration_identity(qa_client.config),
         requirements=AssemblyRequirements(),
         limits=limits or CapacityLimits(max_evidence_objects=10, max_representations=20,
-            max_content_bytes=1_000_000), reservation_limit=reservation_limit, authorization_expires_at=1000.0)
+            max_content_bytes=1_000_000), reservation_limit=reservation_limit,
+        response_version=response_version, authorization_expires_at=1000.0)
     context["plan"] = plan
     return repo, search, consent, scheduler, workflow, plan, response_calls
 
@@ -157,6 +169,8 @@ def test_grounded_qa_task_modes_keep_explicit_paper_scope_and_persist_findings(t
     repo, search, consent, scheduler, workflow, plan, calls = _qa_system(tmp_path,
         task_kind=task_kind, paper_count=paper_count)
     assert plan.preparation_status == "prepared"
+    from scholarlens.core.grounded_qa import _request_prompt
+    assert "Any cross-paper relationship is unverified." in _request_prompt(plan.request)
     assert len(search.calls) == (2 if task_kind == "cross_paper" else 1) and all(
         len(scope) == (2 if task_kind == "general_qa" else 1)
         for _query, scope in search.calls)
@@ -173,6 +187,112 @@ def test_grounded_qa_task_modes_keep_explicit_paper_scope_and_persist_findings(t
     saved = workflow.open_saved_answer("w", result.result_id)
     assert saved.answer == result.answer and saved.execution_source == "saved_history"
     assert len(scheduler._persistence.result_ids_for_stage("w", result.operation_id, "grounded_qa")) == 1
+
+
+@pytest.mark.parametrize("paper_count,response", [(1, "findings"), (2, "findings"), (2, "relationship"),
+    (2, "multiple_relationships")])
+def test_grounded_qa_v2_generation_persistence_and_reopening(tmp_path, paper_count, response):
+    repo, _search, _consent, _scheduler, workflow, plan, calls = _qa_system(tmp_path,
+        task_kind="single_paper" if paper_count == 1 else "cross_paper", paper_count=paper_count,
+        response=response, response_version="grounded-qa-v2")
+    assert plan.preparation_status == "prepared"
+    assert '"finding_ref"' in plan.request.response_schema_json
+    from scholarlens.core.grounded_qa import _request_prompt
+    prompt = _request_prompt(plan.request)
+    assert "Do not claim that a relationship is verified" in prompt
+    assert "Any cross-paper relationship is unverified" not in prompt
+    result = asyncio.run(workflow.execute(plan))
+    assert result.status == "answered" and len(calls) == 1, (result, len(calls))
+    assert result.answer.contract_version == "grounded-qa-v2"
+    assert len({item.finding_id for item in result.answer.findings}) == paper_count
+    assert all(item.citations and item.finding_id for item in result.answer.findings)
+    if response == "relationship":
+        relation = result.answer.relationships[0]
+        assert relation.premise_finding_ids == tuple(item.finding_id for item in result.answer.findings)
+    if response == "multiple_relationships":
+        assert len(result.answer.relationships) == 2
+        assert all(item.premise_finding_ids == tuple(f.finding_id for f in result.answer.findings)
+            for item in result.answer.relationships)
+    reopened = workflow.open_saved_answer("w", result.result_id)
+    assert reopened.answer == result.answer and reopened.execution_source == "saved_history"
+    from scholarlens.core.claim_verification import candidates_from_persisted_result
+    candidates = candidates_from_persisted_result(workflow.persistence, "w", result.result_id, "grounded_qa")
+    assert len(candidates) == paper_count
+    assert tuple(item.finding_location for item in candidates) == tuple(
+        f"findings_by_id.{item.finding_id}" for item in result.answer.findings)
+
+
+@pytest.mark.parametrize("change", ["duplicate_finding", "duplicate_relationship", "dangling",
+    "duplicate_premise", "same_paper", "out_of_scope_paper", "unsupported_kind"])
+def test_grounded_qa_v2_contract_rejects_invalid_relationship_graph(tmp_path, change):
+    from scholarlens.core.grounded_qa import GroundedAnswerResponseV2
+    first = {"finding_ref": "f1", "paper_ref": "P1", "text": "A", "evidence_aliases": ["E1"],
+        "scientific_conditions": [], "relevant_limitations": []}
+    second = {"finding_ref": "f2", "paper_ref": "P2", "text": "B", "evidence_aliases": ["E2"],
+        "scientific_conditions": [], "relevant_limitations": []}
+    rel = {"relationship_ref": "r1", "kind": "agreement", "text": "A and B agree", "scientific_scope": "scope",
+        "material_dimensions": ["task"], "target_dimensions": [], "premise_refs": ["f1", "f2"]}
+    body = {"completeness": "complete", "findings": [first, second], "relationships": [rel]}
+    if change == "duplicate_finding":
+        body["findings"] = [first, first]
+    elif change == "duplicate_relationship":
+        body["relationships"] = [rel, dict(rel)]
+    elif change == "dangling":
+        rel["premise_refs"] = ["f1", "missing"]
+    elif change == "duplicate_premise":
+        rel["premise_refs"] = ["f1", "f1"]
+    elif change == "same_paper":
+        second["paper_ref"] = "P1"
+    elif change == "out_of_scope_paper":
+        first["paper_ref"] = "P3"
+    elif change == "unsupported_kind":
+        rel["kind"] = "causes"
+    with pytest.raises(Exception):
+        GroundedAnswerResponseV2.model_validate(body)
+
+
+def test_grounded_qa_v2_references_and_relationship_text_must_not_be_whitespace():
+    from scholarlens.core.grounded_qa import GroundedAnswerFindingV2Response, GroundedAnswerRelationshipV2Response
+    with pytest.raises(Exception):
+        GroundedAnswerFindingV2Response(finding_ref="  ", paper_ref="P1", text="x",
+            evidence_aliases=("E1",), scientific_conditions=(), relevant_limitations=())
+    for field in ("relationship_ref", "text", "scientific_scope"):
+        values = {"relationship_ref": "r1", "kind": "agreement", "text": "claim",
+            "scientific_scope": "scope", "material_dimensions": ("task",),
+            "target_dimensions": (), "premise_refs": ("f1", "f2")}
+        values[field] = "  "
+        with pytest.raises(Exception):
+            GroundedAnswerRelationshipV2Response(**values)
+
+
+def test_grounded_qa_v2_rejects_fabricated_evidence_alias(tmp_path):
+    from scholarlens.core.grounded_qa import validate_grounded_answer_v2
+    _repo, _search, _consent, _scheduler, _workflow, plan, _calls = _qa_system(tmp_path,
+        response_version="grounded-qa-v2")
+    response = {"completeness": "complete", "findings": [{"finding_ref": "f1", "paper_ref": "P1",
+        "text": "Finding", "evidence_aliases": ["FAKE"], "scientific_conditions": [],
+        "relevant_limitations": []}], "relationships": []}
+    with pytest.raises(ValueError):
+        validate_grounded_answer_v2(json.dumps(response), plan.manifest, plan.request,
+            plan.question, plan.task_kind, plan.representation_exclusions, durable_namespace="test-operation")
+
+
+def test_grounded_qa_v2_reopening_rejects_substituted_premise_mapping(tmp_path, monkeypatch):
+    _repo, _search, _consent, _scheduler, workflow, plan, _calls = _qa_system(tmp_path,
+        task_kind="cross_paper", paper_count=2, response="relationship", response_version="grounded-qa-v2")
+    result = asyncio.run(workflow.execute(plan))
+    assert result.result_id
+    original_loader = workflow.persistence.load_attempt_response
+
+    def substitute(workspace_id, attempt_id):
+        saved = original_loader(workspace_id, attempt_id)
+        body = json.loads(saved.content)
+        body["relationships"][0]["premise_refs"] = ["finding-1", "finding-1"]
+        return saved.model_copy(update={"content": json.dumps(body)})
+
+    monkeypatch.setattr(workflow.persistence, "load_attempt_response", substitute)
+    with pytest.raises(ValueError):
+        workflow.open_saved_answer("w", result.result_id)
 
 
 def test_multimodal_manifest_retains_original_table_figure_and_caption_context(tmp_path):

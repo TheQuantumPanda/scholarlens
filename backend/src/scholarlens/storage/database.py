@@ -11,7 +11,7 @@ from typing import Iterator
 from scholarlens.storage.vector_codec import VECTOR_FORMAT_FLOAT32_LE, encode_vector_f32le
 
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 
 class UnsupportedSchemaVersion(RuntimeError):
@@ -64,7 +64,7 @@ class SQLiteDatabase:
             tables = connection.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
             ).fetchall()
-            if version not in (0, 1, 2, 3, 4, 5, 6, 7, SCHEMA_VERSION):
+            if version not in (0, 1, 2, 3, 4, 5, 6, 7, 8, SCHEMA_VERSION):
                 raise UnsupportedSchemaVersion(
                     f"database schema version {version} is not supported (expected {SCHEMA_VERSION})"
                 )
@@ -148,6 +148,10 @@ class SQLiteDatabase:
             if version == 7:
                 self._migrate_v7_to_v8(connection)
                 version = 8
+                tables = connection.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall()
+            if version == 8:
+                self._migrate_v8_to_v9(connection)
+                version = 9
                 tables = connection.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall()
             if version == SCHEMA_VERSION:
                 self._validate_schema_structure(connection, expected_vector_cols={"vector_format", "vector_blob"})
@@ -348,6 +352,10 @@ class SQLiteDatabase:
         if int(connection.execute("PRAGMA user_version").fetchone()[0]) >= 8:
             required.update({"research_executor_lease", "research_provider_quota_events",
                 "research_provider_cooldowns", "research_operation_source_status", "research_deletion_queue"})
+        if int(connection.execute("PRAGMA user_version").fetchone()[0]) >= 9:
+            required.update({"research_workflows", "research_workflow_reservations", "research_workflow_attempts",
+                "research_workflow_results", "research_workflow_relationship_candidates", "research_workflow_finalizations"})
+            required.add("research_workflow_candidate_outcomes")
         present = {row[0] for row in connection.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall()}
         if not required.issubset(present):
@@ -863,6 +871,95 @@ class SQLiteDatabase:
             connection.execute("PRAGMA user_version=8")
             if connection.execute("PRAGMA foreign_key_check").fetchall():
                 raise RuntimeError("foreign key integrity check failed after v8 migration")
+            cls._validate_research_schema_structure(connection)
+            connection.commit()
+        except BaseException:
+            if connection.in_transaction:
+                connection.rollback()
+            raise
+
+    @classmethod
+    def _migrate_v8_to_v9(cls, connection: sqlite3.Connection) -> None:
+        """Add an additive workflow ledger; existing operation and result rows remain authoritative."""
+        cls._validate_research_schema_structure(connection)
+        workflow_tables = {"research_workflows", "research_workflow_reservations", "research_workflow_attempts",
+            "research_workflow_results", "research_workflow_relationship_candidates",
+            "research_workflow_candidate_outcomes", "research_workflow_finalizations"}
+        existing = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if existing.intersection(workflow_tables):
+            raise UnsupportedSchemaVersion("schema-v8 migration found workflow ledger tables before its additive step")
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            connection.execute("""CREATE TABLE research_workflows (
+                workspace_id TEXT NOT NULL, workflow_id TEXT NOT NULL CHECK(length(workflow_id)=64 AND workflow_id NOT GLOB '*[^0-9a-f]*'),
+                contract_version TEXT NOT NULL CHECK(contract_version='verified-workflow-v1'), workflow_type TEXT NOT NULL CHECK(workflow_type IN ('verified_qa','verified_analysis','research_synthesis')),
+                workflow_json TEXT NOT NULL CHECK(json_valid(workflow_json)), state TEXT NOT NULL CHECK(state IN ('active','partial','finalized','abstained','failed','cancelled')),
+                checkpoint TEXT NOT NULL DEFAULT 'created' CHECK(checkpoint IN ('created','grounded_parent_available','claim_verification_prepared','claim_verification_complete','relationship_verification_prepared','relationship_verification_complete','finalization_complete')),
+                token_ceiling INTEGER NOT NULL CHECK(token_ceiling>0), request_ceiling INTEGER NOT NULL CHECK(request_ceiling>0),
+                tokens_reserved INTEGER NOT NULL DEFAULT 0 CHECK(tokens_reserved>=0), tokens_consumed INTEGER NOT NULL DEFAULT 0 CHECK(tokens_consumed>=0),
+                requests_reserved INTEGER NOT NULL DEFAULT 0 CHECK(requests_reserved>=0), request_attempts INTEGER NOT NULL DEFAULT 0 CHECK(request_attempts>=0),
+                budget_overrun INTEGER NOT NULL DEFAULT 0 CHECK(budget_overrun IN (0,1)), state_version INTEGER NOT NULL DEFAULT 1 CHECK(state_version>0),
+                created_at_utc TEXT NOT NULL, updated_at_utc TEXT NOT NULL, PRIMARY KEY(workspace_id,workflow_id),
+                FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id) ON DELETE CASCADE
+            )""")
+            connection.execute("""CREATE TABLE research_workflow_reservations (
+                workspace_id TEXT NOT NULL, workflow_id TEXT NOT NULL, reservation_id TEXT NOT NULL CHECK(length(reservation_id)=64 AND reservation_id NOT GLOB '*[^0-9a-f]*'),
+                role TEXT NOT NULL CHECK(role IN ('grounded_generation','claim_verification','relationship_verification')),
+                association_kind TEXT NOT NULL CHECK(association_kind IN ('new_execution','historical_reuse')),
+                operation_id TEXT, purpose TEXT NOT NULL, paper_ids_json TEXT NOT NULL CHECK(json_valid(paper_ids_json)),
+                stage_bindings_json TEXT NOT NULL CHECK(json_valid(stage_bindings_json)), reserved_tokens INTEGER NOT NULL CHECK(reserved_tokens>=0),
+                reserved_requests INTEGER NOT NULL CHECK(reserved_requests>=0), tokens_charged INTEGER NOT NULL DEFAULT 0 CHECK(tokens_charged>=0),
+                requests_charged INTEGER NOT NULL DEFAULT 0 CHECK(requests_charged>=0), state TEXT NOT NULL CHECK(state IN ('reserved','attached','released','completed','unknown')),
+                created_at_utc TEXT NOT NULL, updated_at_utc TEXT NOT NULL, PRIMARY KEY(workspace_id,reservation_id),
+                UNIQUE(workspace_id,operation_id),
+                FOREIGN KEY(workspace_id,workflow_id) REFERENCES research_workflows(workspace_id,workflow_id) ON DELETE CASCADE,
+                FOREIGN KEY(workspace_id,operation_id) REFERENCES research_operations(workspace_id,operation_id)
+            )""")
+            connection.execute("CREATE INDEX research_workflow_reservations_workflow ON research_workflow_reservations(workspace_id,workflow_id,state)")
+            connection.execute("""CREATE TABLE research_workflow_results (
+                workspace_id TEXT NOT NULL, workflow_id TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('grounded_parent','analysis_group','claim_verification','relationship_verification')),
+                result_id TEXT NOT NULL, association_kind TEXT NOT NULL CHECK(association_kind IN ('new_execution','historical_reuse')),
+                operation_id TEXT, reservation_id TEXT, created_at_utc TEXT NOT NULL,
+                PRIMARY KEY(workspace_id,workflow_id,role,result_id),
+                FOREIGN KEY(workspace_id,workflow_id) REFERENCES research_workflows(workspace_id,workflow_id) ON DELETE CASCADE,
+                FOREIGN KEY(workspace_id,result_id) REFERENCES research_results(workspace_id,result_id),
+                FOREIGN KEY(workspace_id,operation_id) REFERENCES research_operations(workspace_id,operation_id),
+                FOREIGN KEY(workspace_id,reservation_id) REFERENCES research_workflow_reservations(workspace_id,reservation_id)
+            )""")
+            connection.execute("""CREATE TABLE research_workflow_relationship_candidates (
+                workspace_id TEXT NOT NULL, workflow_id TEXT NOT NULL, candidate_id TEXT NOT NULL CHECK(length(candidate_id)=64 AND candidate_id NOT GLOB '*[^0-9a-f]*'),
+                candidate_json TEXT NOT NULL CHECK(json_valid(candidate_json)), created_at_utc TEXT NOT NULL,
+                PRIMARY KEY(workspace_id,workflow_id,candidate_id),
+                FOREIGN KEY(workspace_id,workflow_id) REFERENCES research_workflows(workspace_id,workflow_id) ON DELETE CASCADE
+            )""")
+            connection.execute("""CREATE TABLE research_workflow_candidate_outcomes (
+                workspace_id TEXT NOT NULL, workflow_id TEXT NOT NULL, candidate_id TEXT NOT NULL CHECK(length(candidate_id)=64 AND candidate_id NOT GLOB '*[^0-9a-f]*'),
+                execution_state TEXT NOT NULL CHECK(execution_state IN ('not_attempted','capacity_limited','authorization_denied_or_unavailable','cancelled','operational_failure','unknown_remote_outcome')),
+                operation_id TEXT, stage_id TEXT, reason TEXT, created_at_utc TEXT NOT NULL,
+                PRIMARY KEY(workspace_id,workflow_id,candidate_id),
+                FOREIGN KEY(workspace_id,workflow_id) REFERENCES research_workflows(workspace_id,workflow_id) ON DELETE CASCADE,
+                FOREIGN KEY(workspace_id,operation_id) REFERENCES research_operations(workspace_id,operation_id)
+            )""")
+            connection.execute("""CREATE TABLE research_workflow_attempts (
+                workspace_id TEXT NOT NULL, attempt_id TEXT NOT NULL, workflow_id TEXT NOT NULL, reservation_id TEXT NOT NULL,
+                stage_id TEXT NOT NULL, request_identity TEXT NOT NULL, payload_identity TEXT NOT NULL, accounting_identity TEXT NOT NULL,
+                estimated_tokens INTEGER NOT NULL CHECK(estimated_tokens>0), actual_tokens INTEGER, usage_reliable INTEGER NOT NULL DEFAULT 0 CHECK(usage_reliable IN (0,1)),
+                outcome TEXT NOT NULL CHECK(outcome IN ('in_flight','succeeded','provider_rejected','rate_limited','response_unusable','outcome_unknown')),
+                PRIMARY KEY(workspace_id,attempt_id), UNIQUE(workspace_id,reservation_id,stage_id),
+                FOREIGN KEY(workspace_id,workflow_id) REFERENCES research_workflows(workspace_id,workflow_id) ON DELETE CASCADE,
+                FOREIGN KEY(workspace_id,reservation_id) REFERENCES research_workflow_reservations(workspace_id,reservation_id) ON DELETE CASCADE,
+                FOREIGN KEY(workspace_id,attempt_id) REFERENCES research_attempts(workspace_id,attempt_id) ON DELETE CASCADE
+            )""")
+            connection.execute("""CREATE TABLE research_workflow_finalizations (
+                workspace_id TEXT NOT NULL, workflow_id TEXT NOT NULL, result_id TEXT NOT NULL, revision INTEGER NOT NULL CHECK(revision>0),
+                semantic_identity TEXT NOT NULL CHECK(length(semantic_identity)=64 AND semantic_identity NOT GLOB '*[^0-9a-f]*'),
+                PRIMARY KEY(workspace_id,workflow_id,result_id), UNIQUE(workspace_id,workflow_id,revision),
+                FOREIGN KEY(workspace_id,workflow_id) REFERENCES research_workflows(workspace_id,workflow_id) ON DELETE CASCADE,
+                FOREIGN KEY(workspace_id,result_id) REFERENCES research_results(workspace_id,result_id)
+            )""")
+            connection.execute("PRAGMA user_version=9")
+            if connection.execute("PRAGMA foreign_key_check").fetchall():
+                raise RuntimeError("foreign key integrity check failed after v9 migration")
             cls._validate_research_schema_structure(connection)
             connection.commit()
         except BaseException:

@@ -1103,6 +1103,10 @@ def test_v7_to_v8_migration_preserves_provider_events_and_foreign_keys(tmp_path)
     asyncio.run(scheduler.dispatch(operation_id=operation, stage="generate", manifest=manifest, request=request))
     scheduler.release_executor()
     with repo.database.transaction() as connection:
+        for table in ("research_workflow_finalizations", "research_workflow_results",
+                "research_workflow_attempts", "research_workflow_relationship_candidates",
+                "research_workflow_candidate_outcomes", "research_workflow_reservations", "research_workflows"):
+            connection.execute(f"DROP TABLE {table}")
         connection.execute("DROP TABLE research_executor_lease")
         connection.execute("DROP TABLE research_provider_cooldowns")
         connection.execute("DROP TABLE research_operation_source_status")
@@ -1113,7 +1117,7 @@ def test_v7_to_v8_migration_preserves_provider_events_and_foreign_keys(tmp_path)
     persistence = scheduler._persistence
     assert len(persistence.list_provider_events("groq")) == 1
     with repo.database.connection() as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 8
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 9
         assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
 
 

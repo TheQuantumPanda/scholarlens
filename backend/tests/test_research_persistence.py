@@ -68,10 +68,10 @@ def _bundle(manifest, request, payload):
     return authorization, operation, state, stage, stage_state, accounting
 
 
-def test_fresh_database_has_additive_v8_research_schema(tmp_path):
+def test_fresh_database_has_additive_v9_verified_workflow_schema(tmp_path):
     repository = _repo(tmp_path)
     with repository.database.connection() as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 8
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 9
         names = {row[0] for row in connection.execute(
             "SELECT name FROM sqlite_master WHERE type='table'")}
         assert {"evidence", "retrieval_indexes", "research_operations",
@@ -79,7 +79,10 @@ def test_fresh_database_has_additive_v8_research_schema(tmp_path):
             "research_attempt_request_bindings", "research_result_provenance",
             "research_provider_window_events", "research_attempt_responses",
             "research_executor_lease", "research_provider_quota_events",
-            "research_provider_cooldowns", "research_operation_source_status", "research_deletion_queue"} <= names
+            "research_provider_cooldowns", "research_operation_source_status", "research_deletion_queue",
+            "research_workflows", "research_workflow_reservations", "research_workflow_attempts",
+            "research_workflow_results", "research_workflow_relationship_candidates",
+            "research_workflow_candidate_outcomes", "research_workflow_finalizations"} <= names
 
 
 def test_v5_to_v6_migration_preserves_canonical_evidence(tmp_path):
@@ -110,6 +113,10 @@ def test_v5_to_v6_migration_preserves_canonical_evidence(tmp_path):
         assert before
     with repository.database.transaction() as connection:
         connection.execute("PRAGMA defer_foreign_keys=ON")
+        for table in ("research_workflow_finalizations", "research_workflow_results",
+                "research_workflow_attempts", "research_workflow_relationship_candidates",
+                "research_workflow_candidate_outcomes", "research_workflow_reservations", "research_workflows"):
+            connection.execute(f"DROP TABLE {table}")
         connection.execute("DROP TABLE research_provider_window_events")
         connection.execute("DROP TABLE research_attempt_responses")
         for table in ("research_executor_lease", "research_provider_quota_events", "research_provider_cooldowns",
@@ -159,11 +166,45 @@ def test_v5_to_v6_migration_preserves_canonical_evidence(tmp_path):
     with repository.database.connection() as connection:
         after = connection.execute("SELECT workspace_id,snapshot_id,evidence_id,canonical_json FROM evidence").fetchall()
         assert [tuple(row) for row in after] == [tuple(row) for row in before]
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 8
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 9
         assert connection.execute("SELECT count(*) FROM retrieval_vectors").fetchone()[0] == 0
     migrated = ResearchPersistence(repository)
     assert migrated.load_attempt("w", attempt.attempt_id) == attempt
     assert migrated.load_result("w", local_result.result_id) == (local_result, local_provenance)
+
+
+def test_v8_to_v9_migration_preserves_existing_research_records(tmp_path):
+    repository, manifest, request = _prepared(tmp_path)
+    persistence = ResearchPersistence(repository)
+    config = GroqConfig(api_key="synthetic-key", model="qwen/qwen3.8-27b",
+        max_completion_tokens=256, structured_output_mode="strict")
+    payload = prepare_groq_payload(request, config)
+    auth, operation, state, stage, stage_state, accounting = _bundle(manifest, request, payload)
+    operation = ResearchOperationContract.build(workspace_id="w", operation_id=operation.operation_id,
+        authorization_id=auth.authorization_id, manifest_id=None, created_at_utc=NOW)
+    persistence.save_authorized_operation(auth, operation, state, ((stage, stage_state),))
+    persistence.save_prepared_request(operation_id=operation.operation_id, stage_id=stage.stage_id,
+        manifest=manifest, request=request, payload=payload, accounting=accounting, created_at_utc=NOW)
+    result = ResearchResultContract.build(workspace_id="w", operation_id=operation.operation_id,
+        stage_id=stage.stage_id, manifest_id=manifest.manifest_id, transport_outcome="not_dispatched",
+        application_validation="not_started", semantic_verification="pending",
+        result={"legacy_v8": "preserve"}, created_at_utc=NOW)
+    provenance = ResearchResultProvenance.build(workspace_id="w", result_id=result.result_id,
+        operation_id=operation.operation_id, stage_id=stage.stage_id, kind="local", attempt_id=None)
+    persistence.save_result_bundle(result, provenance=provenance)
+    with repository.database.transaction() as connection:
+        for table in ("research_workflow_finalizations", "research_workflow_attempts",
+                "research_workflow_results", "research_workflow_relationship_candidates",
+                "research_workflow_candidate_outcomes", "research_workflow_reservations", "research_workflows"):
+            connection.execute(f"DROP TABLE {table}")
+        connection.execute("PRAGMA user_version=8")
+    repository.database.initialize()
+    migrated = ResearchPersistence(repository)
+    assert migrated.load_result("w", result.result_id) == (result, provenance)
+    assert migrated.load_operation_contract("w", operation.operation_id) == operation
+    assert migrated.load_authorization("w", auth.authorization_id) == auth
+    with repository.database.connection() as connection:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 9
 
 
 @pytest.mark.parametrize("media_type", ["image/png", "image/jpeg"])

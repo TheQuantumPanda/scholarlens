@@ -12,7 +12,7 @@ from scholarlens.adapters.groq import GroqClient, GroqConfig, GroqGenerationErro
 from scholarlens.adapters.groq import (account_groq_request, prepare_groq_payload,
     verify_groq_request_accounting)
 from scholarlens.core.accounting import (AccountingPolicy, ModelCapabilityProfile, PreparedOutboundPayload,
-    RequestAccounting)
+    RequestAccounting, accounting_identity)
 import hashlib
 from scholarlens.core.inference import (
     CaptionContext,
@@ -70,7 +70,8 @@ class _Consent:
 
 
 def _schedule(repo, manifest, request, client, *, clock=lambda: 10.0, sleep=None,
-              enabled=True, max_tokens=100_000, max_requests=10, window_seconds=60.0):
+              enabled=True, max_tokens=100_000, max_requests=10, window_seconds=60.0,
+              workflow_binding=None):
     profile = ModelCapabilityProfile(profile_id="test", version="v1", model_id=client.config.model,
         supports_images=client.config.model == "qwen/qwen3.8-27b", context_tokens=100_000,
         max_completion_tokens=4096, max_payload_bytes=2_000_000, max_images=20,
@@ -84,14 +85,31 @@ def _schedule(repo, manifest, request, client, *, clock=lambda: 10.0, sleep=None
         clock=clock, sleep=sleep or _no_sleep)
     ids, reps, links = manifest_permissions(manifest, request.selected_aliases)
     payload_identity = prepare_groq_payload(request, client.config).payload_identity
-    authorization = OperationAuthorization(purpose="synthetic test", workspace_id=manifest.scope.workspace_id,
+    purpose = ("claim_verification:v1:synthetic" if workflow_binding and workflow_binding[3] == "claim_verification"
+        else "relationship_verification:v1:synthetic" if workflow_binding and workflow_binding[3] == "relationship_verification"
+        else "grounded_qa:v1:synthetic" if workflow_binding else "synthetic test")
+    stage_candidates = [("generate", workflow_binding[4] if workflow_binding and len(workflow_binding) > 4 else ())]
+    if workflow_binding and len(workflow_binding) > 5:
+        stage_candidates.extend(workflow_binding[5])
+    authorization = OperationAuthorization(purpose=purpose, workspace_id=manifest.scope.workspace_id,
         paper_ids=manifest.scope.paper_ids, permitted_evidence_ids=ids, permitted_representations=reps,
-        permitted_caption_relationships=links, stages=(StagePermission(stage="generate", provider_id="groq",
+        permitted_caption_relationships=links, stages=tuple(StagePermission(stage=stage_id, provider_id="groq",
             model_configuration_identity=groq_configuration_identity(client.config),
             capability_profile_identity=profile.identity, accounting_policy_identity=policy.identity,
-            initial_request_identity=request.request_identity, initial_payload_identity=payload_identity),),
-        max_request_attempts=10,
+            initial_request_identity=request.request_identity, initial_payload_identity=payload_identity)
+            for stage_id, _candidate_ids in stage_candidates),
+        max_request_attempts=len(stage_candidates) if workflow_binding else 10,
         max_reserved_tokens=max_tokens, expires_at=100_000)
+    if workflow_binding:
+        from scholarlens.core.verified_workflow import WorkflowStageBinding, reserve_workflow_operation
+        persistence, workflow, reservation_id, role = workflow_binding[:4]
+        accounting = account_groq_request(request, client.config, profile=profile, policy=policy)
+        authorization = reserve_workflow_operation(persistence, authorization, workflow_id=workflow.workflow_id,
+            role=role, reservation_id=reservation_id, stages=tuple(WorkflowStageBinding(stage_id=stage_id,
+                request_identity=request.request_identity, payload_identity=payload_identity,
+                accounting_identity=accounting_identity(accounting),
+                reserved_tokens=accounting.total_token_reservation, candidate_ids=candidate_ids)
+                for stage_id, candidate_ids in stage_candidates))
     operation = asyncio.run(scheduler.authorize_operation(authorization))
     return scheduler, operation, profile, policy
 

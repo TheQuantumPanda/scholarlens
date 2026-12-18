@@ -1200,6 +1200,7 @@ class ClaimVerificationWorkflow:
         self.repository = repository
         self.scheduler = scheduler
         self.consent = consent
+        self.authorization_transform = None
         self.persistence = persistence or ResearchPersistence(repository)
         self.utc_now = utc_now
         self.monotonic = monotonic
@@ -1497,6 +1498,7 @@ class ClaimVerificationWorkflow:
         plan: VerificationBatchPlan,
         *,
         authorization_expires_at: float,
+        authorization_transform=None,
     ) -> VerificationWorkflowResult:
         """Confirm, authorize, checkpoint, and sequentially execute eligible verification batches."""
         if isinstance(authorization_expires_at, bool) or not isinstance(authorization_expires_at, (int, float)):
@@ -1537,6 +1539,9 @@ class ClaimVerificationWorkflow:
             )
 
         authorization = self._build_authorization(plan, authorization_expires_at=authorization_expires_at)
+        transform = authorization_transform or self.authorization_transform
+        if transform is not None:
+            authorization = transform(authorization, plan)
         try:
             grant = await self.consent.confirm_exact_verification(plan, authorization)
         except asyncio.CancelledError:
