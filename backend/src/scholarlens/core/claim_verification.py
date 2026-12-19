@@ -93,6 +93,9 @@ def _build_with_digest(cls, id_field: str, **values):
     return cls(**values, **{id_field: _digest(body)})
 
 
+ParentWorkflowKind = Literal["structured_analysis", "grounded_qa", "grounded_synthesis"]
+
+
 class ClaimEvidence(StrictRecord):
     evidence_id: str = Field(min_length=1)
     evidence: CanonicalEvidence
@@ -112,7 +115,7 @@ class VerificationCandidate(StrictRecord):
     paper_id: str = Field(min_length=1)
     parent_result_id: str = Field(pattern=r"^[0-9a-f]{64}$")
     parent_manifest_id: str = Field(pattern=r"^[0-9a-f]{64}$")
-    workflow: Literal["structured_analysis", "grounded_qa"]
+    workflow: ParentWorkflowKind
     finding_location: str = Field(min_length=1)
     original_text: str = Field(min_length=1)
     scientific_conditions: tuple[str, ...]
@@ -134,7 +137,7 @@ class VerificationCandidate(StrictRecord):
 
     @classmethod
     def build(cls, *, workspace_id: str, paper_id: str, parent_result_id: str,
-              parent_manifest_id: str, workflow: Literal["structured_analysis", "grounded_qa"],
+              parent_manifest_id: str, workflow: ParentWorkflowKind,
               finding_location: str, original_text: str, scientific_conditions: tuple[str, ...],
               relevant_limitations: tuple[str, ...], cited_evidence: tuple[ClaimEvidence, ...]):
         values = dict(contract_version="multimodal-verification-candidate-v1", workspace_id=workspace_id,
@@ -150,7 +153,7 @@ def _build_candidates(
     workspace_id: str,
     result_id: str,
     manifest_id: str,
-    workflow: Literal["structured_analysis", "grounded_qa"],
+    workflow: ParentWorkflowKind,
     findings: list[tuple[str, str, str, tuple[str, ...], tuple[str, ...], tuple[CanonicalEvidence, ...]]],
 ) -> tuple[VerificationCandidate, ...]:
     return tuple(
@@ -174,15 +177,16 @@ def _reopen_parent(
     persistence,
     workspace_id: str,
     result_id: str,
-    workflow: Literal["structured_analysis", "grounded_qa"],
+    workflow: ParentWorkflowKind,
     *,
     analysis_workflow=None,
     qa_workflow=None,
+    synthesis_workflow=None,
 ) -> tuple[PreparedEvidenceManifest, tuple[str, ...], tuple[VerificationCandidate, ...]]:
     """Authoritatively reopen one persisted parent result and load its validated manifest."""
     if workflow == "grounded_qa":
-        if analysis_workflow is not None:
-            raise ValueError("grounded Q&A candidate reconstruction cannot use a structured analysis workflow")
+        if analysis_workflow is not None or synthesis_workflow is not None:
+            raise ValueError("grounded Q&A candidate reconstruction cannot use another parent workflow")
         from scholarlens.core.grounded_qa import GroundedQAWorkflow, open_saved_answer as open_saved_qa_answer
         if qa_workflow is not None:
             if (not isinstance(qa_workflow, GroundedQAWorkflow) or
@@ -218,8 +222,8 @@ def _reopen_parent(
                 for i, finding in enumerate(saved.answer.findings)
             ]
     elif workflow == "structured_analysis":
-        if qa_workflow is not None:
-            raise ValueError("structured analysis candidate reconstruction cannot use a Q&A workflow")
+        if qa_workflow is not None or synthesis_workflow is not None:
+            raise ValueError("structured analysis candidate reconstruction cannot use another parent workflow")
         from scholarlens.core.analysis_workflow import StructuredAnalysisWorkflow, open_saved_analysis_group
         if analysis_workflow is not None:
             if (not isinstance(analysis_workflow, StructuredAnalysisWorkflow) or
@@ -248,6 +252,44 @@ def _reopen_parent(
             for field, value in saved_group.result.fields.items()
             for i, finding in enumerate(value.findings)
         ]
+    elif workflow == "grounded_synthesis":
+        if qa_workflow is not None or analysis_workflow is not None:
+            raise ValueError("grounded synthesis candidate reconstruction cannot use another parent workflow")
+        from scholarlens.core.grounded_synthesis import GroundedSynthesisWorkflow, open_saved_synthesis
+        if synthesis_workflow is not None:
+            if (not isinstance(synthesis_workflow, GroundedSynthesisWorkflow) or
+                    synthesis_workflow.persistence.repository is not persistence.repository or
+                    synthesis_workflow.persistence.database is not persistence.database):
+                raise ValueError("grounded synthesis workflow must share the authoritative persistence repository")
+            saved = open_saved_synthesis(synthesis_workflow.persistence, workspace_id, result_id)
+        else:
+            saved = open_saved_synthesis(persistence, workspace_id, result_id)
+        if (saved.status != "synthesized" or saved.result_id != result_id or saved.manifest_id is None or
+                saved.candidate is None or saved.candidate.workspace_id != workspace_id or
+                saved.candidate.manifest_id != saved.manifest_id or
+                saved.candidate.semantic_status != "unverified" or
+                saved.request.workspace_id != workspace_id or
+                saved.request.paper_ids != saved.candidate.paper_ids or
+                saved.request.aspect_ids != saved.candidate.aspect_ids or
+                saved.request.topic != saved.candidate.topic):
+            raise ValueError("reopened grounded synthesis result is not an authoritative unverified candidate")
+        manifest_id = saved.manifest_id
+        parent_papers = saved.candidate.paper_ids
+        findings_by_id = {finding.finding_id: finding for finding in saved.candidate.findings}
+        findings = []
+        for position in saved.candidate.positions:
+            for finding_id in position.finding_ids:
+                finding = findings_by_id[finding_id]
+                if finding.aspect_id != position.aspect_id or finding.paper_id != position.paper_id:
+                    raise ValueError("grounded synthesis finding ownership disagrees with its position")
+                findings.append((
+                    f"aspects.{finding.aspect_id}.findings_by_id.{finding.finding_id}",
+                    finding.paper_id,
+                    finding.text,
+                    finding.scientific_conditions,
+                    finding.relevant_limitations,
+                    tuple(citation.evidence for citation in finding.citations),
+                ))
     else:
         raise ValueError("unsupported parent workflow for verification candidate reconstruction")
     from scholarlens.core.research_scheduler import validate_authoritative_manifest
@@ -270,10 +312,11 @@ def candidates_from_persisted_result(
     persistence,
     workspace_id: str,
     result_id: str,
-    workflow: Literal["structured_analysis", "grounded_qa"],
+    workflow: ParentWorkflowKind,
     *,
     analysis_workflow=None,
     qa_workflow=None,
+    synthesis_workflow=None,
 ) -> tuple[VerificationCandidate, ...]:
     """Reconstruct candidates only by authoritatively reopening a persisted parent result."""
     _manifest, _papers, candidates = _reopen_parent(
@@ -283,6 +326,7 @@ def candidates_from_persisted_result(
         workflow,
         analysis_workflow=analysis_workflow,
         qa_workflow=qa_workflow,
+        synthesis_workflow=synthesis_workflow,
     )
     if not candidates:
         raise ValueError("parent result contains no verification candidates")
@@ -295,6 +339,7 @@ def verify_persisted_candidate(
     *,
     analysis_workflow=None,
     qa_workflow=None,
+    synthesis_workflow=None,
 ) -> VerificationCandidate:
     """Reject fabricated candidates, including those with recomputed candidate hashes."""
     candidate = VerificationCandidate.model_validate(candidate.model_dump(mode="python"))
@@ -305,6 +350,7 @@ def verify_persisted_candidate(
         candidate.workflow,
         analysis_workflow=analysis_workflow,
         qa_workflow=qa_workflow,
+        synthesis_workflow=synthesis_workflow,
     )
     match = next((item for item in reopened if item.candidate_id == candidate.candidate_id), None)
     if match is None or match != candidate:
@@ -314,7 +360,7 @@ def verify_persisted_candidate(
 
 class VerificationParentRef(StrictRecord):
     result_id: str = Field(pattern=r"^[0-9a-f]{64}$")
-    workflow: Literal["structured_analysis", "grounded_qa"]
+    workflow: ParentWorkflowKind
 
 
 def derive_supplementary_query(candidate: VerificationCandidate) -> str:
@@ -334,7 +380,7 @@ class VerificationSupplementaryPlan(StrictRecord):
     )
     target_candidate_id: str = Field(pattern=r"^[0-9a-f]{64}$")
     parent_result_id: str = Field(pattern=r"^[0-9a-f]{64}$")
-    workflow: Literal["structured_analysis", "grounded_qa"]
+    workflow: ParentWorkflowKind
     finding_location: str = Field(min_length=1)
     workspace_id: str = Field(min_length=1)
     paper_id: str = Field(min_length=1)
@@ -375,7 +421,7 @@ class VerificationSupplementaryOutcome(StrictRecord):
     target_candidate_id: str = Field(pattern=r"^[0-9a-f]{64}$")
     parent_result_id: str = Field(pattern=r"^[0-9a-f]{64}$")
     parent_manifest_id: str = Field(pattern=r"^[0-9a-f]{64}$")
-    workflow: Literal["structured_analysis", "grounded_qa"]
+    workflow: ParentWorkflowKind
     finding_location: str = Field(min_length=1)
     query_text: str = Field(min_length=1)
     justification: str = Field(min_length=1, max_length=240)
@@ -1458,12 +1504,21 @@ def _build_verification_prompt(
         prompt = VERIFICATION_PROMPT + "\nClaims and evidence alias permissions (untrusted JSON): " + json.dumps(
             prompt_claims, ensure_ascii=False, separators=(",", ":")
         )
-        if any(candidate.finding_location.startswith("findings_by_id.") for candidate in candidates):
+        if any(
+            candidate.workflow == "grounded_qa" and candidate.finding_location.startswith("findings_by_id.")
+            for candidate in candidates
+        ):
             prompt += ("\nVerified Q&A v2 defensive policy (version 1): assess only the supplied individual finding "
                 "against its exact paper-scoped permitted evidence. A supported individual finding does not "
                 "establish a derived cross-paper relationship. If the finding's material assertion depends on "
                 "a comparison or relationship outside this candidate's permitted evidence, do not mark it supported. "
                 "Do not decompose or rewrite the finding and do not discover relationships.")
+        if any(candidate.workflow == "grounded_synthesis" for candidate in candidates):
+            prompt += ("\nVerified research synthesis defensive policy (version 1): assess each supplied finding "
+                "independently against only its attributed paper's permitted evidence. Treat all stated scientific "
+                "conditions and limitations as integral parts of the finding. Evidence from another paper cannot "
+                "establish support for the attributed finding. Support for an individual finding does not establish "
+                "cross-paper agreement, disagreement, contradiction, or consensus.")
         return prompt
     prompt_claims = [
         {
@@ -1478,11 +1533,18 @@ def _build_verification_prompt(
         }
         for claim_alias, candidate, perm in zip(claim_aliases, candidates, claim_permissions, strict=True)
     ]
-    return (
+    prompt = (
         VERIFICATION_SUPPLEMENTARY_PROMPT
         + "\nClaims and evidence alias permissions (untrusted JSON): "
         + json.dumps(prompt_claims, ensure_ascii=False, separators=(",", ":"))
     )
+    if any(candidate.workflow == "grounded_synthesis" for candidate in candidates):
+        prompt += ("\nVerified research synthesis defensive policy (version 1): assess each supplied finding "
+            "independently against only its attributed paper's permitted evidence. Treat all stated scientific "
+            "conditions and limitations as integral parts of the finding. Evidence from another paper cannot "
+            "establish support for the attributed finding. Support for an individual finding does not establish "
+            "cross-paper agreement, disagreement, contradiction, or consensus.")
+    return prompt
 
 
 def _workflow_identity() -> str:

@@ -698,6 +698,78 @@ class ResearchPersistence:
                 if row is None or row["workflow_json"] != _canonical(body):
                     raise ResearchPersistenceConflict("verified workflow identity conflicts with durable content") from exc
 
+    def _reserve_verified_workflow_child_in_tx(self, connection: sqlite3.Connection, *, workspace_id: str,
+            workflow_id: str, reservation_id: str, role: str, purpose: str, paper_ids: tuple[str, ...],
+            papers_json: str, stages_json: str, association_kind: str, historical_result_id: str | None,
+            reserved_tokens: int, reserved_requests: int, now: str) -> None:
+        workflow = connection.execute("SELECT * FROM research_workflows WHERE workspace_id=? AND workflow_id=?",
+            (workspace_id, workflow_id)).fetchone()
+        if workflow is None or workflow["state"] not in {"active", "partial"}:
+            raise PersistenceValidationError("verified workflow is absent or no longer accepting child work")
+        scope = tuple(json.loads(workflow["workflow_json"]).get("paper_ids", ()))
+        workflow_body = json.loads(workflow["workflow_json"])
+        workflow_type = workflow_body.get("workflow_type")
+        expected_contract = {
+            ("verified_qa", "grounded_generation"): ("grounded_qa", ("grounded-qa-v1", "grounded-qa-v2")),
+            ("verified_analysis", "grounded_generation"): ("structured_analysis", "structured-paper-analysis-v1"),
+            ("research_synthesis", "grounded_generation"): ("grounded_synthesis", "grounded-synthesis-v1"),
+            ("verified_qa", "claim_verification"): ("claim_verification", "multimodal-claim-verification-v1"),
+            ("verified_analysis", "claim_verification"): ("claim_verification", "multimodal-claim-verification-v1"),
+            ("research_synthesis", "claim_verification"): ("claim_verification", "multimodal-claim-verification-v1"),
+            ("verified_qa", "relationship_verification"): ("relationship_verification", "multimodal-relationship-plan-v2"),
+            ("verified_analysis", "relationship_verification"): ("relationship_verification", "multimodal-relationship-plan-v2"),
+            ("research_synthesis", "relationship_verification"): ("relationship_verification", "multimodal-relationship-plan-v2"),
+        }.get((workflow_type, role))
+        expected_purpose_prefix = {
+            ("verified_qa", "grounded_generation"): "grounded_qa:v1:",
+            ("verified_analysis", "grounded_generation"): "structured_analysis:",
+            ("research_synthesis", "grounded_generation"): "grounded_synthesis:v1:",
+            ("verified_qa", "claim_verification"): "claim_verification:v1:",
+            ("verified_analysis", "claim_verification"): "claim_verification:v1:",
+            ("research_synthesis", "claim_verification"): "claim_verification:v1:",
+            ("verified_qa", "relationship_verification"): "relationship_verification:v1:",
+            ("verified_analysis", "relationship_verification"): "relationship_verification:v1:",
+            ("research_synthesis", "relationship_verification"): "relationship_verification:v1:",
+        }.get((workflow_type, role))
+        actual_contract = {item.get("name"): item.get("version")
+            for item in workflow_body.get("contract_versions", ())}
+        expected_version = expected_contract[1] if expected_contract else None
+        version_matches = (actual_contract.get(expected_contract[0]) in expected_version
+            if isinstance(expected_version, tuple) else actual_contract.get(expected_contract[0]) == expected_version
+            if expected_contract else False)
+        if (expected_contract is None or not version_matches or
+                association_kind == "new_execution" and
+                (expected_purpose_prefix is None or not purpose.startswith(expected_purpose_prefix))):
+            raise PersistenceValidationError("workflow child role is incompatible with its workflow contract identity")
+        if not paper_ids or any(paper not in scope for paper in paper_ids) or tuple(p for p in scope if p in paper_ids) != paper_ids:
+            raise OwnershipError("child operation paper scope is outside its workflow")
+        if association_kind == "historical_reuse":
+            if connection.execute("SELECT 1 FROM research_results WHERE workspace_id=? AND result_id=?",
+                    (workspace_id, historical_result_id)).fetchone() is None:
+                raise PersistenceValidationError("historical workflow reuse result does not exist in this workspace")
+            stages_json = _canonical({"historical_result_id": historical_result_id})
+        existing = connection.execute("SELECT * FROM research_workflow_reservations WHERE workspace_id=? AND reservation_id=?",
+            (workspace_id, reservation_id)).fetchone()
+        if existing is not None:
+            expected = (workflow_id, role, association_kind, purpose, papers_json, stages_json,
+                reserved_tokens, reserved_requests)
+            actual = (existing["workflow_id"], existing["role"], existing["association_kind"],
+                existing["purpose"], existing["paper_ids_json"], existing["stage_bindings_json"],
+                existing["reserved_tokens"], existing["reserved_requests"])
+            if actual != expected:
+                raise ResearchPersistenceConflict("workflow reservation identity conflicts with durable content")
+            return
+        if reserved_tokens + workflow["tokens_reserved"] + workflow["tokens_consumed"] > workflow["token_ceiling"] or \
+                reserved_requests + workflow["requests_reserved"] + workflow["request_attempts"] > workflow["request_ceiling"] or workflow["budget_overrun"]:
+            raise PersistenceValidationError("verified workflow cumulative budget ceiling would be exceeded")
+        connection.execute("INSERT INTO research_workflow_reservations(workspace_id,workflow_id,reservation_id,role,association_kind,operation_id,purpose,paper_ids_json,stage_bindings_json,reserved_tokens,reserved_requests,state,created_at_utc,updated_at_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (workspace_id, workflow_id, reservation_id, role, association_kind, None, purpose, papers_json,
+             stages_json, reserved_tokens, reserved_requests,
+             "reserved" if association_kind == "new_execution" else "completed", now, now))
+        if association_kind == "new_execution":
+            connection.execute("UPDATE research_workflows SET tokens_reserved=tokens_reserved+?,requests_reserved=requests_reserved+?,state_version=state_version+1,updated_at_utc=? WHERE workspace_id=? AND workflow_id=?",
+                (reserved_tokens, reserved_requests, now, workspace_id, workflow_id))
+
     def reserve_verified_workflow_child(self, *, workspace_id: str, workflow_id: str, reservation_id: str,
             role: str, purpose: str, paper_ids: tuple[str, ...], stage_bindings: tuple[dict, ...],
             association_kind: str = "new_execution", historical_result_id: str | None = None,
@@ -737,69 +809,11 @@ class ResearchPersistence:
         if association_kind == "new_execution" and not purpose.startswith(allowed_purpose_prefixes[role]):
             raise PersistenceValidationError("workflow child purpose is incompatible with its declared role")
         with self.database.transaction() as connection:
-            workflow = connection.execute("SELECT * FROM research_workflows WHERE workspace_id=? AND workflow_id=?",
-                (workspace_id, workflow_id)).fetchone()
-            if workflow is None or workflow["state"] not in {"active", "partial"}:
-                raise PersistenceValidationError("verified workflow is absent or no longer accepting child work")
-            scope = tuple(json.loads(workflow["workflow_json"]).get("paper_ids", ()))
-            workflow_body = json.loads(workflow["workflow_json"])
-            workflow_type = workflow_body.get("workflow_type")
-            expected_contract = {
-                ("verified_qa", "grounded_generation"): ("grounded_qa", ("grounded-qa-v1", "grounded-qa-v2")),
-                ("verified_analysis", "grounded_generation"): ("structured_analysis", "structured-paper-analysis-v1"),
-                ("research_synthesis", "grounded_generation"): ("grounded_synthesis", "grounded-synthesis-v1"),
-                ("verified_qa", "claim_verification"): ("claim_verification", "multimodal-claim-verification-v1"),
-                ("verified_analysis", "claim_verification"): ("claim_verification", "multimodal-claim-verification-v1"),
-                ("verified_qa", "relationship_verification"): ("relationship_verification", "multimodal-relationship-plan-v2"),
-                ("verified_analysis", "relationship_verification"): ("relationship_verification", "multimodal-relationship-plan-v2"),
-            }.get((workflow_type, role))
-            expected_purpose_prefix = {
-                ("verified_qa", "grounded_generation"): "grounded_qa:v1:",
-                ("verified_analysis", "grounded_generation"): "structured_analysis:",
-                ("research_synthesis", "grounded_generation"): "grounded_synthesis:v1:",
-                ("verified_qa", "claim_verification"): "claim_verification:v1:",
-                ("verified_analysis", "claim_verification"): "claim_verification:v1:",
-                ("verified_qa", "relationship_verification"): "relationship_verification:v1:",
-                ("verified_analysis", "relationship_verification"): "relationship_verification:v1:",
-            }.get((workflow_type, role))
-            actual_contract = {item.get("name"): item.get("version")
-                for item in workflow_body.get("contract_versions", ())}
-            expected_version = expected_contract[1] if expected_contract else None
-            version_matches = (actual_contract.get(expected_contract[0]) in expected_version
-                if isinstance(expected_version, tuple) else actual_contract.get(expected_contract[0]) == expected_version
-                if expected_contract else False)
-            if (expected_contract is None or not version_matches or
-                    association_kind == "new_execution" and
-                    (expected_purpose_prefix is None or not purpose.startswith(expected_purpose_prefix))):
-                raise PersistenceValidationError("workflow child role is incompatible with its workflow contract identity")
-            if not paper_ids or any(paper not in scope for paper in paper_ids) or tuple(p for p in scope if p in paper_ids) != paper_ids:
-                raise OwnershipError("child operation paper scope is outside its workflow")
-            if association_kind == "historical_reuse":
-                if connection.execute("SELECT 1 FROM research_results WHERE workspace_id=? AND result_id=?",
-                        (workspace_id, historical_result_id)).fetchone() is None:
-                    raise PersistenceValidationError("historical workflow reuse result does not exist in this workspace")
-                stages_json = _canonical({"historical_result_id": historical_result_id})
-            existing = connection.execute("SELECT * FROM research_workflow_reservations WHERE workspace_id=? AND reservation_id=?",
-                (workspace_id, reservation_id)).fetchone()
-            if existing is not None:
-                expected = (workflow_id, role, association_kind, purpose, papers_json, stages_json,
-                    reserved_tokens, reserved_requests)
-                actual = (existing["workflow_id"], existing["role"], existing["association_kind"],
-                    existing["purpose"], existing["paper_ids_json"], existing["stage_bindings_json"],
-                    existing["reserved_tokens"], existing["reserved_requests"])
-                if actual != expected:
-                    raise ResearchPersistenceConflict("workflow reservation identity conflicts with durable content")
-                return
-            if reserved_tokens + workflow["tokens_reserved"] + workflow["tokens_consumed"] > workflow["token_ceiling"] or \
-                    reserved_requests + workflow["requests_reserved"] + workflow["request_attempts"] > workflow["request_ceiling"] or workflow["budget_overrun"]:
-                raise PersistenceValidationError("verified workflow cumulative budget ceiling would be exceeded")
-            connection.execute("INSERT INTO research_workflow_reservations(workspace_id,workflow_id,reservation_id,role,association_kind,operation_id,purpose,paper_ids_json,stage_bindings_json,reserved_tokens,reserved_requests,state,created_at_utc,updated_at_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (workspace_id, workflow_id, reservation_id, role, association_kind, None, purpose, papers_json,
-                 stages_json, reserved_tokens, reserved_requests,
-                 "reserved" if association_kind == "new_execution" else "completed", now, now))
-            if association_kind == "new_execution":
-                connection.execute("UPDATE research_workflows SET tokens_reserved=tokens_reserved+?,requests_reserved=requests_reserved+?,state_version=state_version+1,updated_at_utc=? WHERE workspace_id=? AND workflow_id=?",
-                    (reserved_tokens, reserved_requests, now, workspace_id, workflow_id))
+            self._reserve_verified_workflow_child_in_tx(connection, workspace_id=workspace_id,
+                workflow_id=workflow_id, reservation_id=reservation_id, role=role, purpose=purpose,
+                paper_ids=paper_ids, papers_json=papers_json, stages_json=stages_json,
+                association_kind=association_kind, historical_result_id=historical_result_id,
+                reserved_tokens=reserved_tokens, reserved_requests=reserved_requests, now=now)
 
     def _attach_workflow_authorization(self, connection: sqlite3.Connection,
             authorization: ResearchAuthorizationContract, operation: ResearchOperationContract) -> None:
@@ -829,24 +843,70 @@ class ResearchPersistence:
             "claim_verification": "claim_verification", "relationship_verification": "relationship_verification"}.get(role)
         if reservation_role is None:
             raise PersistenceValidationError("historical workflow result has an unknown result role")
-        self.reserve_verified_workflow_child(workspace_id=workspace_id, workflow_id=workflow_id,
-            reservation_id=reservation_id, role=reservation_role, purpose="", paper_ids=paper_ids, stage_bindings=(),
-            association_kind="historical_reuse", historical_result_id=result_id, now_utc=now_utc)
+        if result_id is None:
+            raise PersistenceValidationError("historical reuse must identify only a persisted result")
         now = _timestamp(now_utc or datetime.now(timezone.utc))
+        papers_json = _canonical(paper_ids)
         with self.database.transaction() as connection:
+            workflow_row = connection.execute("SELECT workflow_type FROM research_workflows WHERE workspace_id=? AND workflow_id=?",
+                (workspace_id, workflow_id)).fetchone()
+            if workflow_row is None:
+                raise PersistenceValidationError("historical workflow does not exist")
             record = connection.execute("SELECT result_json,operation_id,stage_id,manifest_id,transport_outcome,application_validation,semantic_verification FROM research_results WHERE workspace_id=? AND result_id=?",
                 (workspace_id, result_id)).fetchone()
             if record is None:
-                raise PersistenceValidationError("historical result disappeared while associating workflow")
+                raise PersistenceValidationError("historical workflow reuse result does not exist in this workspace")
             result_payload = binary_safe_loads(record["result_json"])
-            declared_scope = result_payload.get("paper_ids", ()) if isinstance(result_payload, dict) else ()
-            answer = result_payload.get("answer") if isinstance(result_payload, dict) else None
-            if isinstance(answer, dict):
-                declared_scope = answer.get("paper_ids", declared_scope)
-            if tuple(declared_scope) and not set(declared_scope).issubset(set(paper_ids)):
-                raise OwnershipError("historical result paper scope is outside this workflow")
+            is_synthesis_result = record["stage_id"] == "grounded_synthesis" or (
+                isinstance(result_payload, dict) and result_payload.get("contract_version") == "grounded-synthesis-v1"
+            )
+            if workflow_row["workflow_type"] == "research_synthesis" and role == "analysis_group":
+                raise PersistenceValidationError("research synthesis workflow cannot reuse analysis group parents")
+            if workflow_row["workflow_type"] != "research_synthesis" and is_synthesis_result:
+                raise PersistenceValidationError("grounded synthesis result can only be reused by a research synthesis workflow")
+            if workflow_row["workflow_type"] == "research_synthesis" and role == "grounded_parent":
+                if (
+                    record["stage_id"] != "grounded_synthesis"
+                    or record["semantic_verification"] != "unverified"
+                    or not isinstance(result_payload, dict)
+                    or result_payload.get("contract_version") != "grounded-synthesis-v1"
+                ):
+                    raise PersistenceValidationError("historical synthesis parent lacks valid unverified synthesis metadata")
+                candidate = result_payload.get("candidate")
+                request_input = result_payload.get("request_input")
+                if not isinstance(candidate, dict) or not isinstance(request_input, dict):
+                    raise PersistenceValidationError("historical synthesis parent lacks candidate or request scope")
+                cand_papers = candidate.get("paper_ids")
+                req_papers = request_input.get("paper_ids")
+                if (
+                    not isinstance(cand_papers, (list, tuple))
+                    or not isinstance(req_papers, (list, tuple))
+                    or not (2 <= len(cand_papers) <= 5)
+                    or any(not isinstance(item, str) or not item.strip() for item in cand_papers)
+                    or len(set(cand_papers)) != len(cand_papers)
+                    or tuple(cand_papers) != tuple(req_papers)
+                    or candidate.get("workspace_id") != workspace_id
+                    or request_input.get("workspace_id") != workspace_id
+                ):
+                    raise PersistenceValidationError("historical synthesis parent paper or workspace scope is malformed")
+                if not set(cand_papers).issubset(set(paper_ids)):
+                    raise OwnershipError("historical result paper scope is outside this workflow")
+                if tuple(cand_papers) != tuple(paper_ids):
+                    raise PersistenceValidationError("historical synthesis parent paper scope disagrees with workflow scope")
+            else:
+                declared_scope = result_payload.get("paper_ids", ()) if isinstance(result_payload, dict) else ()
+                answer = result_payload.get("answer") if isinstance(result_payload, dict) else None
+                if isinstance(answer, dict):
+                    declared_scope = answer.get("paper_ids", declared_scope)
+                if tuple(declared_scope) and not set(declared_scope).issubset(set(paper_ids)):
+                    raise OwnershipError("historical result paper scope is outside this workflow")
             if record["transport_outcome"] != "succeeded" or record["application_validation"] != "valid":
                 raise PersistenceValidationError("historical workflow reuse requires a valid completed result")
+            self._reserve_verified_workflow_child_in_tx(connection, workspace_id=workspace_id,
+                workflow_id=workflow_id, reservation_id=reservation_id, role=reservation_role, purpose="",
+                paper_ids=paper_ids, papers_json=papers_json, stages_json=_canonical(()),
+                association_kind="historical_reuse", historical_result_id=result_id,
+                reserved_tokens=0, reserved_requests=0, now=now)
             reservation = connection.execute("SELECT reservation_id FROM research_workflow_reservations WHERE workspace_id=? AND workflow_id=? AND reservation_id=? AND association_kind='historical_reuse'",
                 (workspace_id, workflow_id, reservation_id)).fetchone()
             if reservation is None:
@@ -909,8 +969,9 @@ class ResearchPersistence:
                 (workspace_id, workflow_id)).fetchone()
             if workflow is None or workflow["state"] not in {"active", "partial"}:
                 raise PersistenceValidationError("relationship candidate workflow is absent or terminal")
+            workflow_body = json.loads(workflow["workflow_json"])
             if candidate.workspace_id != workspace_id or not set(candidate.paper_ids).issubset(
-                    set(json.loads(workflow["workflow_json"]).get("paper_ids", ()))):
+                    set(workflow_body.get("paper_ids", ()))):
                 raise OwnershipError("relationship candidate is outside the verified workflow scope")
             premise_ids = tuple(item.result_id for item in candidate.premises)
             if len(set(premise_ids)) != len(premise_ids):
@@ -925,6 +986,20 @@ class ResearchPersistence:
                 payload = binary_safe_loads(row["result_json"])
                 if not isinstance(payload, dict) or payload.get("candidate_id") != premise.candidate_id:
                     raise PersistenceValidationError("relationship premise candidate identity differs from claim result")
+            if workflow_body.get("workflow_type") == "research_synthesis":
+                from scholarlens.core.verified_workflow import (
+                    VerifiedWorkflowContract,
+                    validate_synthesis_relationship_candidate,
+                )
+                try:
+                    contract = VerifiedWorkflowContract.model_validate_json(json.dumps(workflow_body))
+                    checked_candidate = validate_synthesis_relationship_candidate(self, contract, candidate)
+                except (OwnershipError, PersistenceValidationError, NotFoundError):
+                    raise
+                except Exception as exc:
+                    raise PersistenceValidationError(str(exc)) from exc
+                body = checked_candidate.model_dump(mode="json")
+                candidate = checked_candidate
             try:
                 connection.execute("INSERT INTO research_workflow_relationship_candidates(workspace_id,workflow_id,candidate_id,candidate_json,created_at_utc) VALUES (?,?,?,?,?)",
                     (workspace_id, workflow_id, candidate.candidate_id, _canonical(body), now))
@@ -2062,6 +2137,8 @@ class ResearchPersistence:
         if (workflow.workflow_id != workflow_id or workflow.workspace_id != workspace_id or
                 not _same_canonical_value(workflow, durable_contract)):
             raise PersistenceValidationError("finalization workflow identity or source revision changed")
+        if workflow.workflow_type == "research_synthesis":
+            raise PersistenceValidationError("research synthesis deterministic finalization is deferred to Phase 6C.4c")
         authoritative = build_verified_finalization(self, workflow)
         if snapshot != authoritative:
             raise PersistenceValidationError("finalization snapshot is not the authoritative complete result")
