@@ -698,6 +698,133 @@ class ResearchPersistence:
                 if row is None or row["workflow_json"] != _canonical(body):
                     raise ResearchPersistenceConflict("verified workflow identity conflicts with durable content") from exc
 
+    @staticmethod
+    def _validate_synthesis_logical_ownership_in_tx(connection: sqlite3.Connection, *,
+            workspace_id: str, workflow_id: str, role: str,
+            stage_bindings: tuple[dict, ...], exclude_reservation_id: str | None = None) -> None:
+        """Reject synthesis reservations that overlap durable, still-protected work.
+
+        The caller owns the transaction. Released reservations are evaluated one
+        stage at a time because their attempted stages remain consumed while
+        safely released, unattempted stages may be explicitly reserved again.
+        """
+        workflow = connection.execute(
+            "SELECT workflow_type FROM research_workflows WHERE workspace_id=? AND workflow_id=?",
+            (workspace_id, workflow_id)).fetchone()
+        if workflow is None or workflow["workflow_type"] != "research_synthesis":
+            return
+        if role == "grounded_generation":
+            parent = connection.execute(
+                "SELECT 1 FROM research_workflow_results WHERE workspace_id=? AND workflow_id=? AND role='grounded_parent' LIMIT 1",
+                (workspace_id, workflow_id)).fetchone()
+            if parent is not None:
+                raise ResearchPersistenceConflict("synthesis workflow already has a grounded parent")
+
+        reservations = connection.execute(
+            "SELECT * FROM research_workflow_reservations WHERE workspace_id=? AND workflow_id=? AND role=? AND association_kind='new_execution' ORDER BY reservation_id",
+            (workspace_id, workflow_id, role)).fetchall()
+        requested = {}
+        for binding in stage_bindings:
+            stage_id = binding.get("stage_id")
+            ids = binding.get("candidate_ids", ())
+            if not isinstance(stage_id, str) or not stage_id or not isinstance(ids, (tuple, list)):
+                raise PersistenceValidationError("synthesis ownership stage binding is malformed")
+            if role == "claim_verification":
+                for candidate_id in ids:
+                    if not isinstance(candidate_id, str) or len(candidate_id) != 64:
+                        raise PersistenceValidationError("synthesis claim candidate identity is malformed")
+                    requested.setdefault(candidate_id, stage_id)
+
+        for reservation in reservations:
+            if reservation["reservation_id"] == exclude_reservation_id:
+                continue
+            try:
+                bindings = json.loads(reservation["stage_bindings_json"])
+                if not isinstance(bindings, list):
+                    raise ValueError
+                stage_ids = [item["stage_id"] for item in bindings]
+                if (len(stage_ids) != len(set(stage_ids)) or
+                        any(not isinstance(item, dict) or not isinstance(item.get("stage_id"), str)
+                            for item in bindings)):
+                    raise ValueError
+                attempted_rows = connection.execute(
+                    "SELECT wa.stage_id,wa.outcome,a.operation_id,a.stage_id AS attempt_stage_id FROM research_workflow_attempts wa "
+                    "JOIN research_attempts a ON a.workspace_id=wa.workspace_id AND a.attempt_id=wa.attempt_id "
+                    "WHERE wa.workspace_id=? AND wa.workflow_id=? AND wa.reservation_id=?",
+                    (workspace_id, workflow_id, reservation["reservation_id"])).fetchall()
+                attempted = {item["stage_id"] for item in attempted_rows}
+                if (not attempted.issubset(set(stage_ids)) or any(
+                        reservation["operation_id"] != item["operation_id"] or
+                        item["stage_id"] != item["attempt_stage_id"] for item in attempted_rows)):
+                    raise ValueError
+                operation_stages = {}
+                if reservation["operation_id"] is not None:
+                    operation_stages = {item["stage_id"]: item["state"] for item in connection.execute(
+                        "SELECT stage_id,state FROM research_stage_state WHERE workspace_id=? AND operation_id=?",
+                        (workspace_id, reservation["operation_id"])).fetchall()}
+                    if not set(operation_stages).issubset(set(stage_ids)):
+                        raise ValueError
+                    if reservation["state"] == "released" and not set(stage_ids).issubset(set(operation_stages)):
+                        raise ValueError
+                associations = connection.execute(
+                    "SELECT wr.role,wr.result_id,wr.operation_id,wr.association_kind,rr.operation_id AS result_operation_id,rr.stage_id "
+                    "FROM research_workflow_results wr LEFT JOIN research_results rr "
+                    "ON rr.workspace_id=wr.workspace_id AND rr.result_id=wr.result_id "
+                    "WHERE wr.workspace_id=? AND wr.workflow_id=? AND wr.reservation_id=?",
+                    (workspace_id, workflow_id, reservation["reservation_id"])).fetchall()
+                if any(item["operation_id"] != reservation["operation_id"] for item in associations
+                        if item["association_kind"] == "new_execution"):
+                    raise ValueError
+                if any(item["result_operation_id"] != item["operation_id"] for item in associations
+                        if item["association_kind"] == "new_execution"):
+                    raise ValueError
+                associated_stages = {item["stage_id"] for item in associations}
+                if None in associated_stages or not associated_stages.issubset(set(stage_ids)):
+                    raise ValueError
+                if reservation["state"] not in {"reserved", "attached", "released", "completed", "unknown"}:
+                    raise ValueError
+                if reservation["state"] == "released" and (reservation["operation_id"] is None and attempted):
+                    raise ValueError
+                if (reservation["state"] == "released" and reservation["operation_id"] is None
+                        and (reservation["tokens_charged"] or reservation["requests_charged"])):
+                    raise ValueError
+            except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+                raise PersistenceValidationError("synthesis ownership records are insufficient to establish safe release") from exc
+
+            terminal_stage_states = {"completed", "failed", "cancelled", "revoked"}
+            safely_released_stages = set()
+            if reservation["state"] in {"released", "completed"}:
+                for binding in bindings:
+                    stage_id = binding["stage_id"]
+                    if stage_id in attempted:
+                        continue
+                    if reservation["operation_id"] is None and reservation["state"] == "released":
+                        safely_released_stages.add(stage_id)
+                    elif operation_stages.get(stage_id) in terminal_stage_states | {"skipped"}:
+                        safely_released_stages.add(stage_id)
+            if role == "grounded_generation":
+                stage_protected = (bool(attempted) or bool(associations) or any(
+                    binding["stage_id"] not in safely_released_stages
+                    for binding in bindings))
+                if stage_protected:
+                    raise ResearchPersistenceConflict("synthesis grounded generation is already owned or attempted")
+                continue
+
+            for binding in bindings:
+                stage_id = binding["stage_id"]
+                ids = binding.get("candidate_ids", ())
+                if not isinstance(ids, list) or len(ids) != len(set(ids)):
+                    raise PersistenceValidationError("synthesis ownership candidate bindings are malformed")
+                stage_state = operation_stages.get(stage_id)
+                safely_released = stage_id in safely_released_stages
+                protected = (not safely_released or stage_id in attempted or
+                    stage_id in associated_stages or stage_state in {"in_flight", "outcome_unknown"})
+                if not protected:
+                    continue
+                overlap = set(ids).intersection(requested)
+                if overlap:
+                    raise ResearchPersistenceConflict("synthesis claim candidate already has protected ownership")
+
     def _reserve_verified_workflow_child_in_tx(self, connection: sqlite3.Connection, *, workspace_id: str,
             workflow_id: str, reservation_id: str, role: str, purpose: str, paper_ids: tuple[str, ...],
             papers_json: str, stages_json: str, association_kind: str, historical_result_id: str | None,
@@ -759,6 +886,10 @@ class ResearchPersistence:
             if actual != expected:
                 raise ResearchPersistenceConflict("workflow reservation identity conflicts with durable content")
             return
+        if association_kind == "new_execution":
+            self._validate_synthesis_logical_ownership_in_tx(connection,
+                workspace_id=workspace_id, workflow_id=workflow_id, role=role,
+                stage_bindings=tuple(json.loads(stages_json)))
         if reserved_tokens + workflow["tokens_reserved"] + workflow["tokens_consumed"] > workflow["token_ceiling"] or \
                 reserved_requests + workflow["requests_reserved"] + workflow["request_attempts"] > workflow["request_ceiling"] or workflow["budget_overrun"]:
             raise PersistenceValidationError("verified workflow cumulative budget ceiling would be exceeded")
@@ -815,10 +946,33 @@ class ResearchPersistence:
                 association_kind=association_kind, historical_result_id=historical_result_id,
                 reserved_tokens=reserved_tokens, reserved_requests=reserved_requests, now=now)
 
+    @staticmethod
+    def _validated_workflow_body(row: sqlite3.Row, *, workspace_id: str, workflow_id: str) -> dict:
+        try:
+            body = json.loads(row["workflow_json"])
+            if (not isinstance(body, dict) or body.get("workflow_id") != workflow_id or
+                    body.get("workspace_id") != workspace_id or
+                    body.get("workflow_type") != row["workflow_type"]):
+                raise ValueError
+            if body.get("original_input") is not None and _sha256(
+                    _canonical(body["original_input"]).encode("utf-8")) != body.get("original_input_identity"):
+                raise ValueError
+            identity_body = {key: body[key] for key in (
+                "contract_version", "workflow_type", "workspace_id", "paper_ids",
+                "original_input_identity", "contract_versions")}
+            if _sha256(_canonical(identity_body).encode("utf-8")) != workflow_id:
+                raise ValueError
+            return body
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            raise PersistenceValidationError("verified workflow record does not match its immutable identity") from exc
+
     def _attach_workflow_authorization(self, connection: sqlite3.Connection,
             authorization: ResearchAuthorizationContract, operation: ResearchOperationContract) -> None:
         if authorization.workflow_id is None:
             return
+        if (operation.workspace_id != authorization.workspace_id or
+                operation.authorization_id != authorization.authorization_id):
+            raise PersistenceValidationError("workflow operation differs from its durable authorization")
         row = connection.execute("SELECT * FROM research_workflow_reservations WHERE workspace_id=? AND workflow_id=? AND reservation_id=?",
             (authorization.workspace_id, authorization.workflow_id, authorization.workflow_reservation_id)).fetchone()
         if row is None or row["association_kind"] != "new_execution" or row["state"] != "reserved" or row["operation_id"] is not None:
@@ -826,13 +980,62 @@ class ResearchPersistence:
         if (row["role"], row["purpose"], tuple(json.loads(row["paper_ids_json"]))) != (
                 authorization.workflow_role, authorization.purpose, authorization.paper_ids):
             raise PersistenceValidationError("workflow reservation differs from child authorization scope")
+        workflow = connection.execute("SELECT workflow_type,workflow_json,state FROM research_workflows WHERE workspace_id=? AND workflow_id=?",
+            (authorization.workspace_id, authorization.workflow_id)).fetchone()
+        if workflow is None:
+            raise PersistenceValidationError("workflow authorization references a missing workflow")
+        workflow_body = self._validated_workflow_body(workflow,
+            workspace_id=authorization.workspace_id, workflow_id=authorization.workflow_id)
+        if workflow["state"] not in {"active", "partial"}:
+            raise PersistenceValidationError("workflow is no longer accepting authorized child work")
+        if workflow["workflow_type"] == "research_synthesis":
+            role_contract = {
+                "grounded_generation": ("grounded_synthesis", "grounded-synthesis-v1", "grounded_synthesis:v1:"),
+                "claim_verification": ("claim_verification", "multimodal-claim-verification-v1", "claim_verification:v1:"),
+                "relationship_verification": ("relationship_verification", "multimodal-relationship-plan-v2", "relationship_verification:v1:"),
+            }.get(authorization.workflow_role)
+            versions = {item.get("name"): item.get("version") for item in
+                workflow_body.get("contract_versions", ())}
+            if (role_contract is None or versions.get(role_contract[0]) != role_contract[1] or
+                    not authorization.purpose.startswith(role_contract[2])):
+                raise PersistenceValidationError("workflow reservation role is incompatible with synthesis contract")
         bindings = json.loads(row["stage_bindings_json"])
-        expected = {item["stage_id"]: (item["request_identity"], item["payload_identity"])
+        if not isinstance(bindings, list) or any(not isinstance(item, dict) for item in bindings):
+            raise PersistenceValidationError("workflow reservation stage bindings are malformed")
+        if workflow["workflow_type"] == "research_synthesis":
+            for item in bindings:
+                candidates = item.get("candidate_ids", [])
+                if (not isinstance(item.get("stage_id"), str) or not item["stage_id"] or
+                        any(not isinstance(item.get(key), str) or len(item[key]) != 64 or
+                            any(char not in "0123456789abcdef" for char in item[key])
+                            for key in ("request_identity", "payload_identity", "accounting_identity")) or
+                        not isinstance(item.get("reserved_tokens"), int) or item["reserved_tokens"] < 1 or
+                        not isinstance(candidates, list) or
+                        any(not isinstance(candidate, str) or len(candidate) != 64 or
+                            any(char not in "0123456789abcdef" for char in candidate)
+                            for candidate in candidates) or len(candidates) != len(set(candidates)) or
+                        authorization.workflow_role == "grounded_generation" and candidates or
+                        authorization.workflow_role == "claim_verification" and not candidates):
+                    raise PersistenceValidationError("synthesis reservation stage or candidate binding is malformed")
+        expected = {item.get("stage_id"): (item.get("request_identity"), item.get("payload_identity"))
             for item in bindings}
+        if len(expected) != len(bindings) or any(not isinstance(item.get("stage_id"), str) or
+                not isinstance(item.get("candidate_ids", []), list) or
+                len(item.get("candidate_ids", [])) != len(set(item.get("candidate_ids", [])))
+                for item in bindings):
+            raise PersistenceValidationError("workflow reservation stage bindings are malformed")
         actual = {item.stage: (item.initial_request_identity, item.initial_payload_identity)
             for item in authorization.stages}
         if expected != actual or len(bindings) != authorization.max_request_attempts:
             raise PersistenceValidationError("workflow reservation does not bind the exact authorized request set")
+        scope = tuple(workflow_body.get("paper_ids", ()))
+        if (not authorization.paper_ids or any(paper not in scope for paper in authorization.paper_ids) or
+                tuple(paper for paper in scope if paper in authorization.paper_ids) != authorization.paper_ids):
+            raise OwnershipError("child authorization paper scope is outside its workflow")
+        self._validate_synthesis_logical_ownership_in_tx(connection,
+            workspace_id=authorization.workspace_id, workflow_id=authorization.workflow_id,
+            role=authorization.workflow_role, stage_bindings=tuple(bindings),
+            exclude_reservation_id=authorization.workflow_reservation_id)
         connection.execute("UPDATE research_workflow_reservations SET operation_id=?,state='attached',updated_at_utc=? WHERE workspace_id=? AND reservation_id=? AND state='reserved' AND operation_id IS NULL",
             (operation.operation_id, _timestamp(datetime.now(timezone.utc)), authorization.workspace_id,
              authorization.workflow_reservation_id))
@@ -1142,11 +1345,15 @@ class ResearchPersistence:
                 (workspace_id, workflow_id, reservation_id)).fetchone()
             if row is None or row["association_kind"] != "new_execution" or row["state"] != "reserved" or row["operation_id"] is not None:
                 raise PersistenceValidationError("only an unattached, undispatched reservation can be released")
-            connection.execute("UPDATE research_workflows SET tokens_reserved=tokens_reserved-?,requests_reserved=requests_reserved-?,state_version=state_version+1,updated_at_utc=? WHERE workspace_id=? AND workflow_id=? AND tokens_reserved>=? AND requests_reserved>=?",
+            workflow_cursor = connection.execute("UPDATE research_workflows SET tokens_reserved=tokens_reserved-?,requests_reserved=requests_reserved-?,state_version=state_version+1,updated_at_utc=? WHERE workspace_id=? AND workflow_id=? AND tokens_reserved>=? AND requests_reserved>=?",
                 (row["reserved_tokens"], row["reserved_requests"], now, workspace_id, workflow_id,
                  row["reserved_tokens"], row["reserved_requests"]))
-            connection.execute("UPDATE research_workflow_reservations SET state='released',updated_at_utc=? WHERE workspace_id=? AND reservation_id=?",
-                (now, workspace_id, reservation_id))
+            if workflow_cursor.rowcount != 1:
+                raise PersistenceValidationError("workflow reservation accounting does not permit unattached release")
+            reservation_cursor = connection.execute("UPDATE research_workflow_reservations SET state='released',updated_at_utc=? WHERE workspace_id=? AND workflow_id=? AND reservation_id=? AND state='reserved' AND operation_id IS NULL",
+                (now, workspace_id, workflow_id, reservation_id))
+            if reservation_cursor.rowcount != 1:
+                raise PersistenceValidationError("workflow reservation changed before unattached release")
 
     def release_terminal_workflow_reservation(self, workspace_id: str, workflow_id: str,
             reservation_id: str, *, now_utc: datetime | None = None) -> None:
@@ -1159,21 +1366,49 @@ class ResearchPersistence:
                 raise PersistenceValidationError("workflow reservation is not attached")
             if row["state"] == "unknown":
                 raise PersistenceValidationError("unknown workflow attempt retains its conservative reservation")
-            stages = connection.execute("SELECT state FROM research_stage_state WHERE workspace_id=? AND operation_id=?",
+            operation_state = connection.execute("SELECT state FROM research_operation_state WHERE workspace_id=? AND operation_id=?",
+                (workspace_id, row["operation_id"])).fetchone()
+            if operation_state is None or operation_state["state"] not in {
+                    "cancelled", "revoked", "expired", "completed", "failed"}:
+                raise PersistenceValidationError("operation state does not prove terminal reservation release")
+            stages = connection.execute("SELECT stage_id,state FROM research_stage_state WHERE workspace_id=? AND operation_id=?",
                 (workspace_id, row["operation_id"])).fetchall()
-            if not stages or any(item["state"] in {"pending", "in_flight", "outcome_unknown"} for item in stages):
-                raise PersistenceValidationError("operation stages do not prove that unused reservation is releasable")
-            bindings = json.loads(row["stage_bindings_json"])
-            attempted = {item["stage_id"] for item in connection.execute(
-                "SELECT stage_id FROM research_workflow_attempts WHERE workspace_id=? AND reservation_id=?",
-                (workspace_id, reservation_id)).fetchall()}
+            try:
+                bindings = json.loads(row["stage_bindings_json"])
+                if (not isinstance(bindings, list) or any(not isinstance(item, dict) or
+                        not isinstance(item.get("stage_id"), str) or not item["stage_id"] or
+                        not isinstance(item.get("reserved_tokens"), int) or item["reserved_tokens"] < 0
+                        for item in bindings)):
+                    raise ValueError
+                stage_ids = [item["stage_id"] for item in bindings]
+                if len(stage_ids) != len(set(stage_ids)) or set(stage_ids) != {item["stage_id"] for item in stages}:
+                    raise ValueError
+                if not stages or any(item["state"] not in {"completed", "failed", "skipped"} for item in stages):
+                    raise PersistenceValidationError("operation stages do not prove that unused reservation is releasable")
+                attempt_rows = connection.execute(
+                    "SELECT wa.stage_id,a.attempt_id,a.operation_id,a.stage_id AS attempt_stage_id "
+                    "FROM research_workflow_attempts wa LEFT JOIN research_attempts a "
+                    "ON a.workspace_id=wa.workspace_id AND a.attempt_id=wa.attempt_id "
+                    "WHERE wa.workspace_id=? AND wa.reservation_id=?",
+                    (workspace_id, reservation_id)).fetchall()
+                if any(item["attempt_id"] is None or item["operation_id"] != row["operation_id"] or
+                        item["stage_id"] != item["attempt_stage_id"] or item["stage_id"] not in set(stage_ids)
+                        for item in attempt_rows):
+                    raise ValueError
+                attempted = {item["stage_id"] for item in attempt_rows}
+            except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+                raise PersistenceValidationError("workflow reservation lifecycle evidence is malformed or incomplete") from exc
             unused = [item for item in bindings if item["stage_id"] not in attempted]
             tokens = sum(item["reserved_tokens"] for item in unused)
             requests = len(unused)
-            connection.execute("UPDATE research_workflows SET tokens_reserved=tokens_reserved-?,requests_reserved=requests_reserved-?,state_version=state_version+1,updated_at_utc=? WHERE workspace_id=? AND workflow_id=? AND tokens_reserved>=? AND requests_reserved>=?",
+            workflow_cursor = connection.execute("UPDATE research_workflows SET tokens_reserved=tokens_reserved-?,requests_reserved=requests_reserved-?,state_version=state_version+1,updated_at_utc=? WHERE workspace_id=? AND workflow_id=? AND tokens_reserved>=? AND requests_reserved>=?",
                 (tokens, requests, now, workspace_id, workflow_id, tokens, requests))
-            connection.execute("UPDATE research_workflow_reservations SET state='completed',updated_at_utc=? WHERE workspace_id=? AND reservation_id=?",
-                (now, workspace_id, reservation_id))
+            if workflow_cursor.rowcount != 1:
+                raise PersistenceValidationError("workflow reservation accounting does not permit terminal release")
+            reservation_cursor = connection.execute("UPDATE research_workflow_reservations SET state='completed',updated_at_utc=? WHERE workspace_id=? AND workflow_id=? AND reservation_id=? AND state=?",
+                (now, workspace_id, workflow_id, reservation_id, row["state"]))
+            if reservation_cursor.rowcount != 1:
+                raise PersistenceValidationError("workflow reservation changed before terminal release")
 
     def advance_verified_workflow_checkpoint(self, workspace_id: str, workflow_id: str,
             checkpoint: str, *, state: str | None = None, expected_version: int | None = None,
@@ -1436,6 +1671,67 @@ class ResearchPersistence:
             if permission.initial_request_identity is not None and (request.request_identity, payload.payload_identity) != (
                     permission.initial_request_identity, permission.initial_payload_identity):
                 raise PersistenceValidationError("prepared request differs from durable consent")
+            if authorization.workflow_id is not None and authorization.workflow_role in {
+                    "grounded_generation", "claim_verification"}:
+                reservation = connection.execute(
+                    "SELECT * FROM research_workflow_reservations WHERE workspace_id=? AND workflow_id=? AND reservation_id=? AND operation_id=? AND state='attached'",
+                    (attempt.workspace_id, authorization.workflow_id, authorization.workflow_reservation_id,
+                     attempt.operation_id)).fetchone()
+                if reservation is None or reservation["association_kind"] != "new_execution":
+                    raise PersistenceValidationError("workflow-managed dispatch lacks its durable operation reservation")
+                workflow = connection.execute(
+                    "SELECT workflow_type,workflow_json,state FROM research_workflows WHERE workspace_id=? AND workflow_id=?",
+                    (attempt.workspace_id, authorization.workflow_id)).fetchone()
+                if workflow is not None and workflow["workflow_type"] == "research_synthesis":
+                    if (reservation["role"] != authorization.workflow_role or
+                            reservation["purpose"] != authorization.purpose or
+                            tuple(json.loads(reservation["paper_ids_json"])) != authorization.paper_ids):
+                        raise PersistenceValidationError("synthesis reservation differs from its attached authorization")
+                    workflow_body = self._validated_workflow_body(workflow,
+                        workspace_id=attempt.workspace_id, workflow_id=authorization.workflow_id)
+                    if workflow["state"] not in {"active", "partial"}:
+                        raise PersistenceValidationError("synthesis workflow no longer accepts dispatch")
+                    workflow_papers = tuple(workflow_body.get("paper_ids", ()))
+                    if (not authorization.paper_ids or
+                            any(paper not in workflow_papers for paper in authorization.paper_ids) or
+                            tuple(paper for paper in workflow_papers if paper in authorization.paper_ids) != authorization.paper_ids):
+                        raise PersistenceValidationError("synthesis dispatch paper scope differs from its workflow")
+                    role_contract = {
+                        "grounded_generation": ("grounded_synthesis", "grounded-synthesis-v1", "grounded_synthesis:v1:"),
+                        "claim_verification": ("claim_verification", "multimodal-claim-verification-v1", "claim_verification:v1:"),
+                    }[authorization.workflow_role]
+                    versions = {item.get("name"): item.get("version") for item in
+                        workflow_body.get("contract_versions", ())}
+                    if (versions.get(role_contract[0]) != role_contract[1] or
+                            not authorization.purpose.startswith(role_contract[2])):
+                        raise PersistenceValidationError("synthesis dispatch role differs from workflow contract")
+                    bindings = json.loads(reservation["stage_bindings_json"])
+                    if not isinstance(bindings, list) or len(bindings) != authorization.max_request_attempts:
+                        raise PersistenceValidationError("synthesis dispatch reservation stage set is malformed")
+                    bound_by_stage = {item.get("stage_id"): item for item in bindings if isinstance(item, dict)}
+                    auth_by_stage = {item.stage: item for item in authorization.stages}
+                    if (len(bound_by_stage) != len(bindings) or set(bound_by_stage) != set(auth_by_stage) or
+                            len(bound_by_stage) != len(bindings)):
+                        raise PersistenceValidationError("synthesis dispatch stage membership differs from authorization")
+                    current_binding = bound_by_stage.get(attempt.stage_id)
+                    if current_binding is None:
+                        raise PersistenceValidationError("synthesis dispatch stage is outside reserved membership")
+                    candidate_ids = current_binding.get("candidate_ids", [])
+                    if (not isinstance(candidate_ids, list) or len(candidate_ids) != len(set(candidate_ids)) or
+                            any(not isinstance(item, str) or len(item) != 64 or
+                                any(char not in "0123456789abcdef" for char in item) for item in candidate_ids) or
+                            authorization.workflow_role == "grounded_generation" and candidate_ids or
+                            authorization.workflow_role == "claim_verification" and not candidate_ids):
+                        raise PersistenceValidationError("synthesis dispatch candidate membership is malformed")
+                    for stage_id, stage_binding in bound_by_stage.items():
+                        stage_auth = auth_by_stage[stage_id]
+                        if (stage_binding.get("request_identity"), stage_binding.get("payload_identity")) != (
+                                stage_auth.initial_request_identity, stage_auth.initial_payload_identity):
+                            raise PersistenceValidationError("synthesis dispatch request differs from attached authorization")
+                    self._validate_synthesis_logical_ownership_in_tx(connection,
+                        workspace_id=attempt.workspace_id, workflow_id=authorization.workflow_id,
+                        role=authorization.workflow_role, stage_bindings=tuple(bindings),
+                        exclude_reservation_id=authorization.workflow_reservation_id)
             self._insert_manifest(connection, manifest, now_utc)
             existing_payload = connection.execute("SELECT payload_version,payload_body FROM research_payload_blobs WHERE workspace_id=? AND payload_identity=?",
                 (manifest.scope.workspace_id, payload.payload_identity)).fetchone()
@@ -1612,6 +1908,10 @@ class ResearchPersistence:
                 (target_stage, _timestamp(now_utc), outcome.workspace_id, operation_id, stage_id, expected_stage_version))
             if cursor.rowcount != 1 or stage_cursor.rowcount != 1:
                 raise PersistenceValidationError("completion checkpoint lost a guarded state transition")
+            if (operation_state in {"cancelled", "revoked", "expired"} or
+                    state_row["cancellation_requested"] or state_row["revocation_requested"]):
+                connection.execute("UPDATE research_stage_state SET state='skipped',state_version=state_version+1,updated_at_utc=? WHERE workspace_id=? AND operation_id=? AND state='pending'",
+                    (_timestamp(now_utc), outcome.workspace_id, operation_id))
             if provider_id is not None and cooldown_until_utc is not None:
                 _check_utc(cooldown_until_utc)
                 connection.execute("INSERT INTO research_provider_cooldowns VALUES (?,?,?) ON CONFLICT(provider_id) DO UPDATE SET cooldown_until_utc=CASE WHEN excluded.cooldown_until_utc>research_provider_cooldowns.cooldown_until_utc THEN excluded.cooldown_until_utc ELSE research_provider_cooldowns.cooldown_until_utc END,updated_at_utc=excluded.updated_at_utc",
@@ -1633,19 +1933,29 @@ class ResearchPersistence:
             workflow_attempt = connection.execute("SELECT workflow_id,reservation_id,estimated_tokens FROM research_workflow_attempts WHERE workspace_id=? AND attempt_id=?",
                 (workspace_id, attempt_id)).fetchone()
             if workflow_attempt is not None:
-                connection.execute("UPDATE research_workflows SET tokens_consumed=tokens_consumed-?,request_attempts=request_attempts-1,state_version=state_version+1,updated_at_utc=? WHERE workspace_id=? AND workflow_id=? AND tokens_consumed>=? AND request_attempts>=1",
+                workflow_cursor = connection.execute("UPDATE research_workflows SET tokens_reserved=tokens_reserved+?,tokens_consumed=tokens_consumed-?,requests_reserved=requests_reserved+1,request_attempts=request_attempts-1,state_version=state_version+1,updated_at_utc=? WHERE workspace_id=? AND workflow_id=? AND tokens_consumed>=? AND request_attempts>=1",
+                    (workflow_attempt["estimated_tokens"], workflow_attempt["estimated_tokens"],
+                     _timestamp(now_utc), workspace_id, workflow_attempt["workflow_id"],
+                     workflow_attempt["estimated_tokens"]))
+                if workflow_cursor.rowcount != 1:
+                    raise PersistenceValidationError("workflow accounting changed before unattempted dispatch refund")
+                reservation_cursor = connection.execute("UPDATE research_workflow_reservations SET tokens_charged=tokens_charged-?,requests_charged=requests_charged-1,updated_at_utc=? WHERE workspace_id=? AND workflow_id=? AND reservation_id=? AND operation_id=? AND state='attached' AND tokens_charged>=? AND requests_charged>=1",
                     (workflow_attempt["estimated_tokens"], _timestamp(now_utc), workspace_id,
-                     workflow_attempt["workflow_id"], workflow_attempt["estimated_tokens"]))
-                connection.execute("UPDATE research_workflow_reservations SET tokens_charged=tokens_charged-?,requests_charged=requests_charged-1,updated_at_utc=? WHERE workspace_id=? AND reservation_id=? AND tokens_charged>=? AND requests_charged>=1",
-                    (workflow_attempt["estimated_tokens"], _timestamp(now_utc), workspace_id,
-                     workflow_attempt["reservation_id"], workflow_attempt["estimated_tokens"]))
+                     workflow_attempt["workflow_id"], workflow_attempt["reservation_id"], operation_id,
+                     workflow_attempt["estimated_tokens"]))
+                if reservation_cursor.rowcount != 1:
+                    raise PersistenceValidationError("reservation accounting changed before unattempted dispatch refund")
             cursor = connection.execute("UPDATE research_operation_state SET state=?,request_attempts=request_attempts-1,reserved_tokens=reserved_tokens-?,state_version=state_version+1,updated_at_utc=? WHERE workspace_id=? AND operation_id=? AND state_version=? AND state IN ('in_flight','cancel_requested','revocation_requested') AND request_attempts=? AND reserved_tokens>=?",
                 (terminal_state, attempt["estimated_reserved_tokens"], _timestamp(now_utc), workspace_id, operation_id,
                  expected_operation_version, attempt["attempt_number"], attempt["estimated_reserved_tokens"]))
-            stage_cursor = connection.execute("UPDATE research_stage_state SET state='pending',state_version=state_version+1,updated_at_utc=? WHERE workspace_id=? AND operation_id=? AND stage_id=? AND state='in_flight' AND state_version=?",
-                (_timestamp(now_utc), workspace_id, operation_id, stage_id, expected_stage_version))
+            target_stage = "pending" if terminal_state == "authorized" else "skipped"
+            stage_cursor = connection.execute("UPDATE research_stage_state SET state=?,state_version=state_version+1,updated_at_utc=? WHERE workspace_id=? AND operation_id=? AND stage_id=? AND state='in_flight' AND state_version=?",
+                (target_stage, _timestamp(now_utc), workspace_id, operation_id, stage_id, expected_stage_version))
             if cursor.rowcount != 1 or stage_cursor.rowcount != 1:
                 raise PersistenceValidationError("unattempted reservation refund lost its guarded transition")
+            if terminal_state != "authorized":
+                connection.execute("UPDATE research_stage_state SET state='skipped',state_version=state_version+1,updated_at_utc=? WHERE workspace_id=? AND operation_id=? AND state='pending'",
+                    (_timestamp(now_utc), workspace_id, operation_id))
             connection.execute("DELETE FROM research_provider_window_events WHERE workspace_id=? AND attempt_id=?", (workspace_id, attempt_id))
             connection.execute("DELETE FROM research_provider_quota_events WHERE attempt_identity=?", (f"{workspace_id}:{attempt_id}",))
             connection.execute("DELETE FROM research_attempts WHERE workspace_id=? AND attempt_id=?", (workspace_id, attempt_id))
@@ -1681,6 +1991,8 @@ class ResearchPersistence:
                 (target, active_target, _timestamp(now_utc), workspace_id, operation_id, expected_state_version))
             if cursor.rowcount != 1:
                 raise PersistenceValidationError("operation stop request lost its guarded state transition")
+            connection.execute("UPDATE research_stage_state SET state='skipped',state_version=state_version+1,updated_at_utc=? WHERE workspace_id=? AND operation_id=? AND state='pending'",
+                (_timestamp(now_utc), workspace_id, operation_id))
         return expected_state_version + 1
 
     def mark_operation_expired(self, workspace_id: str, operation_id: str, *, expected_state_version: int,
@@ -1696,6 +2008,8 @@ class ResearchPersistence:
                 if current is None or current["state"] != "expired":
                     raise PersistenceValidationError("expiry transition failed its durable guard")
                 return int(current["state_version"])
+            connection.execute("UPDATE research_stage_state SET state='skipped',state_version=state_version+1,updated_at_utc=? WHERE workspace_id=? AND operation_id=? AND state='pending'",
+                (_timestamp(now_utc), workspace_id, operation_id))
         return expected_state_version + 1
 
     def claim_executor(self, owner_id: str, *, now_utc: datetime) -> None:
@@ -1730,8 +2044,11 @@ class ResearchPersistence:
                 "JOIN research_operations o USING(workspace_id,operation_id) JOIN research_authorizations a USING(workspace_id,authorization_id) "
                 "WHERE s.state='authorized' AND a.expires_at_utc<=?", (_timestamp(now_utc),)).fetchall()
             for item in expired:
-                connection.execute("UPDATE research_operation_state SET state='expired',state_version=state_version+1,updated_at_utc=? WHERE workspace_id=? AND operation_id=? AND state_version=?",
+                cursor = connection.execute("UPDATE research_operation_state SET state='expired',state_version=state_version+1,updated_at_utc=? WHERE workspace_id=? AND operation_id=? AND state_version=? AND state='authorized'",
                     (_timestamp(now_utc), item["workspace_id"], item["operation_id"], item["state_version"]))
+                if cursor.rowcount == 1:
+                    connection.execute("UPDATE research_stage_state SET state='skipped',state_version=state_version+1,updated_at_utc=? WHERE workspace_id=? AND operation_id=? AND state='pending'",
+                        (_timestamp(now_utc), item["workspace_id"], item["operation_id"]))
 
     def release_executor(self, owner_id: str) -> None:
         with self.database.transaction() as connection:

@@ -268,6 +268,7 @@ def test_cancellation_after_reservation_but_before_permit_refunds_and_cleans_pen
     state = scheduler.operation_state(operation)
     assert state.state == "cancelled" and state.request_attempts == 0 and state.reserved_tokens == 0
     assert scheduler._pending_approvals == {} and scheduler._events["groq"] == []
+    assert scheduler._persistence.load_stage("w", operation, "generate")[1].state == "skipped"
     assert calls == []
 
 
@@ -312,6 +313,7 @@ def test_expired_revoked_and_cancelled_authorizations_never_dispatch(tmp_path, s
     with pytest.raises(PermissionError):
         asyncio.run(scheduler.dispatch(operation_id=operation, stage="generate", manifest=manifest, request=request))
     assert scheduler.operation_state(operation).state == state
+    assert scheduler._persistence.load_stage("w", operation, "generate")[1].state == "skipped"
     assert calls == []
 
 
@@ -584,6 +586,7 @@ def test_asyncio_cancellation_before_permit_refunds_unattempted_reservation(tmp_
     assert state.state == "cancelled" and state.request_attempts == 0 and state.reserved_tokens == 0
     durable = scheduler._persistence.load_operation_state("w", second)
     assert durable.cancellation_requested and durable.state == "cancelled"
+    assert scheduler._persistence.load_stage("w", second, "generate")[1].state == "skipped"
     assert len(calls) == 1
 
 
@@ -1189,6 +1192,8 @@ def test_expiry_immediately_after_start_commit_refunds_before_transport(tmp_path
     assert durable.state == "expired" and durable.request_attempts == durable.reserved_tokens == 0
     with repo.database.connection() as connection:
         assert connection.execute("SELECT count(*) FROM research_attempts WHERE operation_id=?", (operation,)).fetchone()[0] == 0
+        assert connection.execute("SELECT state FROM research_stage_state WHERE workspace_id='w' AND operation_id=? AND stage_id='generate'",
+            (operation,)).fetchone()["state"] == "skipped"
         assert connection.execute("SELECT count(*) FROM research_provider_quota_events").fetchone()[0] == 0
 
 
