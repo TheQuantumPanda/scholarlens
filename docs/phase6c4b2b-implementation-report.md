@@ -1,0 +1,103 @@
+# Phase 6C.4b.2b implementation and acceptance report
+
+## Scope and state
+
+This checkpoint adds the `VerifiedSynthesisWorkflow` coordinator in `backend/src/scholarlens/core/verified_synthesis.py` on SQLite schema v9. It uses the existing grounded synthesis and claim verification workflows, shared verified-workflow ledger, transactional logical-work reservations, scheduler authorization, recovery, result association, and reservation release APIs. It adds no persistence schema, scheduler, retry policy, or accounting mechanism. Relationship verification and scientific finalization remain deferred.
+
+The coordinator and requested focused acceptance regressions are complete. Independent review remains pending. Mocked provider transport does not establish scientific accuracy.
+
+## Public contracts and behavior
+
+- `VerifiedSynthesisPreparation` binds the durable workflow, exact preparation, and optional exact synthesis execution plan.
+- `VerifiedSynthesisExecution` separates the grounded parent, generation and claim operational results, position and finding coverage, limitations, preparation status, and requested-operation coverage.
+- `SynthesisPositionCoverage` preserves every requested paper/aspect position, including positions with no findings.
+- `SynthesisClaimCoverage` preserves the authoritative candidate, finding identity and wording, paper/aspect, scientific conditions, limitations, canonical citations, result/diagnostic identity, scientific verdict, operational status, and limitation.
+- `SynthesisCoverageLimitation` records retrieval, representation, budget, capacity, authorization, cancellation, expiry, revocation, rate-limit, persistence, unknown-outcome, operation, and preparation limitations at workflow/position/finding scope.
+- The public entry points are `prepare_new`, `execute_new`, `start_existing`, `verify_existing`, and `recover_child`.
+
+`prepare_new` uses `prepare_grounded_synthesis` locally and persists exact ordered paper/aspect scope, optional topic identity, preparation and plan identities, and applicable preparation limits. Nonprepared statuses remain parentless and do not dispatch. Budget-limited preparation reports the configured token limit and states that the reservation exceeds it when the grounded preparation contract does not expose an exact required-token amount; no numeric requirement is invented.
+
+`execute_new` validates durable workflow, preparation, and plan identities. Its invocation-local authorization transform binds the exact generation role, request, payload, accounting, paper scope, reservation, stage, token ceiling, and scheduler receipt. Only a valid reopened candidate owned by that reservation can become the parent. Generation-only execution is supported. Claim verification has separate explicit authorization. Repeating generation cannot create a second provider attempt or logical reservation.
+
+`start_existing` reopens the exact authoritative synthesis and binds it through the existing atomic historical-result path. Reuse consumes no new inference requests/tokens and remains valid for a zero-finding parent.
+
+`verify_existing` reconstructs candidates from the reopened parent. Before planning it reconciles associations, durable stage results, operations, attempts, diagnostics, outcomes, and reservations. It recovers without dispatch by default, associates valid results with their exact original child, and excludes completed, attempted, unknown, and actively owned work from new plans. Bounded supplementary retrieval can be supplied through the existing `VerificationSupplementaryPlan` and search boundary; the expanded batch remains bound to its original candidate, stage, operation, authorization, and reservation. Remaining token/request capacity comes from durable workflow accounting and is also bounded by invocation limits.
+
+`recover_child` accepts only grounded-generation and claim-verification roles with exact workflow/operation/reservation ownership. It rejects pending grounded-generation continuation. Claim pending continuation delegates to the existing explicit child authorization policy. Valid durable results are associated without redispatch; invalid diagnostics remain operational failures. Existing unattached and terminal release APIs determine eligible refunds. Attempted and ambiguous work remains charged. Cleanup failures are attached to the primary exception; standalone cleanup failures propagate.
+
+## Requirement-to-evidence matrix
+
+| Acceptance area | Implementation | Coordinator and infrastructure evidence | Result / limitation |
+| --- | --- | --- | --- |
+| Local preparation, exact request/plan identity, absent vs supplied topic, explicit limits | `prepare_new`, `execute_new`, `_preparation_limitations` | `test_synthesis_request_preserves_absent_and_supplied_topic`; `test_execution_contract_rejects_zero_and_invalid_ceilings`; `test_nonprepared_generation_outcomes_remain_local_and_have_no_parent_or_inventory` (4 statuses) | Insufficient evidence, representation, capacity, and budget outcomes preserve actual status, expose scoped limitations, create no parent/inventory, and do not dispatch. |
+| Authorized generation, exact association, duplicate ownership, denial and diagnostics | `execute_new`, `_associate_generation`, shared reservation binder | `test_end_to_end_coordinator_authorizes_and_accounts_for_generation_and_claims`; `test_generation_authorization_denial_releases_unattached_capacity_without_dispatch`; `test_repeated_generation_denial_uses_distinct_released_reservations`; `test_duplicate_generation_cannot_create_a_second_coordinator_reservation`; `test_invalid_generation_diagnostic_is_not_parent_and_recovery_does_not_replay`; `test_generation_cleanup_failure_preserves_primary_exception_and_accounting`; `test_generation_idempotency_and_distinct_ownership` | Denial has zero transport calls and releases unattached capacity. Invalid diagnostics never become parents. After authorization denial releases an unattached generation reservation, a later explicit invocation allocates a fresh reservation ID. Completed-parent repeats remain protected by shared logical ownership and cannot regenerate. |
+| Historical synthesis reuse | `start_existing`, `_parent`, `open_saved_synthesis`, `reuse_historical_result` | `test_historical_reuse_is_zero_cost_and_zero_finding_parent_stays_valid`; `test_populated_historical_parent_reuses_exact_findings_then_verifies_separately`; `test_historical_synthesis_scope_and_parent_ownership_validation`; `test_r1_historical_reuse_is_atomic_and_rolls_back_on_validation_or_association_failure` | Exact identity/scope reuse, zero new inference accounting, and valid empty parent are covered. |
+| Individual claim authorization and scientific/operational separation | `verify_existing`, `_record_claim_result_outcomes`, `_coverage` | `test_denied_claim_authorization_keeps_parent_and_later_continues_without_regeneration`; `test_unsupported_and_insufficient_verdicts_remain_scientific_results`; `test_invalid_claim_diagnostic_is_operational_and_never_replayed`; `test_unknown_claim_outcome_is_charged_and_never_replayed` | Supported, unsupported, insufficient evidence, invalid response, authorization denial, and unknown outcomes remain distinct. |
+| Cumulative token/request ceilings and invocation limits | `verify_existing`, shared workflow ledger and claim planner | `test_request_ceiling_includes_generation_and_leaves_claims_unattempted`; `test_token_ceiling_after_generation_does_not_reverify_or_invent_verdicts`; `test_denied_claim_authorization_keeps_parent_and_later_continues_without_regeneration`; `test_token_ceiling_counts_reconciled_usage_across_distinct_child_authorizations` | Generation consumption counts toward both ceilings. Unattempted findings have no scientific verdict; capacity limitations are exposed. |
+| Supplementary-expanded continuation ownership | `verify_existing` passes the existing supplementary plan/search into `plan_verification_batches`; `ClaimVerificationWorkflow.execute` retains the operation | `test_supplementary_expansion_stays_in_original_claim_reservation`; `test_supplementary_groq_execution_consent_reopening_and_premise_without_retrieval_index` | Actual same-paper supplementary expansion is authorized once, remains in the original reservation/stage, and is not replayed on repeated coordinator invocation. |
+| Completed/unassociated response recovery and persistence checkpoint failure | `recover_child`, `_reconcile_claims`, `_associate_claims` | `test_completed_unassociated_generation_and_claim_results_recover_idempotently`; `test_generation_application_persistence_failure_recovers_and_associates_without_redispatch`; `test_claim_application_persistence_failure_recovers_via_reconciliation_and_recover_child`; `test_claim_association_checkpoint_failure_recovers_original_result_without_dispatch`; `test_partial_multistage_checkpoint_recovery_associates_completed_stage_then_continues`; `test_completed_generation_response_recovers_without_redispatch_and_associates_exactly`; `test_completed_claim_response_recovers_persisted_result_without_redispatch` | Coordinator recovers and associates durable results against original ownership without another provider call. Cleanup failure remains observable without replacing the primary association failure. |
+| Cancellation, expiry, revocation, partial release, unknown charge preservation | `_release_unattached`, `_release_eligible_reservations`, shared lifecycle release methods | `test_terminal_zero_attempt_claim_operation_releases_only_unused_reservation`; `test_terminal_partial_claim_batches_release_only_unattempted_stages` (cancel/revoke/expire); `test_partial_multistage_checkpoint_recovery_associates_completed_stage_then_continues`; `test_partially_attempted_release_only_releases_unattempted_stage`; `test_revocation_and_expiry_terminalize_unattempted_stages_for_release`; `test_unknown_claim_outcome_is_charged_and_never_replayed` | Attempted stage charge is retained; eligible unattempted capacity is released; fresh explicit work can continue without redoing completed stages. No historical repair occurs. |
+| Complete positions/findings and propositions without inference | `_coverage`, `_preparation_limitations`, `_parent` | `test_end_to_end_coordinator_authorizes_and_accounts_for_generation_and_claims`; `test_coverage_contract_keeps_empty_positions_and_unexecuted_claims_distinct`; `test_historical_reuse_is_zero_cost_and_zero_finding_parent_stays_valid`; `test_authoritative_synthesis_candidates_preserve_content_and_stable_reopening`; `test_zero_finding_synthesis_parent_handled_without_fabricating_candidates` | Empty positions remain; candidate and evidence identities, conditions, limitations, and relationship premises remain intact. Invalid/unknown outcomes carry no verdict. Reconstruction uses durable data only. |
+| Checkpoint consistency and deferred boundary | `_advance`, `verify_existing`, `recover_child` | End-to-end and partial/recovery coordinator tests above; `test_workflow_completion_reconciliation_is_idempotent`; `test_authoritative_finalization_preserves_inventory_and_partial_coverage` (shared contract boundary) | Coordinator advances only grounded/claim checkpoints. It does not execute relationship verification or finalization. Claim operational completion does not imply universal support. |
+
+Infrastructure-level tests establish shared transaction, ownership, abort, release, and scheduler policy. Coordinator tests above establish the coordinator invokes those contracts on real SQLite state. No duplicate schema or accounting path was introduced.
+
+## Verification
+
+Pre-correction evidence (historical; not a substitute for the targeted correction run below):
+
+- Initial combined synthesis run: **83 passed, 1 failed** because of an unsupported-aspect fixture; the fixture was corrected afterward.
+- Earlier sibling workflow run: **122 passed in 1116.97 seconds**; this broad run was not repeated.
+- Functional-completion coordinator run: **17 passed in 35.88 seconds**.
+- Functional-completion ownership/release selection: **3 passed in 2.04 seconds**.
+
+Final acceptance regression:
+
+- Run A command: `uv run --locked --offline pytest -q tests/test_verified_synthesis.py tests/test_grounded_synthesis.py tests/test_verified_synthesis_inventory.py tests/test_synthesis_logical_ownership.py --durations=10` — **109 passed, 0 failed, 0 skipped, no warnings in 415.46 seconds (0:06:55)**, exit 0. Slowest cases were the supplementary coordinator case (50.26s) and two authoritative persistence cases (89.55s and 84.33s).
+- Run B command: `uv run --locked --offline pytest -q tests/test_verification_workflow.py::test_verification_workflow_consent_denial_empty_and_prep_failed_plans tests/test_verification_workflow.py::test_recovery_terminal_states_unknown_outcome_and_explicit_continuation tests/test_verification_workflow.py::test_stage_scoped_reopening_and_partial_recovery_when_other_batch_unavailable tests/test_verification_workflow.py::test_supplementary_groq_execution_consent_reopening_and_premise_without_retrieval_index tests/test_verified_workflow.py::test_reservation_is_exact_idempotent_and_enforces_both_ceilings tests/test_verified_workflow.py::test_unattached_unused_reservation_is_released_from_durable_state tests/test_verified_workflow.py::test_token_ceiling_counts_reconciled_usage_across_distinct_child_authorizations tests/test_verified_workflow.py::test_unknown_workflow_child_recovery_retains_charge_and_never_replays tests/test_verified_qa.py::test_denied_claim_authorization_preserves_grounded_answer_and_allows_continuation tests/test_verified_qa.py::test_recovery_of_completed_unassociated_child_results_and_pending_operations tests/test_verified_analysis.py::test_claim_authorization_denial_preserves_completed_analysis_and_allows_continuation tests/test_verified_analysis.py::test_recovery_of_completed_unassociated_analysis_and_claim_results_without_transport` — **12 passed, 0 failed, 0 skipped, no warnings in 171.79 seconds (0:02:51)**, exit 0.
+- The coordinator module is included in Run A; a preceding module-only run recorded **29 passed** before the final duplicate-generation case was added.
+
+Final static checks:
+
+- Locked offline compileall for the three changed Python files: exit 0.
+- `git diff --check` and explicit whitespace/final-newline checks for modified and untracked files: exit 0, no findings.
+
+## Targeted audit corrections and verification
+
+- **Finding 1:** `_coverage` now gives an associated authoritative result precedence over a durable pre-dispatch candidate outcome when deriving current finding limitation. Historical outcome rows remain untouched. `test_denied_claim_authorization_keeps_parent_and_later_continues_without_regeneration` verifies initial denial, later supported results, intact denial history, no stale limitation in repeated coverage, and no extra provider call.
+- **Finding 2:** `_preparation_limitations` includes the configured limit and uses “requires a reservation exceeding the configured token limit” when `GroundedSynthesisPreparation.accounting` is `None`. It does not calculate an approximate token amount. The actual budget-limited case asserts the exact wording, parentless inventory, zero calls, and no ledger reservations.
+- **Finding 3:** `execute_new` uses attempt-suffixed reservation identities only after durable proof that the deterministic base reservation is released and unattached. Original released rows remain unchanged. Repeated denials release distinct reservations; a later explicit authorization completes once; after parent association, another execution is blocked by shared ownership.
+- **Constructor compatibility:** `__init__` now requires synthesis persistence, claim persistence, repository, scheduler, and coordinator persistence to share the same database/repository boundaries. The mismatch test uses a separate SQLite repository.
+- **Outcome recording:** Removed the identical duplicate branch. `awaiting_persistence` is no longer recorded as `operational_failure`; the durable completed response remains recoverable, with no fabricated attempt outcome or scientific verdict.
+- **Recovery A1:** `test_generation_application_persistence_failure_recovers_and_associates_without_redispatch` fails the actual application-result save after transport response completion, then verifies direct recovery, stable result identity, exact parent association, and unchanged charges/call count.
+- **Recovery A2:** `test_claim_application_persistence_failure_recovers_via_reconciliation_and_recover_child` fails the real claim bundle save, verifies no result/verdict before recovery, then exercises `verify_existing` reconciliation and direct repeated `recover_child` with unchanged calls and accounting.
+- **Additional acceptance:** `test_populated_historical_parent_reuses_exact_findings_then_verifies_separately` exercises populated historical reuse. `test_partial_multistage_checkpoint_recovery_associates_completed_stage_then_continues` establishes completed-stage association and idempotent recovery; actual continuation of remaining eligible stages is covered by `test_terminal_partial_claim_batches_release_only_unattempted_stages`. Direct preparation ceiling tests and `test_zero_claim_request_invocation_limit_preserves_parent_without_dispatch` cover invalid workflow ceilings and valid invocation zero.
+
+Implementer correction-pass verification (historical):
+
+- `uv run --locked --offline pytest -q tests/test_verified_synthesis.py --durations=10`: **40 passed, 0 failed, 0 skipped in 136.28 seconds (0:02:16)**, exit 0.
+- `uv run --locked --offline pytest -q tests/test_synthesis_logical_ownership.py::test_generation_idempotency_and_distinct_ownership tests/test_synthesis_logical_ownership.py::test_attached_terminal_zero_attempt_release_allows_fresh_reservation tests/test_synthesis_logical_ownership.py::test_completed_generation_response_recovers_without_redispatch_and_associates_exactly tests/test_synthesis_logical_ownership.py::test_completed_claim_response_recovers_persisted_result_without_redispatch tests/test_verified_synthesis_inventory.py::test_synthesis_continuation_and_historical_claim_reopening_compatibility tests/test_verified_synthesis_inventory.py::test_historical_synthesis_scope_and_parent_ownership_validation tests/test_verified_synthesis_inventory.py::test_r1_historical_reuse_is_atomic_and_rolls_back_on_validation_or_association_failure --durations=7`: **7 passed, 0 failed, 0 skipped in 15.45 seconds**, exit 0.
+- Static checks passed for that correction pass.
+
+## Final independent acceptance verification
+
+The final targeted independent re-audit verdict is **APPROVED WITH NON-BLOCKING LIMITATIONS**. It confirmed that the three reported coordinator defects are resolved; no mandatory production correction remains. This is an independent acceptance result, separate from the implementer-run historical results above. The checkpoint is not committed.
+
+- Complete coordinator module: **40 passed** in **146.70 seconds**, with zero failures, skips, or warnings.
+- Targeted infrastructure regression: **7 passed** in **16.84 seconds**, with zero failures, skips, or warnings.
+- Three isolated SQLite checks passed in approximately **11 seconds**.
+- Compileall and tracked/untracked whitespace checks passed.
+
+Three coordinator regression gaps were accepted as non-blocking and deferred to Phase 6C.4b.4:
+
+1. A dedicated grounded-generation association-failure injection test.
+2. A combined partial multistage recovery followed by explicit continuation test. Existing tests separately establish completed-stage association/idempotent recovery and continuation of eligible unattempted stages.
+3. A direct coordinator-level `topic=None` preparation and execution test.
+
+The accepted limitations remain: transport is mocked, so scientific accuracy has not been empirically evaluated; relationship verification execution, automatic relationship discovery, consensus/disagreement classification, premise finalization, and deterministic scientific finalization remain deferred. The advisory claim-verification-complete marker remains non-blocking: it does not prevent legitimate continuation or establish scientific completeness.
+
+## Known limitations and deferred work
+
+- Transport is mocked; scientific accuracy was not empirically evaluated.
+- Relationship verification execution, automatic relationship discovery, consensus/disagreement classification, premise finalization, and deterministic scientific finalization remain Phase 6C.4b.3/6C.4c work.
+- Independent acceptance is complete with non-blocking limitations; the three remaining regression gaps above are deferred to Phase 6C.4b.4.

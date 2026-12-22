@@ -119,12 +119,33 @@ def _build_synthesis_env(
     with_relationships: bool = True,
     malformed_response: bool = False,
     bind_new_workflow: bool = False,
+    supplementary_evidence: bool = False,
+    representation_limited: bool = False,
+    allow_nonprepared: bool = False,
 ):
     repo, search, _old_consent, old_scheduler, _old_qa, _old_plan, _old_calls = _qa_system(
         tmp_path / "base", task_kind="cross_paper", paper_count=2
     )
     bindings = tuple(search.bindings)
     paper_ids = tuple(item.paper_id for item in bindings)
+    if supplementary_evidence:
+        from test_claim_verification import _add_paper_with_multimodal_evidence
+        replacement_bindings = []
+        replacement_candidates = []
+        for paper_id in paper_ids:
+            _doc, _snap, _items, binding, candidates = _add_paper_with_multimodal_evidence(
+                repo, paper_id, extraction_revision="supplementary",
+                with_table_crop=not representation_limited, with_table_cells=not representation_limited,
+                with_figure=not representation_limited)
+            replacement_bindings.append(binding)
+            if representation_limited:
+                replacement_candidates.extend(value for value in candidates.values()
+                    if next(item for item in _items if item.evidence_id == value.evidence_id).modality == "table")
+            else:
+                replacement_candidates.extend(candidates.values())
+        bindings = tuple(replacement_bindings)
+        search.bindings = bindings
+        search.candidates = tuple(replacement_candidates)
     request = SynthesisRequest(
         workspace_id="w",
         paper_ids=paper_ids,
@@ -290,7 +311,7 @@ def _build_synthesis_env(
         limits=_limits(),
         reservation_limit=100_000,
     )
-    assert prep.status == "prepared"
+    assert prep.status == "prepared" or allow_nonprepared
     state["preparation"] = prep
     syn_workflow = GroundedSynthesisWorkflow(
         repository=repo,
@@ -306,7 +327,8 @@ def _build_synthesis_env(
         persistence=persistence,
         monotonic=lambda: state["time"],
     )
-    plan = syn_workflow.execution_plan(prep, reservation_limit=100_000, authorization_expires_at=500.0)
+    plan = (syn_workflow.execution_plan(prep, reservation_limit=100_000, authorization_expires_at=500.0)
+            if prep.status == "prepared" else None)
 
     workflow_contract = None
     reservation_id = None
@@ -368,8 +390,10 @@ def _build_synthesis_env(
                 role="grounded_parent",
                 operation_id=executed.operation_id,
             )
-    else:
+    elif plan is not None:
         executed = asyncio.run(syn_workflow.execute(plan))
+    else:
+        executed = None
 
     return {
         "repo": repo,
