@@ -9,8 +9,12 @@ import pytest
 
 from scholarlens.adapters.groq import GroqGenerationError
 from scholarlens.core.accounting import accounting_identity
+from scholarlens.core.relationship_verification import (
+    RelationshipCandidateInput, RelationshipProposition, plan_relationship_batches,
+)
 from scholarlens.core.verified_workflow import (
-    WorkflowStageBinding, create_verified_workflow, reserve_workflow_operation,
+    WorkflowStageBinding, create_verified_workflow, register_relationship_proposition,
+    reserve_workflow_operation,
 )
 from scholarlens.storage.assets import AssetStore
 from scholarlens.storage.database import SQLiteDatabase
@@ -18,9 +22,13 @@ from scholarlens.storage.research import PersistenceValidationError, ResearchPer
 from scholarlens.storage.repository import LocalRepository
 from test_typed_research_inference import _client, _ok, _schedule
 from test_verified_synthesis_inventory import (
-    _build_synthesis_env, _reserve_and_execute_claims, _start_existing_synthesis_workflow,
+    _build_synthesis_env, _limits, _reserve_and_execute_claims, _start_existing_synthesis_workflow,
     _synthesis_contract, candidates_from_persisted_result,
 )
+from test_relationship_verification import (
+    _RelationshipConsent, _build_relationship_scheduler_and_workflow, _valid_decision,
+)
+from test_verification_workflow import _mock_groq_registration
 
 
 def _env(tmp_path, *, token_ceiling=100_000, request_ceiling=20):
@@ -45,6 +53,7 @@ def _reserve(p, wf, key, role, binding, *, purpose=None):
     return p.reserve_verified_workflow_child(workspace_id=wf.workspace_id,
         workflow_id=wf.workflow_id, reservation_id=key * 64, role=role,
         purpose=purpose or ("grounded_synthesis:v1:test" if role == "grounded_generation"
+            else "relationship_verification:v1:test" if role == "relationship_verification"
             else "claim_verification:v1:test"), paper_ids=wf.paper_ids,
         stage_bindings=tuple(binding))
 
@@ -108,6 +117,166 @@ def _schedule_synthesis_claim(base, workflow, reservation_id, candidates, handle
     return scheduler, operation_id, client
 
 
+def _relationship_env(tmp_path):
+    base = _build_synthesis_env(tmp_path, bind_new_workflow=True, with_relationships=True)
+    workflow = base["workflow_contract"]
+    candidates = candidates_from_persisted_result(
+        base["persistence"], "w", base["executed"].result_id, "grounded_synthesis")
+    _reserve_and_execute_claims(base, workflow, candidates)
+    claim_by_location = {}
+    from scholarlens.core.verification_workflow import open_saved_verification_claim
+    for row in base["persistence"].workflow_results("w", workflow.workflow_id, role="claim_verification"):
+        claim = open_saved_verification_claim(base["persistence"], "w", row["result_id"])
+        claim_by_location[claim.candidate.finding_location] = row["result_id"]
+
+    saved = base["executed"]
+    requests = []
+    for proposition in saved.candidate.relationships:
+        premise_ids = tuple(claim_by_location[
+            f"aspects.{proposition.aspect_id}.findings_by_id.{finding_id}"]
+            for finding_id in proposition.premise_finding_ids)
+        requests.append(RelationshipCandidateInput(premise_result_ids=premise_ids,
+            proposition=RelationshipProposition(kind=proposition.kind, text=proposition.text,
+                scientific_scope=proposition.scientific_scope,
+                material_dimensions=proposition.material_dimensions,
+                target_dimensions=proposition.target_dimensions)))
+
+    plan_box = {}
+    calls = []
+    mode = {"response": "valid"}
+    def relationship_handler(request):
+        calls.append(request)
+        if mode["response"] == "unknown":
+            from httpx import Response
+            return Response(503, json={"error": "synthetic unknown remote outcome"})
+        if mode["response"] == "invalid":
+            return _ok(request, "{\"decisions\": []}")
+        plan = plan_box["plan"]
+        batch = plan.batches[0]
+        decisions = []
+        for alias in batch.relationship_aliases:
+            allowed = tuple(sorted({evidence_alias for item in batch.permissions
+                if item.relationship_alias == alias for evidence_alias in item.permitted_aliases}))
+            decisions.append(_valid_decision(alias, allowed))
+        return _ok(request, json.dumps({"decisions": decisions}))
+
+    registration = _mock_groq_registration(relationship_handler, name="synthesis-relationship-ownership")
+    consent = _RelationshipConsent()
+    scheduler, relationship_workflow = _build_relationship_scheduler_and_workflow(
+        base["repo"], consent, (registration,))
+    plans = []
+    registered = []
+    for input_item in requests:
+        plan = plan_relationship_batches(persistence=base["persistence"], workspace_id="w",
+            candidates=(input_item,), configuration_identity=registration.configuration_identity,
+            scheduler=scheduler, limits=_limits(), aggregate_token_budget=200_000,
+            paper_ids=workflow.paper_ids)
+        candidate = plan.outcomes[0].candidate
+        assert candidate is not None
+        register_relationship_proposition(base["persistence"], workflow, candidate)
+        plans.append(plan)
+        registered.append(candidate)
+    plan_box["plan"] = plans[0]
+    base["scheduler"].release_executor()
+    return {**base, "relationship_workflow": relationship_workflow,
+        "relationship_scheduler": scheduler, "relationship_registration": registration,
+        "relationship_consent": consent, "relationship_plans": tuple(plans),
+        "relationship_candidates": tuple(registered), "relationship_calls": calls,
+        "relationship_plan_box": plan_box, "relationship_mode": mode}
+
+
+def _relationship_stage_binding(plan, candidate):
+    from scholarlens.core.relationship_workflow import relationship_stage_id
+    batch = next(batch for batch in plan.batches if candidate in batch.candidates)
+    return WorkflowStageBinding(stage_id=relationship_stage_id(batch.batch_index),
+        request_identity=batch.request.request_identity, payload_identity=batch.payload.payload_identity,
+        accounting_identity=accounting_identity(batch.accounting),
+        reserved_tokens=batch.accounting.total_token_reservation,
+        candidate_ids=(candidate.candidate_id,)).model_dump(mode="json")
+
+
+def _execute_relationship(env, *, after_bind=None, inject_dispatch_conflict=False,
+                          mutate_dispatch_binding=None, stop_before_dispatch=False):
+    from scholarlens.core.relationship_workflow import relationship_stage_id
+    plan = env["relationship_plans"][0]
+    candidate = env["relationship_candidates"][0]
+    reservation_id = "c" * 64
+    scheduler = env["relationship_scheduler"]
+    original_dispatch = scheduler.dispatch
+    async def dispatch(*args, **kwargs):
+        try:
+            if stop_before_dispatch:
+                scheduler.cancel(kwargs["operation_id"])
+            if inject_dispatch_conflict:
+                _insert_legacy_conflict(env["persistence"], env["workflow_contract"].workflow_id,
+                    "c" * 64, "d" * 64)
+            if mutate_dispatch_binding is not None:
+                with env["persistence"].database.transaction() as connection:
+                    reservation = connection.execute(
+                        "SELECT role,stage_bindings_json FROM research_workflow_reservations "
+                        "WHERE workspace_id='w' AND workflow_id=? AND reservation_id=?",
+                        (env["workflow_contract"].workflow_id, "c" * 64)).fetchone()
+                    bindings = json.loads(reservation["stage_bindings_json"])
+                    if mutate_dispatch_binding == "candidate":
+                        bindings[0]["candidate_ids"] = ["f" * 64]
+                    elif mutate_dispatch_binding == "role":
+                        connection.execute("UPDATE research_workflow_reservations SET role='claim_verification' "
+                            "WHERE workspace_id='w' AND workflow_id=? AND reservation_id=?",
+                            (env["workflow_contract"].workflow_id, "c" * 64))
+                    if mutate_dispatch_binding == "candidate":
+                        connection.execute("UPDATE research_workflow_reservations SET stage_bindings_json=? "
+                            "WHERE workspace_id='w' AND workflow_id=? AND reservation_id=?",
+                            (json.dumps(bindings, sort_keys=True, separators=(",", ":")),
+                             env["workflow_contract"].workflow_id, "c" * 64))
+            return await original_dispatch(*args, **kwargs)
+        except Exception as exc:
+            env["dispatch_exception"] = f"{type(exc).__name__}: {exc}"
+            raise
+    scheduler.dispatch = dispatch
+    for persistence in (env["relationship_workflow"].persistence,
+                        env["relationship_scheduler"]._persistence):
+        original_checkpoint = persistence.checkpoint_dispatch_start
+        def checkpoint(*args, _original=original_checkpoint, **kwargs):
+            try:
+                return _original(*args, **kwargs)
+            except Exception as exc:
+                env["dispatch_error"] = f"{type(exc).__name__}: {exc}"
+                raise
+        persistence.checkpoint_dispatch_start = checkpoint
+
+    def bind(authorization, exact_plan):
+        stage_bindings = []
+        for batch in exact_plan.batches:
+            stage_bindings.append(WorkflowStageBinding(
+                stage_id=relationship_stage_id(batch.batch_index),
+                request_identity=batch.request.request_identity,
+                payload_identity=batch.payload.payload_identity,
+                accounting_identity=accounting_identity(batch.accounting),
+                reserved_tokens=batch.accounting.total_token_reservation,
+                candidate_ids=tuple(item.candidate_id for item in batch.candidates)))
+        bound = reserve_workflow_operation(env["persistence"], authorization,
+            workflow_id=env["workflow_contract"].workflow_id,
+            role="relationship_verification", reservation_id=reservation_id,
+            stages=tuple(stage_bindings))
+        if after_bind is not None:
+            after_bind(reservation_id)
+        return bound
+
+    result = asyncio.run(env["relationship_workflow"].execute(plan,
+        authorization_expires_at=500.0, authorization_transform=bind))
+    if result.operation_id:
+        reservation = next(item for item in env["persistence"].workflow_record(
+            "w", env["workflow_contract"].workflow_id)["reservations"]
+            if item["reservation_id"] == reservation_id)
+        for item in result.candidate_results:
+            if item.result_id:
+                env["persistence"].associate_verified_workflow_result(workspace_id="w",
+                    workflow_id=env["workflow_contract"].workflow_id,
+                    reservation_id=reservation["reservation_id"], result_id=item.result_id,
+                    role="relationship_verification", operation_id=result.operation_id)
+    return result, reservation_id
+
+
 def test_generation_idempotency_and_distinct_ownership(tmp_path):
     base, wf = _env(tmp_path)
     p = base["persistence"]
@@ -115,6 +284,222 @@ def test_generation_idempotency_and_distinct_ownership(tmp_path):
     _reserve(p, wf, "1", "grounded_generation", [_binding()])
     with pytest.raises(ResearchPersistenceConflict, match="already owned or attempted"):
         _reserve(p, wf, "2", "grounded_generation", [_binding(suffix="4")])
+
+
+def test_synthesis_relationship_reservations_are_candidate_scoped_and_transactional(tmp_path):
+    env = _relationship_env(tmp_path)
+    p, wf = env["persistence"], env["workflow_contract"]
+    first, second = env["relationship_candidates"]
+    first_binding = _relationship_stage_binding(env["relationship_plans"][0], first)
+    second_binding = _relationship_stage_binding(env["relationship_plans"][1], second)
+    peer = ResearchPersistence(p.repository)
+
+    _reserve(p, wf, "1", "relationship_verification", [first_binding])
+    before = p.workflow_record("w", wf.workflow_id)
+    # Exact same reservation content remains idempotent.
+    _reserve(p, wf, "1", "relationship_verification", [first_binding])
+    assert p.workflow_record("w", wf.workflow_id) == before
+
+    with pytest.raises(ResearchPersistenceConflict, match="relationship candidate already has protected ownership"):
+        _reserve(peer, wf, "2", "relationship_verification", [first_binding])
+    assert p.workflow_record("w", wf.workflow_id) == before
+
+    # Independent candidates remain available, and a claim reservation does not
+    # conflict with the same canonical ID in the relationship role.
+    _reserve(p, wf, "3", "relationship_verification", [second_binding])
+    _reserve(p, wf, "4", "claim_verification", [_binding(ids=(first.candidate_id,))])
+
+    # A candidate appearing in only one side of a multi-candidate reservation
+    # still conflicts, proving partial overlap is rejected.
+    merged = dict(first_binding)
+    merged["candidate_ids"] = [first.candidate_id, second.candidate_id]
+    with pytest.raises(ResearchPersistenceConflict, match="relationship candidate already has protected ownership"):
+        _reserve(p, wf, "5", "relationship_verification", [merged])
+
+
+def test_synthesis_relationship_candidate_must_be_registered_to_same_workflow(tmp_path):
+    env = _relationship_env(tmp_path)
+    p, wf = env["persistence"], env["workflow_contract"]
+    candidate = env["relationship_candidates"][0]
+    binding = _relationship_stage_binding(env["relationship_plans"][0], candidate)
+    binding["candidate_ids"] = ["f" * 64]
+    with pytest.raises(PersistenceValidationError, match="not registered to this workflow"):
+        _reserve(p, wf, "a", "relationship_verification", [binding])
+
+
+def test_synthesis_relationship_stage_requires_nonempty_candidate_membership(tmp_path):
+    env = _relationship_env(tmp_path)
+    p, wf = env["persistence"], env["workflow_contract"]
+    binding = dict(_relationship_stage_binding(env["relationship_plans"][0],
+        env["relationship_candidates"][0]))
+    binding["candidate_ids"] = []
+    with pytest.raises(PersistenceValidationError, match="requires candidate membership"):
+        _reserve(p, wf, "b", "relationship_verification", [binding])
+
+
+def test_safely_released_unattached_relationship_candidate_can_be_reserved_again(tmp_path):
+    env = _relationship_env(tmp_path)
+    p, wf = env["persistence"], env["workflow_contract"]
+    candidate = env["relationship_candidates"][0]
+    binding = _relationship_stage_binding(env["relationship_plans"][0], candidate)
+    _reserve(p, wf, "1", "relationship_verification", [binding])
+    before = p.workflow_record("w", wf.workflow_id)
+    p.release_unattached_workflow_reservation("w", wf.workflow_id, "1" * 64)
+    after = p.workflow_record("w", wf.workflow_id)
+    assert after["tokens_reserved"] == before["tokens_reserved"] - binding["reserved_tokens"]
+    assert after["requests_reserved"] == before["requests_reserved"] - 1
+    _reserve(ResearchPersistence(env["repo"]), wf, "2", "relationship_verification", [binding])
+
+
+def test_attached_terminal_zero_attempt_relationship_stage_releases_and_can_be_reserved_again(tmp_path):
+    env = _relationship_env(tmp_path)
+    p, wf = env["persistence"], env["workflow_contract"]
+    candidate = env["relationship_candidates"][0]
+    binding = _relationship_stage_binding(env["relationship_plans"][0], candidate)
+    result, reservation_id = _execute_relationship(env, stop_before_dispatch=True)
+    assert result.operation_id is not None
+    assert not env["relationship_calls"]
+    with p.database.connection() as connection:
+        before = tuple(connection.execute("SELECT tokens_reserved,tokens_consumed,requests_reserved,request_attempts "
+            "FROM research_workflows WHERE workspace_id='w' AND workflow_id=?", (wf.workflow_id,)).fetchone())
+        assert connection.execute("SELECT state FROM research_stage_state WHERE workspace_id='w' AND operation_id=?",
+            (result.operation_id,)).fetchone()["state"] == "skipped"
+        assert connection.execute("SELECT COUNT(*) FROM research_attempts WHERE workspace_id='w' AND operation_id=?",
+            (result.operation_id,)).fetchone()[0] == 0
+    p.release_terminal_workflow_reservation("w", wf.workflow_id, reservation_id)
+    with p.database.connection() as connection:
+        after = tuple(connection.execute("SELECT tokens_reserved,tokens_consumed,requests_reserved,request_attempts "
+            "FROM research_workflows WHERE workspace_id='w' AND workflow_id=?", (wf.workflow_id,)).fetchone())
+    assert after[0] == before[0] - binding["reserved_tokens"]
+    assert after[1] == before[1] and after[2] == before[2] - 1 and after[3] == before[3]
+    _reserve(ResearchPersistence(env["repo"]), wf, "3", "relationship_verification", [binding])
+
+
+def test_valid_synthesis_relationship_dispatch_uses_registered_contract_and_scheduler(tmp_path):
+    env = _relationship_env(tmp_path)
+    result, reservation_id = _execute_relationship(env)
+    assert result.status == "completed", (env.get("dispatch_error"), env.get("dispatch_exception"), result.reason,
+        tuple(item.reason for item in result.candidate_results))
+    assert result.operation_id is not None
+    assert len(env["relationship_calls"]) == 1
+    authorization = env["persistence"].load_authorization("w",
+        env["persistence"].load_operation_contract("w", result.operation_id).authorization_id)
+    assert authorization.workflow_role == "relationship_verification"
+    assert authorization.purpose.startswith("relationship_verification:v1:")
+    reservation = next(item for item in env["persistence"].workflow_record(
+        "w", env["workflow_contract"].workflow_id)["reservations"]
+        if item["reservation_id"] == reservation_id)
+    assert reservation["state"] == "attached"
+    assert env["persistence"].workflow_results("w", env["workflow_contract"].workflow_id,
+        role="relationship_verification")
+
+
+def test_synthesis_relationship_attachment_rejects_preexisting_conflict_atomically(tmp_path):
+    env = _relationship_env(tmp_path)
+    p, wf = env["persistence"], env["workflow_contract"]
+    with p.database.connection() as connection:
+        before_auths = connection.execute("SELECT COUNT(*) FROM research_authorizations WHERE workspace_id='w'").fetchone()[0]
+        before_ops = connection.execute("SELECT COUNT(*) FROM research_operations WHERE workspace_id='w'").fetchone()[0]
+
+    attached_baseline = {}
+    def inject(reservation_id):
+        attached_baseline["record"] = p.workflow_record("w", wf.workflow_id)
+        _insert_legacy_conflict(p, wf.workflow_id, reservation_id, "d" * 64)
+
+    result, reservation_id = _execute_relationship(env, after_bind=inject)
+    assert result.operation_id is None
+    assert not env["relationship_calls"]
+    with p.database.connection() as connection:
+        after_auths = connection.execute("SELECT COUNT(*) FROM research_authorizations WHERE workspace_id='w'").fetchone()[0]
+        after_ops = connection.execute("SELECT COUNT(*) FROM research_operations WHERE workspace_id='w'").fetchone()[0]
+    after = p.workflow_record("w", wf.workflow_id)
+    assert (after_auths, after_ops) == (before_auths, before_ops)
+    # The deliberately injected conflicting reservation remains; all operation,
+    # authorization, counter and state-version changes from attachment rolled back.
+    baseline = attached_baseline["record"]
+    for key in ("tokens_reserved", "tokens_consumed", "requests_reserved", "request_attempts", "state_version"):
+        assert after[key] == baseline[key]
+    assert next(item for item in after["reservations"] if item["reservation_id"] == reservation_id)["state"] == "reserved"
+
+
+def test_synthesis_relationship_dispatch_rechecks_conflict_before_transport(tmp_path):
+    env = _relationship_env(tmp_path)
+    result, reservation_id = _execute_relationship(env, inject_dispatch_conflict=True)
+    assert result.status == "execution_failed"
+    assert not env["relationship_calls"]
+    with env["persistence"].database.connection() as connection:
+        attempts = connection.execute("SELECT COUNT(*) FROM research_attempts WHERE workspace_id='w' AND operation_id=?",
+            (result.operation_id,)).fetchone()[0]
+        stage = connection.execute("SELECT state FROM research_stage_state WHERE workspace_id='w' AND operation_id=?",
+            (result.operation_id,)).fetchone()
+        reservation = connection.execute("SELECT state FROM research_workflow_reservations WHERE workspace_id='w' AND reservation_id=?",
+            (reservation_id,)).fetchone()
+    assert attempts == 0
+    assert stage["state"] == "pending"
+    assert reservation["state"] == "attached"
+
+
+@pytest.mark.parametrize("mutation", ["candidate", "role"])
+def test_synthesis_relationship_dispatch_rejects_malformed_durable_binding(tmp_path, mutation):
+    env = _relationship_env(tmp_path)
+    result, _reservation_id = _execute_relationship(env, mutate_dispatch_binding=mutation)
+    assert result.status == "execution_failed"
+    assert not env["relationship_calls"]
+    with env["persistence"].database.connection() as connection:
+        attempts = connection.execute("SELECT COUNT(*) FROM research_attempts WHERE workspace_id='w' AND operation_id=?",
+            (result.operation_id,)).fetchone()[0]
+    assert attempts == 0
+
+
+@pytest.mark.parametrize("response_mode,expected_status", [
+    ("unknown", "outcome_unknown"),
+    ("invalid", "invalid_response"),
+    ("valid", "completed"),
+])
+def test_attempted_relationship_candidate_remains_owned_across_outcomes(
+        tmp_path, response_mode, expected_status):
+    env = _relationship_env(tmp_path)
+    env["relationship_mode"]["response"] = response_mode
+    result, _reservation_id = _execute_relationship(env)
+    assert result.status == expected_status
+    assert len(env["relationship_calls"]) == 1
+    candidate = env["relationship_candidates"][0]
+    binding = _relationship_stage_binding(env["relationship_plans"][0], candidate)
+    with pytest.raises(ResearchPersistenceConflict, match="relationship candidate already has protected ownership"):
+        _reserve(ResearchPersistence(env["repo"]), env["workflow_contract"], "e",
+            "relationship_verification", [binding])
+
+
+def test_completed_relationship_response_recovers_without_redispatch_and_keeps_ownership(tmp_path):
+    env = _relationship_env(tmp_path)
+    p, wf = env["persistence"], env["workflow_contract"]
+    child_persistence = env["relationship_workflow"].persistence
+    original_save = child_persistence.save_result_bundles
+    first = {"fail": True}
+    def fail_once(*args, **kwargs):
+        if first["fail"]:
+            first["fail"] = False
+            raise RuntimeError("simulated application-result persistence interruption")
+        return original_save(*args, **kwargs)
+    child_persistence.save_result_bundles = fail_once
+    result, reservation_id = _execute_relationship(env)
+    assert result.status == "awaiting_persistence"
+    assert len(env["relationship_calls"]) == 1
+    candidate = env["relationship_candidates"][0]
+    binding = _relationship_stage_binding(env["relationship_plans"][0], candidate)
+    with pytest.raises(ResearchPersistenceConflict, match="relationship candidate already has protected ownership"):
+        _reserve(ResearchPersistence(env["repo"]), wf, "f", "relationship_verification", [binding])
+
+    recovered = asyncio.run(env["relationship_workflow"].recover_operation("w", result.operation_id,
+        continue_pending=False))
+    assert recovered.status == "completed"
+    assert len(env["relationship_calls"]) == 1
+    for item in recovered.candidate_results:
+        if item.result_id:
+            p.associate_verified_workflow_result(workspace_id="w", workflow_id=wf.workflow_id,
+                reservation_id=reservation_id, result_id=item.result_id,
+                role="relationship_verification", operation_id=result.operation_id)
+    assert p.workflow_results("w", wf.workflow_id, role="relationship_verification")
 
 
 def test_attempted_invalid_generation_diagnostic_cannot_be_replayed(tmp_path):

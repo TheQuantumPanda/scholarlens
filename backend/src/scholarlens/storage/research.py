@@ -729,11 +729,33 @@ class ResearchPersistence:
             ids = binding.get("candidate_ids", ())
             if not isinstance(stage_id, str) or not stage_id or not isinstance(ids, (tuple, list)):
                 raise PersistenceValidationError("synthesis ownership stage binding is malformed")
-            if role == "claim_verification":
+            if role in {"claim_verification", "relationship_verification"} and not ids:
+                raise PersistenceValidationError("synthesis verification stage requires candidate membership")
+            if role in {"claim_verification", "relationship_verification"}:
                 for candidate_id in ids:
-                    if not isinstance(candidate_id, str) or len(candidate_id) != 64:
-                        raise PersistenceValidationError("synthesis claim candidate identity is malformed")
+                    if (not isinstance(candidate_id, str) or len(candidate_id) != 64 or
+                            any(char not in "0123456789abcdef" for char in candidate_id)):
+                        raise PersistenceValidationError("synthesis candidate identity is malformed")
+                    if candidate_id in requested:
+                        raise PersistenceValidationError("synthesis candidate is bound to multiple stages")
                     requested.setdefault(candidate_id, stage_id)
+                    if role == "relationship_verification":
+                        registered = connection.execute(
+                            "SELECT candidate_json FROM research_workflow_relationship_candidates "
+                            "WHERE workspace_id=? AND workflow_id=? AND candidate_id=?",
+                            (workspace_id, workflow_id, candidate_id)).fetchone()
+                        if registered is None:
+                            raise PersistenceValidationError(
+                                "synthesis relationship candidate is not registered to this workflow")
+                        try:
+                            registered_body = json.loads(registered["candidate_json"])
+                        except (TypeError, json.JSONDecodeError) as exc:
+                            raise PersistenceValidationError(
+                                "synthesis relationship candidate registration is malformed") from exc
+                        if (not isinstance(registered_body, dict) or
+                                registered_body.get("candidate_id") != candidate_id):
+                            raise PersistenceValidationError(
+                                "synthesis relationship candidate registration identity disagrees")
 
         for reservation in reservations:
             if reservation["reservation_id"] == exclude_reservation_id:
@@ -793,6 +815,7 @@ class ResearchPersistence:
 
             terminal_stage_states = {"completed", "failed", "cancelled", "revoked"}
             safely_released_stages = set()
+            relationship_ids: set[str] = set()
             if reservation["state"] in {"released", "completed"}:
                 for binding in bindings:
                     stage_id = binding["stage_id"]
@@ -813,8 +836,24 @@ class ResearchPersistence:
             for binding in bindings:
                 stage_id = binding["stage_id"]
                 ids = binding.get("candidate_ids", ())
-                if not isinstance(ids, list) or len(ids) != len(set(ids)):
+                if (not isinstance(ids, list) or any(not isinstance(item, str) for item in ids) or
+                        len(ids) != len(set(ids))):
                     raise PersistenceValidationError("synthesis ownership candidate bindings are malformed")
+                if role == "relationship_verification":
+                    for candidate_id in ids:
+                        if (not isinstance(candidate_id, str) or len(candidate_id) != 64 or
+                                any(char not in "0123456789abcdef" for char in candidate_id) or
+                                candidate_id in relationship_ids):
+                            raise PersistenceValidationError(
+                                "synthesis relationship ownership candidate bindings are malformed")
+                        registered = connection.execute(
+                            "SELECT 1 FROM research_workflow_relationship_candidates "
+                            "WHERE workspace_id=? AND workflow_id=? AND candidate_id=?",
+                            (workspace_id, workflow_id, candidate_id)).fetchone()
+                        if registered is None:
+                            raise PersistenceValidationError(
+                                "synthesis relationship ownership candidate is not registered to this workflow")
+                        relationship_ids.add(candidate_id)
                 stage_state = operation_stages.get(stage_id)
                 safely_released = stage_id in safely_released_stages
                 protected = (not safely_released or stage_id in attempted or
@@ -823,7 +862,8 @@ class ResearchPersistence:
                     continue
                 overlap = set(ids).intersection(requested)
                 if overlap:
-                    raise ResearchPersistenceConflict("synthesis claim candidate already has protected ownership")
+                    raise ResearchPersistenceConflict(
+                        f"synthesis {role.removesuffix('_verification')} candidate already has protected ownership")
 
     def _reserve_verified_workflow_child_in_tx(self, connection: sqlite3.Connection, *, workspace_id: str,
             workflow_id: str, reservation_id: str, role: str, purpose: str, paper_ids: tuple[str, ...],
@@ -1015,7 +1055,8 @@ class ResearchPersistence:
                             any(char not in "0123456789abcdef" for char in candidate)
                             for candidate in candidates) or len(candidates) != len(set(candidates)) or
                         authorization.workflow_role == "grounded_generation" and candidates or
-                        authorization.workflow_role == "claim_verification" and not candidates):
+                        authorization.workflow_role in {"claim_verification", "relationship_verification"} and
+                        not candidates):
                     raise PersistenceValidationError("synthesis reservation stage or candidate binding is malformed")
         expected = {item.get("stage_id"): (item.get("request_identity"), item.get("payload_identity"))
             for item in bindings}
@@ -1672,7 +1713,7 @@ class ResearchPersistence:
                     permission.initial_request_identity, permission.initial_payload_identity):
                 raise PersistenceValidationError("prepared request differs from durable consent")
             if authorization.workflow_id is not None and authorization.workflow_role in {
-                    "grounded_generation", "claim_verification"}:
+                    "grounded_generation", "claim_verification", "relationship_verification"}:
                 reservation = connection.execute(
                     "SELECT * FROM research_workflow_reservations WHERE workspace_id=? AND workflow_id=? AND reservation_id=? AND operation_id=? AND state='attached'",
                     (attempt.workspace_id, authorization.workflow_id, authorization.workflow_reservation_id,
@@ -1699,6 +1740,7 @@ class ResearchPersistence:
                     role_contract = {
                         "grounded_generation": ("grounded_synthesis", "grounded-synthesis-v1", "grounded_synthesis:v1:"),
                         "claim_verification": ("claim_verification", "multimodal-claim-verification-v1", "claim_verification:v1:"),
+                        "relationship_verification": ("relationship_verification", "multimodal-relationship-plan-v2", "relationship_verification:v1:"),
                     }[authorization.workflow_role]
                     versions = {item.get("name"): item.get("version") for item in
                         workflow_body.get("contract_versions", ())}
@@ -1721,7 +1763,8 @@ class ResearchPersistence:
                             any(not isinstance(item, str) or len(item) != 64 or
                                 any(char not in "0123456789abcdef" for char in item) for item in candidate_ids) or
                             authorization.workflow_role == "grounded_generation" and candidate_ids or
-                            authorization.workflow_role == "claim_verification" and not candidate_ids):
+                            authorization.workflow_role in {"claim_verification", "relationship_verification"} and
+                            not candidate_ids):
                         raise PersistenceValidationError("synthesis dispatch candidate membership is malformed")
                     for stage_id, stage_binding in bound_by_stage.items():
                         stage_auth = auth_by_stage[stage_id]

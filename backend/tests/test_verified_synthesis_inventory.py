@@ -502,33 +502,41 @@ def test_synthesis_claim_and_relationship_reservation_compatibility(tmp_path):
     workflow = _start_existing_synthesis_workflow(env)
     persistence = env["persistence"]
     candidates = candidates_from_persisted_result(persistence, "w", env["executed"].result_id, "grounded_synthesis")
-    claim_plan = plan_verification_batches(
-        persistence,
-        ResearchScope(workspace_id="w", paper_ids=workflow.paper_ids),
-        candidates,
-        registration=env["registration"],
-        limits=_limits(),
-        aggregate_token_budget=200_000,
+    proposition = env["executed"].candidate.relationships[0]
+    premise_locations = tuple(
+        f"aspects.{proposition.aspect_id}.findings_by_id.{finding_id}"
+        for finding_id in proposition.premise_finding_ids
     )
-    batch = claim_plan.batches[0]
+    premise_candidates = tuple(item for item in candidates if item.finding_location in premise_locations)
+    _reserve_and_execute_claims(env, workflow, premise_candidates)
+    claim_by_location = {}
+    for row in persistence.workflow_results("w", workflow.workflow_id, role="claim_verification"):
+        claim = open_saved_verification_claim(persistence, "w", row["result_id"])
+        claim_by_location[claim.candidate.finding_location] = row["result_id"]
+    relationship_input = RelationshipCandidateInput(
+        premise_result_ids=tuple(claim_by_location[location] for location in premise_locations),
+        proposition=RelationshipProposition(kind=proposition.kind, text=proposition.text,
+            scientific_scope=proposition.scientific_scope,
+            material_dimensions=proposition.material_dimensions,
+            target_dimensions=proposition.target_dimensions),
+    )
+    relationship_plan = plan_relationship_batches(persistence=persistence, workspace_id="w",
+        candidates=(relationship_input,), configuration_identity=env["registration"].configuration_identity,
+        scheduler=env["scheduler"], limits=_limits(), aggregate_token_budget=200_000,
+        paper_ids=workflow.paper_ids)
+    relationship_candidate = relationship_plan.outcomes[0].candidate
+    assert relationship_candidate is not None
+    register_relationship_proposition(persistence, workflow, relationship_candidate)
     from scholarlens.core.accounting import accounting_identity
-
-    claim_stage = WorkflowStageBinding(
-        stage_id=verification_stage_id(batch.batch_index),
-        request_identity=batch.request.request_identity,
-        payload_identity=batch.payload.payload_identity,
-        accounting_identity=accounting_identity(batch.accounting),
-        reserved_tokens=batch.accounting.total_token_reservation,
-        candidate_ids=tuple(c.candidate_id for c in batch.candidates),
-    )
-    persistence.reserve_verified_workflow_child(
-        workspace_id="w",
-        workflow_id=workflow.workflow_id,
-        reservation_id="a" * 64,
-        role="claim_verification",
-        purpose="claim_verification:v1:synthetic-descriptor",
-        paper_ids=workflow.paper_ids,
-        stage_bindings=(claim_stage.model_dump(mode="json"),),
+    from scholarlens.core.relationship_workflow import relationship_stage_id
+    relation_batch = relationship_plan.batches[0]
+    relation_stage = WorkflowStageBinding(
+        stage_id=relationship_stage_id(relation_batch.batch_index),
+        request_identity=relation_batch.request.request_identity,
+        payload_identity=relation_batch.payload.payload_identity,
+        accounting_identity=accounting_identity(relation_batch.accounting),
+        reserved_tokens=relation_batch.accounting.total_token_reservation,
+        candidate_ids=(relationship_candidate.candidate_id,),
     )
     persistence.reserve_verified_workflow_child(
         workspace_id="w",
@@ -537,22 +545,12 @@ def test_synthesis_claim_and_relationship_reservation_compatibility(tmp_path):
         role="relationship_verification",
         purpose="relationship_verification:v1:synthetic-descriptor",
         paper_ids=workflow.paper_ids,
-        stage_bindings=(
-            {
-                "stage_id": "relationship_batch_0",
-                "request_identity": "1" * 64,
-                "payload_identity": "2" * 64,
-                "accounting_identity": "3" * 64,
-                "reserved_tokens": 500,
-                "candidate_ids": [],
-            },
-        ),
+        stage_bindings=(relation_stage.model_dump(mode="json"),),
     )
     record = persistence.workflow_record("w", workflow.workflow_id)
-    assert {(r["role"], r["state"]) for r in record["reservations"]} >= {
-        ("claim_verification", "reserved"),
-        ("relationship_verification", "reserved"),
-    }
+    role_states = {r["role"]: r["state"] for r in record["reservations"]}
+    assert role_states["claim_verification"] in {"attached", "completed"}
+    assert role_states["relationship_verification"] == "reserved"
 
 
 def test_synthesis_reservation_rejects_incompatible_workflows_roles_versions_and_purposes(tmp_path):
