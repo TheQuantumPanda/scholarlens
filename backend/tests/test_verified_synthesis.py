@@ -72,9 +72,9 @@ def test_coverage_contract_keeps_empty_positions_and_unexecuted_claims_distinct(
 
 def _prepare_coordinator(tmp_path, *, denied_claim=False, token_ceiling=500_000, request_ceiling=20,
                          supplementary_evidence=False, duplicate_relationship=False,
-                         aspect_ids=("evaluation_results",)):
+                         aspect_ids=("evaluation_results",), topic="synthetic cross-paper topic"):
     env = _build_synthesis_env(tmp_path, aspect_ids=aspect_ids, with_relationships=True,
-                               supplementary_evidence=supplementary_evidence,
+                               topic=topic, supplementary_evidence=supplementary_evidence,
                                duplicate_relationship=duplicate_relationship)
     env["calls"].clear()
     from scholarlens.core.verified_synthesis import VerifiedSynthesisWorkflow
@@ -1549,45 +1549,36 @@ def test_supplementary_expansion_stays_in_original_claim_reservation(tmp_path):
 def test_partial_multistage_checkpoint_recovery_associates_completed_stage_then_continues(tmp_path):
     env, coordinator, prepared, _allowed = _prepare_coordinator(tmp_path)
     asyncio.run(coordinator.execute_new(prepared))
-    scheduler = coordinator.claims.scheduler
     config_id = env["registration"].configuration_identity
-    registration = scheduler._registrations[config_id]
-    original_dispatch = registration.dispatch
-    stopped = {"value": False}
-    async def complete_one_then_cancel(request, payload, accounting, approval):
-        response = await original_dispatch(request, payload, accounting, approval)
-        if not stopped["value"]:
-            stopped["value"] = True
-            scheduler.cancel(approval.operation_id)
-        return response
-    scheduler._registrations[config_id] = replace(registration, dispatch=complete_one_then_cancel)
     persistence = env["persistence"]
-    original_associate = persistence.associate_verified_workflow_result
-    failed = {"value": False}
-    def interrupt_first_association(*args, **kwargs):
-        if kwargs.get("role") == "claim_verification" and not failed["value"]:
-            failed["value"] = True
-            raise OSError("simulated association checkpoint interruption")
-        return original_associate(*args, **kwargs)
-    persistence.associate_verified_workflow_result = interrupt_first_association
+    original_save = persistence.save_result_bundles
+    interrupted = {"value": False}
+    def interrupt_first_persistence(*args, **kwargs):
+        if not interrupted["value"]:
+            interrupted["value"] = True
+            raise OSError("simulated application persistence interruption")
+        return original_save(*args, **kwargs)
+    persistence.save_result_bundles = interrupt_first_persistence
     limits = _limits().model_copy(update={"max_evidence_objects": 1})
-    with pytest.raises(OSError, match="association checkpoint interruption"):
-        asyncio.run(coordinator.verify_existing(prepared.workflow,
-            claim_configuration_identity=config_id, limits=limits, authorization_expires_at=500.0,
-            max_claim_requests=5))
+    partial = asyncio.run(coordinator.verify_existing(prepared.workflow,
+        claim_configuration_identity=config_id, limits=limits, authorization_expires_at=500.0,
+        max_claim_requests=5))
     claim = next(row for row in persistence.workflow_record("w", prepared.workflow.workflow_id)["reservations"]
                  if row["role"] == "claim_verification")
     stage_bindings = __import__("json").loads(claim["stage_bindings_json"])
-    assert len(stage_bindings) > 1 and claim["state"] == "completed"
+    assert interrupted["value"] and len(stage_bindings) > 1
+    assert partial.claims and partial.claims.operation_id == claim["operation_id"]
+    assert len(coordinator.claims.scheduler.attempts_for_operation(claim["operation_id"])) == 1
+    assert len(env["calls"]) == 2
+    persistence.save_result_bundles = original_save
     calls_before_recovery = len(env["calls"])
-    persistence.associate_verified_workflow_result = original_associate
     recovered = asyncio.run(coordinator.recover_child(prepared.workflow, operation_id=claim["operation_id"],
                                                         role="claim_verification"))
     assert recovered.operation_id == claim["operation_id"]
-    assert any(item.result_id for item in recovered.candidate_results)
+    assert len({item.result_id for item in recovered.candidate_results if item.result_id}) == 1
     assert len(env["calls"]) == calls_before_recovery
     associated = persistence.workflow_results("w", prepared.workflow.workflow_id, role="claim_verification")
-    assert associated and all(row["operation_id"] == claim["operation_id"] for row in associated)
+    assert len(associated) == 1 and all(row["operation_id"] == claim["operation_id"] for row in associated)
     state = persistence.workflow_record("w", prepared.workflow.workflow_id)
     assert state["request_attempts"] == 2 and state["tokens_consumed"] > 0
     again = asyncio.run(coordinator.recover_child(prepared.workflow, operation_id=claim["operation_id"],
@@ -1595,6 +1586,23 @@ def test_partial_multistage_checkpoint_recovery_associates_completed_stage_then_
     assert len(env["calls"]) == calls_before_recovery
     assert {item.result_id for item in again.candidate_results if item.result_id} == {
         row["result_id"] for row in associated}
+    continued = asyncio.run(coordinator.recover_child(prepared.workflow, operation_id=claim["operation_id"],
+        role="claim_verification", continue_pending=True))
+    assert continued.operation_id == claim["operation_id"]
+    assert len(env["calls"]) == calls_before_recovery + 1
+    continued_results = {item.result_id for item in continued.candidate_results if item.result_id}
+    assert len(continued_results) == 2
+    associated_after_continuation = persistence.workflow_results(
+        "w", prepared.workflow.workflow_id, role="claim_verification")
+    assert len(associated_after_continuation) == 2
+    assert all(row["operation_id"] == claim["operation_id"] for row in associated_after_continuation)
+    final_state = persistence.workflow_record("w", prepared.workflow.workflow_id)
+    assert final_state["request_attempts"] == 3
+    assert final_state["tokens_consumed"] == _exact_attempt_token_charges(env, final_state)
+    final_repeat = asyncio.run(coordinator.recover_child(prepared.workflow, operation_id=claim["operation_id"],
+        role="claim_verification"))
+    assert len(env["calls"]) == calls_before_recovery + 1
+    assert {item.result_id for item in final_repeat.candidate_results if item.result_id} == continued_results
 
 
 def test_claim_candidate_state_uses_its_exact_stage_when_invalid_stage_halts_later_stage(tmp_path):
@@ -1636,3 +1644,111 @@ def test_claim_candidate_state_uses_its_exact_stage_when_invalid_stage_halts_lat
     ledger = env["persistence"].workflow_record("w", prepared.workflow.workflow_id)
     assert ledger["request_attempts"] == 2
     assert ledger["tokens_consumed"] == _exact_attempt_token_charges(env, ledger)
+
+
+def test_relationship_coverage_reopens_without_optional_execution_dependency(tmp_path):
+    from scholarlens.core.verified_synthesis import VerifiedSynthesisWorkflow
+
+    env, coordinator, prepared, _allowed = _prepare_coordinator(tmp_path)
+    _enable_relationships(env, coordinator)
+    asyncio.run(coordinator.execute_new(prepared, continue_verification=True,
+        claim_configuration_identity=env["registration"].configuration_identity, limits=_limits(),
+        authorization_expires_at=500.0, max_claim_requests=5))
+    pending = asyncio.run(coordinator.verify_relationships(prepared.workflow,
+        relationship_configuration_identity=env["registration"].configuration_identity,
+        limits=_limits(), authorization_expires_at=500.0, max_relationship_requests=0))
+    assert len(pending.relationship_coverage) == 1
+    assert pending.relationship_coverage[0].canonical_candidate_id
+    assert pending.relationship_coverage[0].operational_state == "capacity_limited"
+    pending_record = env["persistence"].workflow_record("w", prepared.workflow.workflow_id)
+    pending_budget = (pending_record["request_attempts"], pending_record["tokens_consumed"])
+
+    without_relationships = VerifiedSynthesisWorkflow(synthesis=coordinator.synthesis,
+        claims=coordinator.claims, relationships=None, persistence=coordinator.persistence)
+    reopened = asyncio.run(without_relationships.verify_existing(prepared.workflow,
+        claim_configuration_identity=None, limits=None, authorization_expires_at=None))
+    assert reopened.relationship_coverage == pending.relationship_coverage
+    current = env["persistence"].workflow_record("w", prepared.workflow.workflow_id)
+    assert (current["request_attempts"], current["tokens_consumed"]) == pending_budget
+    with pytest.raises(ValueError, match="relationship verification workflow dependency is required"):
+        asyncio.run(without_relationships.verify_relationships(prepared.workflow,
+            relationship_configuration_identity=env["registration"].configuration_identity,
+            limits=_limits(), authorization_expires_at=500.0))
+
+    completed = asyncio.run(coordinator.verify_relationships(prepared.workflow,
+        relationship_configuration_identity=env["registration"].configuration_identity,
+        limits=_limits(), authorization_expires_at=500.0))
+    assert completed.relationship_coverage[0].scientific_verdict == "supported"
+    completed_record = env["persistence"].workflow_record("w", prepared.workflow.workflow_id)
+    completed_budget = (completed_record["request_attempts"], completed_record["tokens_consumed"])
+    reopened_completed = asyncio.run(without_relationships.verify_existing(prepared.workflow,
+        claim_configuration_identity=None, limits=None, authorization_expires_at=None))
+    assert reopened_completed.relationship_coverage == completed.relationship_coverage
+    current = env["persistence"].workflow_record("w", prepared.workflow.workflow_id)
+    assert (current["request_attempts"], current["tokens_consumed"]) == completed_budget
+
+
+def test_coordinator_topic_none_prepares_executes_and_reopens_exact_identity(tmp_path):
+    from scholarlens.core.grounded_synthesis import open_saved_synthesis
+
+    env, coordinator, prepared, _allowed = _prepare_coordinator(tmp_path, topic=None,
+        aspect_ids=("evaluation_results", "limitations"))
+    assert prepared.preparation.request_input.topic is None
+    assert prepared.workflow.original_input["topic"] is None
+    result = asyncio.run(coordinator.execute_new(prepared))
+    assert result.generation and result.generation.status == "synthesized"
+    saved = open_saved_synthesis(env["persistence"], "w", result.parent_result_id)
+    assert saved.request.topic is None
+    historical = coordinator.start_existing("w", result.parent_result_id, token_ceiling=100_000,
+                                             request_ceiling=5)
+    assert historical.original_input["topic"] is None
+    reopened = asyncio.run(coordinator.verify_existing(historical,
+        claim_configuration_identity=None, limits=None, authorization_expires_at=None))
+    assert len(reopened.positions) == 4
+    assert {(item.paper_id, item.aspect_id) for item in reopened.positions} == {
+        (paper, aspect) for paper in prepared.workflow.paper_ids
+        for aspect in prepared.workflow.original_input["aspect_ids"]}
+
+
+def test_grounded_generation_association_failure_recovers_exact_result_without_replay(tmp_path):
+    env, coordinator, prepared, _allowed = _prepare_coordinator(tmp_path)
+    persistence = env["persistence"]
+    original_associate = persistence.associate_verified_workflow_result
+    injected = {"failed": False}
+
+    def fail_parent_association(*args, **kwargs):
+        if kwargs.get("role") == "grounded_parent" and not injected["failed"]:
+            injected["failed"] = True
+            raise OSError("injected generation association failure")
+        return original_associate(*args, **kwargs)
+
+    persistence.associate_verified_workflow_result = fail_parent_association
+    with pytest.raises(OSError, match="injected generation association failure"):
+        asyncio.run(coordinator.execute_new(prepared))
+    record = persistence.workflow_record("w", prepared.workflow.workflow_id)
+    reservation = next(row for row in record["reservations"] if row["role"] == "grounded_generation")
+    assert not persistence.workflow_results("w", prepared.workflow.workflow_id, role="grounded_parent")
+    result_ids = persistence.result_ids_for_stage("w", reservation["operation_id"], "grounded_synthesis")
+    assert len(result_ids) == 1
+    result_id = result_ids[0]
+    from scholarlens.core.grounded_synthesis import open_saved_synthesis
+    assert open_saved_synthesis(persistence, "w", result_id).request.topic == prepared.preparation.request_input.topic
+    assert len(env["scheduler"].attempts_for_operation(reservation["operation_id"])) == 1
+    before_budget = (record["request_attempts"], record["tokens_consumed"])
+    calls_before_recovery = len(env["calls"])
+    persistence.associate_verified_workflow_result = original_associate
+
+    recovered = asyncio.run(coordinator.recover_child(prepared.workflow,
+        operation_id=reservation["operation_id"], role="grounded_generation"))
+    assert recovered.result_id == result_id
+    repeated = asyncio.run(coordinator.recover_child(prepared.workflow,
+        operation_id=reservation["operation_id"], role="grounded_generation"))
+    assert repeated.result_id == result_id
+    assert len(env["calls"]) == calls_before_recovery
+    associated = persistence.workflow_results("w", prepared.workflow.workflow_id, role="grounded_parent")
+    assert len(associated) == 1 and associated[0]["result_id"] == result_id
+    repeated_execution = asyncio.run(coordinator.execute_new(prepared))
+    assert repeated_execution.parent_result_id == result_id
+    final_record = persistence.workflow_record("w", prepared.workflow.workflow_id)
+    assert (final_record["request_attempts"], final_record["tokens_consumed"]) == before_budget
+    assert len([row for row in final_record["reservations"] if row["role"] == "grounded_generation"]) == 1

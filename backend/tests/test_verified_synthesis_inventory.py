@@ -221,10 +221,10 @@ def _build_synthesis_env(
             assert prep is not None
             by_paper = {}
             for source in prep.manifest.sources:
-                by_paper.setdefault(source.evidence.ownership.paper_id, source.evidence.evidence_id)
+                by_paper.setdefault(source.evidence.ownership.paper_id, []).append(source.evidence.evidence_id)
             aliases = {item.evidence_id: item.alias for item in prep.manifest.aliases}
             positions = []
-            for aspect in prep.request_input.aspect_ids:
+            for aspect_index, aspect in enumerate(prep.request_input.aspect_ids):
                 for idx, paper in enumerate(prep.request_input.paper_ids, start=1):
                     if empty_findings:
                         positions.append(
@@ -247,7 +247,8 @@ def _build_synthesis_env(
                                     {
                                         "finding_ref": f"f-{aspect}-{idx}",
                                         "text": f"Synthetic {aspect} finding for {paper}.",
-                                        "evidence_aliases": [aliases[by_paper[paper]]],
+                                        "evidence_aliases": [aliases[by_paper[paper][min(aspect_index,
+                                            len(by_paper[paper]) - 1)]]],
                                         "scientific_conditions": [f"condition-{aspect}-{idx}"],
                                         "relevant_limitations": [f"limitation-{aspect}-{idx}"],
                                     }

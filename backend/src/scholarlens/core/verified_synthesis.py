@@ -721,7 +721,10 @@ class VerifiedSynthesisWorkflow:
         """Resolve current operational state from exact durable candidate ownership."""
         record = self.persistence.workflow_record(workflow.workspace_id, workflow.workflow_id)
         matches = []
-        scheduler = self.claims.scheduler if role == "claim_verification" else self.relationships.scheduler
+        # Relationship coverage is also reconstructed when relationship execution is
+        # not configured. Both child workflows share this validated scheduler.
+        scheduler = (self.relationships.scheduler if role == "relationship_verification" and self.relationships is not None
+                     else self.claims.scheduler)
         for reservation in record["reservations"]:
             if reservation["role"] != role or reservation["association_kind"] != "new_execution":
                 continue
@@ -811,7 +814,8 @@ class VerifiedSynthesisWorkflow:
         state, _reason = self._resolve_candidate_state(workflow, candidate_id, role)
         if state != "operational_failure":
             return None
-        scheduler = self.claims.scheduler if role == "claim_verification" else self.relationships.scheduler
+        scheduler = (self.relationships.scheduler if role == "relationship_verification" and self.relationships is not None
+                     else self.claims.scheduler)
         matches = []
         for reservation in record["reservations"]:
             if reservation["role"] != role or not reservation["operation_id"]:
