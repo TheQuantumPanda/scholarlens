@@ -1,6 +1,6 @@
-"""Durable coordination for grounded synthesis and individual finding verification.
+"""Durable coordination for grounded synthesis, claim, and relationship verification.
 
-Relationship assessment and scientific finalization intentionally remain outside this module.
+Scientific synthesis finalization intentionally remains outside this module.
 """
 from __future__ import annotations
 
@@ -24,12 +24,27 @@ from scholarlens.core.grounded_synthesis import (
     GroundedSynthesisExecutionPlan, GroundedSynthesisPreparation, GroundedSynthesisResult, GroundedSynthesisWorkflow,
     SynthesisRequest, open_saved_synthesis, prepare_grounded_synthesis,
 )
+from scholarlens.core.relationship_verification import (
+    RelationshipCandidate,
+    RelationshipCandidateInput,
+    RelationshipProposition,
+    plan_relationship_batches,
+    _open_relationship_candidate,
+)
+from scholarlens.core.relationship_workflow import (
+    RelationshipVerificationWorkflow,
+    RelationshipWorkflowResult,
+    relationship_stage_id,
+)
+from scholarlens.core.verified_workflow import register_relationship_proposition
+from scholarlens.core.verification_workflow import open_supported_verification_premise_context
 from scholarlens.core.research_evidence import AssemblyRequirements, CapacityLimits, ResearchScope
 from scholarlens.core.research_scheduler import OperationAuthorization
 from scholarlens.core.grounded_synthesis import SynthesisRelationship
 from scholarlens.core.verification_workflow import ClaimVerificationWorkflow, VerificationWorkflowResult, open_saved_verification_claim, verification_stage_id
 from scholarlens.core.verified_workflow import (
     ContractVersionBinding, VerifiedWorkflowContract, WorkflowStageBinding,
+    _resolve_candidate_execution,
     create_verified_workflow, load_verified_workflow, record_candidate_execution_outcome,
     reserve_workflow_operation, reuse_historical_result,
 )
@@ -84,9 +99,40 @@ class SynthesisClaimCoverage(StrictRecord):
     diagnostic_result_id: str | None = None
     verdict: Literal["supported", "unsupported", "insufficient_evidence"] | None = None
     execution_status: Literal["completed", "not_attempted", "capacity_limited",
-                              "authorization_denied_or_unavailable", "cancelled",
-                              "operational_failure", "unknown_remote_outcome", "unverified"] = "unverified"
+                              "authorization_denied_or_unavailable", "cancelled", "pending",
+                              "operational_failure", "unknown_remote_outcome", "awaiting_persistence",
+                              "awaiting_association", "unverified"] = "unverified"
     limitation: str | None = None
+
+
+class SynthesisPremiseCoverage(StrictRecord):
+    finding_id: str
+    candidate_id: str | None = None
+    claim_result_id: str | None = None
+    scientific_verdict: Literal["supported", "unsupported", "insufficient_evidence", "unverified"] = "unverified"
+    scientific_reason: str | None = None
+    operational_state: str = "unverified"
+    limitation: str | None = None
+
+
+class SynthesisRelationshipCoverage(StrictRecord):
+    relationship_id: str = Field(pattern=r"^[0-9a-f]{64}$")
+    aspect_id: str
+    kind: str
+    text: str
+    scientific_scope: str
+    material_dimensions: tuple[str, ...]
+    target_dimensions: tuple[str, ...]
+    premise_finding_ids: tuple[str, ...]
+    premises: tuple[SynthesisPremiseCoverage, ...]
+    eligible: bool
+    canonical_candidate_id: str | None = None
+    shared_with_relationship_ids: tuple[str, ...] = ()
+    relationship_result_id: str | None = None
+    diagnostic_result_id: str | None = None
+    scientific_verdict: Literal["supported", "unsupported", "insufficient_evidence"] | None = None
+    operational_state: str = "unverified"
+    limitations: tuple[str, ...] = ()
 
 
 class SynthesisCoverageLimitation(StrictRecord):
@@ -108,6 +154,8 @@ class VerifiedSynthesisExecution(StrictRecord):
     positions: tuple[SynthesisPositionCoverage, ...] = ()
     findings: tuple[SynthesisClaimCoverage, ...] = ()
     relationship_propositions: tuple[SynthesisRelationship, ...] = ()
+    relationships: RelationshipWorkflowResult | None = None
+    relationship_coverage: tuple[SynthesisRelationshipCoverage, ...] = ()
     limitations: tuple[SynthesisCoverageLimitation, ...] = ()
     preparation_status: str | None = None
     operational_status: str = "unverified"
@@ -118,13 +166,17 @@ class VerifiedSynthesisWorkflow:
     """Coordinates one immutable synthesis input and its individual finding work."""
 
     def __init__(self, *, synthesis: GroundedSynthesisWorkflow, claims: ClaimVerificationWorkflow,
+                 relationships: RelationshipVerificationWorkflow | None = None,
                  persistence: ResearchPersistence | None = None):
-        self.synthesis, self.claims = synthesis, claims
+        self.synthesis, self.claims, self.relationships = synthesis, claims, relationships
         self.persistence = persistence or synthesis.persistence
         if (claims.repository is not synthesis.repository or claims.scheduler is not synthesis.scheduler or
                 synthesis.persistence.database is not self.persistence.database or
                 claims.persistence.database is not self.persistence.database or
-                synthesis.repository.database is not self.persistence.database):
+                synthesis.repository.database is not self.persistence.database or
+                (relationships is not None and (relationships.repository is not synthesis.repository or
+                 relationships.scheduler is not synthesis.scheduler or
+                 relationships.persistence.database is not self.persistence.database))):
             raise ValueError("verified synthesis children must share repository, scheduler, and persistence")
 
     def prepare_new(self, request: SynthesisRequest, *, search, index_bindings, requirements: AssemblyRequirements,
@@ -213,7 +265,8 @@ class VerifiedSynthesisWorkflow:
             self._release_eligible_reservations(workflow, primary_exception=exc)
             raise
         if parent is None or not continue_verification:
-            return self._coverage(workflow, result, None, None, preparation=prepared.preparation)
+            execution = self._coverage(workflow, result, None, None, preparation=prepared.preparation)
+            return execution.model_copy(update={"relationship_coverage": self._relationship_coverage(workflow, execution)})
         return await self.verify_existing(workflow, claim_configuration_identity=claim_configuration_identity,
             limits=limits, authorization_expires_at=authorization_expires_at,
             max_claim_requests=max_claim_requests, generation=result,
@@ -315,11 +368,136 @@ class VerifiedSynthesisWorkflow:
         if candidates and terminal:
             self._advance(workflow, "claim_verification_complete")
         result_for_return = claim_result or last_recovered
-        return self._coverage(workflow, generation, result_for_return,
-                              preparation_status=None, blocked=blocked)
+        execution = self._coverage(workflow, generation, result_for_return,
+                                   preparation_status=None, blocked=blocked)
+        return execution.model_copy(update={"relationship_coverage": self._relationship_coverage(workflow, execution)})
+
+    async def verify_relationships(self, workflow: VerifiedWorkflowContract | str, *,
+            workspace_id: str | None = None, relationship_configuration_identity: str | None,
+            limits: CapacityLimits | None, authorization_expires_at: float | None,
+            max_relationship_requests: int | None = None) -> VerifiedSynthesisExecution:
+        """Verify only explicit persisted synthesis propositions with separate relationship consent."""
+        if self.relationships is None:
+            raise ValueError("relationship verification workflow dependency is required")
+        if max_relationship_requests is not None and (isinstance(max_relationship_requests, bool) or
+                not isinstance(max_relationship_requests, int) or max_relationship_requests < 0):
+            raise ValueError("per-invocation relationship request limit must be nonnegative")
+        if isinstance(workflow, str):
+            if workspace_id is None:
+                raise ValueError("workspace ID is required")
+            workflow = self._load(workspace_id, workflow)
+        workflow, record = self._validate(workflow)
+        parent_id, saved = self._parent(workflow, record)
+        candidates = candidates_from_persisted_result(self.persistence, workflow.workspace_id, parent_id,
+            "grounded_synthesis", synthesis_workflow=self.synthesis) if saved.candidate.findings else ()
+        claims_by_candidate = self._associated_claims(workflow, candidates)
+        candidate_by_finding = {item.finding_location.split(".")[-1]: item for item in candidates}
+        unique: dict[str, RelationshipCandidateInput] = {}
+        for proposition in saved.candidate.relationships:
+            result_ids = []
+            eligible = True
+            for finding_id in proposition.premise_finding_ids:
+                candidate = candidate_by_finding.get(finding_id)
+                hit = claims_by_candidate.get(candidate.candidate_id) if candidate else None
+                if not hit or hit[1] != "supported":
+                    eligible = False
+                result_ids.append(hit[0] if hit else None)
+            request = None
+            if eligible and len(result_ids) == len(proposition.premise_finding_ids) and all(result_ids):
+                request = RelationshipCandidateInput(premise_result_ids=tuple(result_ids), proposition=RelationshipProposition(
+                    kind=proposition.kind, text=proposition.text, scientific_scope=proposition.scientific_scope,
+                    material_dimensions=proposition.material_dimensions, target_dimensions=proposition.target_dimensions))
+                unique.setdefault(_digest(request), request)
+
+        # Register the canonical proposition inventory even when this invocation has no budget
+        # or request capacity. Registration is local, idempotent, and bound to persisted claims.
+        from scholarlens.core.relationship_verification import _open_relationship_candidate
+        for request in unique.values():
+            contexts = {rid: open_supported_verification_premise_context(self.persistence, workflow.workspace_id, rid)
+                for rid in request.premise_result_ids}
+            candidate = _open_relationship_candidate(self.persistence, workflow.workspace_id, request, contexts)
+            register_relationship_proposition(self.persistence, workflow, candidate)
+
+        # Reconcile all durable relationship operations without authorizing or dispatching new work.
+        recovered = await self._reconcile_relationships(workflow, record)
+        registered_by_input = self._registered_relationships(workflow)
+        completed_by_input = self._associated_relationships(workflow)
+        blocked_candidates = self._protected_relationship_candidates(workflow)
+        pending = [req for key, req in unique.items()
+                   if key not in completed_by_input and
+                   (registered_by_input.get(key) is None or registered_by_input[key].candidate_id not in blocked_candidates)]
+
+        result = recovered
+        if pending:
+            state = load_verified_workflow(self.persistence, workflow.workspace_id, workflow.workflow_id)
+            tokens = max(0, state.budget.token_ceiling - state.budget.tokens_reserved - state.budget.tokens_consumed)
+            requests = max(0, state.budget.request_ceiling - state.budget.requests_reserved - state.budget.request_attempts)
+            cap = requests if max_relationship_requests is None else min(requests, max_relationship_requests)
+            reason = None
+            if not relationship_configuration_identity or limits is None:
+                reason = "relationship verification configuration or limits unavailable"
+            elif not tokens or not cap:
+                reason = ("relationship verification invocation request limit reached" if tokens and requests and
+                          max_relationship_requests == 0 else "relationship verification workflow budget exhausted")
+            if reason:
+                for req in pending:
+                    candidate = registered_by_input[_digest(req)]
+                    self._record_relationship_outcome(workflow, candidate.candidate_id,
+                        "capacity_limited" if "budget" in reason or "limit" in reason else
+                        "authorization_denied_or_unavailable", reason)
+            else:
+                plan = plan_relationship_batches(persistence=self.persistence, workspace_id=workflow.workspace_id,
+                    candidates=tuple(pending), configuration_identity=relationship_configuration_identity,
+                    scheduler=self.relationships.scheduler, limits=limits, aggregate_token_budget=tokens,
+                    max_requests=cap, paper_ids=workflow.paper_ids)
+                for outcome in plan.outcomes:
+                    if outcome.candidate is not None:
+                        register_relationship_proposition(self.persistence, workflow, outcome.candidate)
+                    if outcome.status != "prepared":
+                        state_name = "capacity_limited" if outcome.status in {
+                            "capacity_limited", "budget_limited", "request_limit", "representation_limited"} else "not_attempted"
+                        self._record_relationship_outcome(workflow, outcome.candidate_id, state_name,
+                            outcome.reason or outcome.status)
+                self._advance(workflow, "relationship_verification_prepared")
+                if plan.batches:
+                    bind = self._relationship_binder(workflow)
+                    try:
+                        result = await self.relationships.execute(plan,
+                            authorization_expires_at=(authorization_expires_at if authorization_expires_at is not None
+                                else self.relationships.monotonic() + 3600),
+                            authorization_transform=bind)
+                    except BaseException as exc:
+                        self._release_unattached(workflow, bind.reservation, exc)
+                        raise
+                    if result.operation_id:
+                        try:
+                            self._associate_relationships(workflow, result, bind.reservation)
+                        except BaseException as exc:
+                            self._release_eligible_reservations(workflow, reservation_id=bind.reservation,
+                                                                primary_exception=exc)
+                            raise
+                    else:
+                        self._release_unattached(workflow, bind.reservation)
+                    for item in result.candidate_results:
+                        if item.result_id:
+                            continue
+                        state_name = ("authorization_denied_or_unavailable" if not result.operation_id else
+                            self._relationship_execution_state(item.status))
+                        stage_id = relationship_stage_id(item.batch_index) if item.batch_index is not None else None
+                        self._record_relationship_outcome(workflow, item.candidate_id, state_name,
+                            item.reason or result.reason, operation_id=result.operation_id if stage_id else None,
+                            stage_id=stage_id if result.operation_id else None)
+                self._release_eligible_reservations(workflow)
+        coverage = self._relationship_coverage(workflow, self._coverage(workflow, None, None, None))
+        if coverage and all(item.operational_state in {"completed", "not_attempted", "capacity_limited",
+                "authorization_denied_or_unavailable", "cancelled", "operational_failure", "unknown_remote_outcome"}
+                for item in coverage):
+            self._advance(workflow, "relationship_verification_complete")
+        base = self._coverage(workflow, None, None, None)
+        return base.model_copy(update={"relationships": result, "relationship_coverage": coverage})
 
     async def recover_child(self, workflow: VerifiedWorkflowContract | str, *, workspace_id: str | None = None,
-                            operation_id: str, role: Literal["grounded_generation", "claim_verification"],
+                            operation_id: str, role: Literal["grounded_generation", "claim_verification", "relationship_verification"],
                             continue_pending: bool = False):
         if role == "grounded_generation" and continue_pending:
             raise ValueError("grounded generation cannot continue pending work during recovery")
@@ -329,6 +507,19 @@ class VerifiedSynthesisWorkflow:
         workflow, record = self._validate(workflow)
         res = next((x for x in record["reservations"] if x["operation_id"] == operation_id and x["role"] == role), None)
         if res is None: raise ValueError("operation is not owned by this workflow and role")
+        if role == "relationship_verification":
+            if self.relationships is None:
+                raise ValueError("relationship verification workflow dependency is required")
+            recovered = await self.relationships.recover_operation(workflow.workspace_id, operation_id,
+                continue_pending=continue_pending)
+            try:
+                self._associate_relationships(workflow, recovered, res["reservation_id"])
+            except BaseException as exc:
+                self._release_eligible_reservations(workflow, reservation_id=res["reservation_id"],
+                                                    primary_exception=exc)
+                raise
+            self._release_eligible_reservations(workflow)
+            return recovered
         if role == "claim_verification":
             recovered = await self.claims.recover_operation(workflow.workspace_id, operation_id, continue_pending=continue_pending)
             self._associate_claims(workflow, recovered, res["reservation_id"])
@@ -341,6 +532,383 @@ class VerifiedSynthesisWorkflow:
         parent = self._associate_generation(workflow, res["reservation_id"], result)
         self._release_eligible_reservations(workflow)
         return parent
+
+    def _registered_relationships(self, workflow):
+        registered = {}
+        for raw in self.persistence.workflow_relationship_candidates(workflow.workspace_id, workflow.workflow_id):
+            candidate = RelationshipCandidate.model_validate_json(json.dumps(raw))
+            request = RelationshipCandidateInput(premise_result_ids=tuple(p.result_id for p in candidate.premises),
+                proposition=candidate.proposition)
+            key = _digest(request)
+            previous = registered.get(key)
+            if previous is not None and previous.candidate_id != candidate.candidate_id:
+                raise ValueError("one authoritative relationship input has conflicting registered candidates")
+            registered[key] = candidate
+        return registered
+
+    def _associated_relationships(self, workflow):
+        from scholarlens.core.relationship_workflow import open_saved_relationship_assessment
+        registered = self._registered_relationships(workflow)
+        associated = {}
+        for row in self.persistence.workflow_results(workflow.workspace_id, workflow.workflow_id,
+                role="relationship_verification"):
+            saved = open_saved_relationship_assessment(self.persistence, workflow.workspace_id, row["result_id"])
+            req = RelationshipCandidateInput(premise_result_ids=tuple(p.result_id for p in saved.candidate.premises),
+                proposition=saved.candidate.proposition)
+            key = _digest(req)
+            candidate = registered.get(key)
+            if candidate is None or candidate != saved.candidate or saved.operation_id != row["operation_id"]:
+                raise ValueError("associated relationship result differs from authoritative registered candidate")
+            if key in associated:
+                raise ValueError("duplicate authoritative relationship results exist for one canonical candidate")
+            associated[key] = (row["result_id"], saved)
+        return associated
+
+    def _protected_relationship_candidates(self, workflow):
+        protected = set()
+        record = self.persistence.workflow_record(workflow.workspace_id, workflow.workflow_id)
+        associated_ids = {row["result_id"] for row in self.persistence.workflow_results(workflow.workspace_id,
+            workflow.workflow_id, role="relationship_verification")}
+        for reservation in record["reservations"]:
+            if reservation["role"] != "relationship_verification" or reservation["association_kind"] != "new_execution":
+                continue
+            bindings = json.loads(reservation["stage_bindings_json"])
+            if reservation["operation_id"] is None:
+                if reservation["state"] == "reserved":
+                    protected.update(cid for binding in bindings for cid in binding.get("candidate_ids", ()))
+                continue
+            attempts = self.relationships.scheduler.attempts_for_operation(reservation["operation_id"])
+            attempted_stages = {item.stage for item in attempts}
+            op = self.persistence.load_operation_state(workflow.workspace_id, reservation["operation_id"])
+            for binding in bindings:
+                ids = set(binding.get("candidate_ids", ()))
+                if binding["stage_id"] in attempted_stages or op.state not in {"completed", "failed", "cancelled", "revoked", "expired"}:
+                    protected.update(ids)
+            for binding in bindings:
+                if any(result_id not in associated_ids for result_id in self.persistence.result_ids_for_stage(
+                        workflow.workspace_id, reservation["operation_id"], binding["stage_id"])):
+                    protected.update(binding.get("candidate_ids", ()))
+        return protected
+
+    async def _reconcile_relationships(self, workflow, record):
+        recovered = None
+        for reservation in record["reservations"]:
+            if reservation["role"] != "relationship_verification" or reservation["association_kind"] != "new_execution":
+                continue
+            if reservation["operation_id"] is None:
+                self._release_unattached(workflow, reservation["reservation_id"])
+                continue
+            item = await self.relationships.recover_operation(workflow.workspace_id,
+                reservation["operation_id"], continue_pending=False)
+            try:
+                self._associate_relationships(workflow, item, reservation["reservation_id"])
+            except BaseException as exc:
+                self._release_eligible_reservations(workflow, reservation_id=reservation["reservation_id"],
+                                                    primary_exception=exc)
+                raise
+            recovered = item
+            self._release_eligible_reservations(workflow, reservation_id=reservation["reservation_id"])
+        # A persisted valid result can survive an earlier association checkpoint failure.
+        from scholarlens.core.relationship_workflow import open_saved_relationship_assessment
+        refreshed = self.persistence.workflow_record(workflow.workspace_id, workflow.workflow_id)
+        registered_candidates = self._registered_relationships(workflow)
+        for reservation in refreshed["reservations"]:
+            if reservation["role"] != "relationship_verification" or not reservation["operation_id"]:
+                continue
+            bindings = json.loads(reservation["stage_bindings_json"])
+            for binding in bindings:
+                for result_id in self.persistence.result_ids_for_stage(workflow.workspace_id,
+                        reservation["operation_id"], binding["stage_id"]):
+                    try:
+                        saved = open_saved_relationship_assessment(self.persistence, workflow.workspace_id, result_id)
+                    except Exception:
+                        continue
+                    if saved.candidate.candidate_id not in binding.get("candidate_ids", ()):
+                        raise ValueError("persisted relationship result is outside exact reservation stage")
+                    request = RelationshipCandidateInput(
+                        premise_result_ids=tuple(p.result_id for p in saved.candidate.premises),
+                        proposition=saved.candidate.proposition)
+                    if registered_candidates.get(_digest(request)) != saved.candidate:
+                        raise ValueError("persisted relationship result differs from registered canonical candidate")
+                    self.persistence.associate_verified_workflow_result(workspace_id=workflow.workspace_id,
+                        workflow_id=workflow.workflow_id, reservation_id=reservation["reservation_id"],
+                        result_id=result_id, role="relationship_verification", operation_id=reservation["operation_id"])
+        return recovered
+
+    def _associate_relationships(self, workflow, result, reservation_id):
+        if not result.operation_id:
+            return
+        record = self.persistence.workflow_record(workflow.workspace_id, workflow.workflow_id)
+        reservation = next((item for item in record["reservations"] if item["reservation_id"] == reservation_id), None)
+        if reservation is None or reservation["operation_id"] != result.operation_id or reservation["role"] != "relationship_verification":
+            raise ValueError("relationship results are not owned by exact workflow reservation and operation")
+        from scholarlens.core.relationship_workflow import open_saved_relationship_assessment
+        binding_by_stage = {item["stage_id"]: set(item.get("candidate_ids", ()))
+            for item in json.loads(reservation["stage_bindings_json"])}
+        registered_candidates = self._registered_relationships(workflow)
+        for item in result.candidate_results:
+            if not item.result_id:
+                continue
+            stage_id = relationship_stage_id(item.batch_index) if item.batch_index is not None else None
+            if stage_id is None or item.candidate_id not in binding_by_stage.get(stage_id, set()):
+                raise ValueError("relationship result is outside its exact reserved stage candidate set")
+            saved = open_saved_relationship_assessment(self.persistence, workflow.workspace_id, item.result_id)
+            if saved.candidate.candidate_id != item.candidate_id or saved.operation_id != result.operation_id:
+                raise ValueError("relationship result identity differs from exact recovery candidate")
+            request = RelationshipCandidateInput(premise_result_ids=tuple(p.result_id for p in saved.candidate.premises),
+                proposition=saved.candidate.proposition)
+            if registered_candidates.get(_digest(request)) != saved.candidate:
+                raise ValueError("relationship result differs from registered canonical candidate")
+            self.persistence.associate_verified_workflow_result(workspace_id=workflow.workspace_id,
+                workflow_id=workflow.workflow_id, reservation_id=reservation_id, result_id=item.result_id,
+                role="relationship_verification", operation_id=result.operation_id)
+
+    def _relationship_binder(self, workflow):
+        def bind(auth, plan):
+            candidates_by_batch = {batch.batch_index: tuple(item.candidate_id for item in batch.candidates)
+                for batch in plan.batches}
+            stages = tuple(WorkflowStageBinding(stage_id=relationship_stage_id(batch.batch_index),
+                request_identity=batch.request.request_identity, payload_identity=batch.payload.payload_identity,
+                accounting_identity=accounting_identity(batch.accounting),
+                reserved_tokens=batch.accounting.total_token_reservation,
+                candidate_ids=candidates_by_batch[batch.batch_index]) for batch in plan.batches)
+            existing = {item["reservation_id"] for item in self.persistence.workflow_record(
+                workflow.workspace_id, workflow.workflow_id)["reservations"]}
+            attempt = 0
+            reservation_id = _digest({"workflow": workflow.workflow_id, "role": "relationship_verification",
+                "authorization": auth.identity, "attempt": attempt})
+            while reservation_id in existing:
+                attempt += 1
+                reservation_id = _digest({"workflow": workflow.workflow_id, "role": "relationship_verification",
+                    "authorization": auth.identity, "attempt": attempt})
+            bound = reserve_workflow_operation(self.persistence, auth, workflow_id=workflow.workflow_id,
+                role="relationship_verification", reservation_id=reservation_id, stages=stages)
+            bind.reservation = reservation_id
+            return bound
+        bind.reservation = None
+        return bind
+
+    def _record_relationship_outcome(self, workflow, candidate_id, state, reason, *, operation_id=None, stage_id=None):
+        current = {item["candidate_id"] for item in self.persistence.workflow_candidate_outcomes(
+            workflow.workspace_id, workflow.workflow_id)}
+        if candidate_id not in current:
+            self._record_outcome(workflow, {cid: {} for cid in current}, candidate_id, state,
+                operation_id=operation_id, stage_id=stage_id, reason=reason)
+
+    @staticmethod
+    def _relationship_execution_state(status):
+        return {"rate_limited": "capacity_limited", "cancelled": "cancelled",
+            "outcome_unknown": "unknown_remote_outcome", "execution_failed": "operational_failure",
+            "invalid_response": "operational_failure", "awaiting_persistence": "operational_failure",
+            "not_attempted": "not_attempted",
+            "supported": "completed", "unsupported": "completed", "insufficient_evidence": "completed"}.get(status, "not_attempted")
+
+    def _relationship_reservation_states(self, workflow):
+        states = {}
+        if self.relationships is None:
+            return states
+        record = self.persistence.workflow_record(workflow.workspace_id, workflow.workflow_id)
+        for reservation in record["reservations"]:
+            if reservation["role"] != "relationship_verification" or reservation["association_kind"] != "new_execution":
+                continue
+            for binding in json.loads(reservation["stage_bindings_json"]):
+                for candidate_id in binding.get("candidate_ids", ()):
+                    states[candidate_id] = self._resolve_candidate_state(
+                        workflow, candidate_id, "relationship_verification")
+        return states
+
+    def _resolve_candidate_state(self, workflow, candidate_id, role):
+        """Resolve current operational state from exact durable candidate ownership."""
+        record = self.persistence.workflow_record(workflow.workspace_id, workflow.workflow_id)
+        matches = []
+        scheduler = self.claims.scheduler if role == "claim_verification" else self.relationships.scheduler
+        for reservation in record["reservations"]:
+            if reservation["role"] != role or reservation["association_kind"] != "new_execution":
+                continue
+            for binding in json.loads(reservation["stage_bindings_json"]):
+                if candidate_id not in binding.get("candidate_ids", ()):
+                    continue
+                if reservation["operation_id"] is None:
+                    matches.append((reservation, binding, None, None, (), False))
+                    continue
+                operation_id = reservation["operation_id"]
+                operation = self.persistence.load_operation_contract(workflow.workspace_id, operation_id)
+                authorization = self.persistence.load_authorization(workflow.workspace_id, operation.authorization_id)
+                if (authorization.workflow_id != workflow.workflow_id or authorization.workflow_role != role or
+                        authorization.workflow_reservation_id != reservation["reservation_id"] or
+                        authorization.purpose != reservation["purpose"] or
+                        binding["stage_id"] not in {item.stage for item in authorization.stages}):
+                    raise ValueError("candidate reservation authorization is incompatible")
+                _stage_contract, stage = self.persistence.load_stage(workflow.workspace_id, operation_id,
+                                                                      binding["stage_id"])
+                attempts = tuple(item for item in scheduler.attempts_for_operation(operation_id)
+                                 if item.stage == binding["stage_id"])
+                active = (not attempts and stage.state in {"pending", "in_flight"} and
+                          self.persistence.load_operation_state(workflow.workspace_id,
+                              operation_id).state in {"authorized", "queued", "in_flight"})
+                matches.append((reservation, binding, operation, stage, attempts, active))
+
+        meaningful = [item for item in matches if item[4] or item[5]]
+        if len(meaningful) > 1:
+            raise ValueError("candidate execution has contradictory attempted or active reservation ownership")
+        if meaningful:
+            reservation, binding, operation, stage, attempts, active = meaningful[0]
+            operation_id, stage_id = reservation["operation_id"], binding["stage_id"]
+            op_state = self.persistence.load_operation_state(workflow.workspace_id, operation_id).state
+            if active:
+                return "pending", "authorized stage remains pending"
+            if stage.state == "outcome_unknown" or any(item.outcome == "outcome_unknown" for item in attempts):
+                return "unknown_remote_outcome", "remote stage outcome is unknown"
+            if stage.state == "completed":
+                attempt_ids = {item.attempt_identity for item in attempts if item.outcome == "succeeded"}
+                for result_id in self.persistence.result_ids_for_stage(workflow.workspace_id, operation_id, stage_id):
+                    result_record, provenance = self.persistence.load_result(workflow.workspace_id, result_id)
+                    if (result_record.application_validation == "invalid" and
+                            result_record.transport_outcome == "succeeded" and
+                            provenance.attempt_id in attempt_ids):
+                        return "operational_failure", "application response failed validation"
+                if self.persistence.result_ids_for_stage(workflow.workspace_id, operation_id, stage_id):
+                    return "awaiting_association", "valid application result is persisted and awaiting workflow association"
+                if scheduler.completed_response(operation_id, stage_id) is not None:
+                    return "awaiting_persistence", "durable provider response is awaiting application-result persistence"
+                return "operational_failure", "completed stage has no valid application result"
+            if stage.state == "failed" or (stage.state == "pending" and attempts):
+                return "operational_failure", "attempted stage failed without an authoritative application result"
+            if stage.state == "in_flight":
+                return "unknown_remote_outcome", "attempted stage remains in flight"
+            if op_state in {"cancelled", "revoked"}:
+                return "cancelled", f"operation {op_state} after attempt"
+            return "operational_failure", "attempted candidate has no terminal application result"
+
+        if len(matches) == 1:
+            evidence = _resolve_candidate_execution(self.persistence, workflow.workflow_id,
+                workflow.workspace_id, candidate_id, role)
+            if evidence.source == "none":
+                return "unverified", None
+            return evidence.execution_state, evidence.explicit_reason
+
+        outcomes = {item["candidate_id"]: item for item in self.persistence.workflow_candidate_outcomes(
+            workflow.workspace_id, workflow.workflow_id)}
+        outcome = outcomes.get(candidate_id)
+        if outcome is not None:
+            self.persistence.validate_workflow_candidate_outcome_record(workspace_id=workflow.workspace_id,
+                workflow_id=workflow.workflow_id, candidate_id=candidate_id,
+                execution_state=outcome["execution_state"], operation_id=outcome["operation_id"],
+                stage_id=outcome["stage_id"])
+            if outcome["operation_id"] is not None:
+                raise ValueError("candidate outcome is bound to an unresolved reservation stage")
+            return outcome["execution_state"], outcome["reason"]
+        if matches:
+            return "not_attempted", "only terminal zero-attempt reservation history exists"
+        evidence = _resolve_candidate_execution(self.persistence, workflow.workflow_id,
+            workflow.workspace_id, candidate_id, role)
+        if evidence.source == "none":
+            return "unverified", None
+        return evidence.execution_state, evidence.explicit_reason
+
+    def _candidate_diagnostic_result(self, workflow, candidate_id, role):
+        record = self.persistence.workflow_record(workflow.workspace_id, workflow.workflow_id)
+        state, _reason = self._resolve_candidate_state(workflow, candidate_id, role)
+        if state != "operational_failure":
+            return None
+        scheduler = self.claims.scheduler if role == "claim_verification" else self.relationships.scheduler
+        matches = []
+        for reservation in record["reservations"]:
+            if reservation["role"] != role or not reservation["operation_id"]:
+                continue
+            for binding in json.loads(reservation["stage_bindings_json"]):
+                if candidate_id in binding.get("candidate_ids", ()):
+                    matches.append((reservation["operation_id"], binding["stage_id"]))
+        attempted = [(op, stage) for op, stage in matches if any(
+            item.stage == stage for item in scheduler.attempts_for_operation(op))]
+        if len(attempted) != 1:
+            return None
+        operation_id, stage_id = attempted[0]
+        successful = {item.attempt_identity for item in scheduler.attempts_for_operation(operation_id)
+                      if item.stage == stage_id and item.outcome == "succeeded"}
+        for result_id in self.persistence.result_ids_for_stage(workflow.workspace_id, operation_id, stage_id):
+            result_record, provenance = self.persistence.load_result(workflow.workspace_id, result_id)
+            if (result_record.application_validation == "invalid" and result_record.transport_outcome == "succeeded"
+                    and provenance.attempt_id in successful):
+                return result_id
+        return None
+
+    def _relationship_coverage(self, workflow, execution):
+        if execution.parent_result_id is None:
+            return ()
+        _parent_id, saved = self._parent(workflow, self.persistence.workflow_record(workflow.workspace_id, workflow.workflow_id))
+        candidates = candidates_from_persisted_result(self.persistence, workflow.workspace_id, execution.parent_result_id,
+            "grounded_synthesis", synthesis_workflow=self.synthesis) if saved.candidate.findings else ()
+        by_finding = {item.finding_location.split(".")[-1]: item for item in candidates}
+        claims = {item.candidate.candidate_id: item for item in execution.findings}
+        registered = self._registered_relationships(workflow)
+        associated = self._associated_relationships(workflow)
+        reservation_states = self._relationship_reservation_states(workflow)
+        grouped = {}
+        resolved = []
+        for prop in saved.candidate.relationships:
+            premise_rows = []
+            ids = []
+            eligible = True
+            for fid in prop.premise_finding_ids:
+                candidate = by_finding.get(fid)
+                claim = claims.get(candidate.candidate_id) if candidate else None
+                scientific_reason = None
+                if claim is not None and claim.result_id:
+                    saved_claim = open_saved_verification_claim(self.persistence, workflow.workspace_id, claim.result_id)
+                    if saved_claim.candidate != candidate or saved_claim.decision.verdict != claim.verdict:
+                        raise ValueError("relationship premise coverage differs from authoritative saved claim")
+                    scientific_reason = saved_claim.decision.justification
+                if claim is not None and claim.result_id:
+                    operational_state, limitation = "completed", None
+                elif candidate is not None:
+                    operational_state, limitation = self._resolve_candidate_state(
+                        workflow, candidate.candidate_id, "claim_verification")
+                    limitation = limitation or "no authoritative supported claim result"
+                else:
+                    operational_state, limitation = "unverified", "no authoritative claim candidate"
+                if candidate is None or claim is None or claim.verdict != "supported" or not claim.result_id:
+                    eligible = False
+                premise_rows.append(SynthesisPremiseCoverage(finding_id=fid,
+                    candidate_id=candidate.candidate_id if candidate else None,
+                    claim_result_id=claim.result_id if claim else None,
+                    scientific_verdict=claim.verdict if claim and claim.verdict else "unverified",
+                    scientific_reason=scientific_reason,
+                    operational_state=operational_state, limitation=limitation))
+                ids.append(claim.result_id if claim and claim.result_id else None)
+            request = None
+            key = None
+            if eligible:
+                request = RelationshipCandidateInput(premise_result_ids=tuple(ids), proposition=RelationshipProposition(
+                    kind=prop.kind, text=prop.text, scientific_scope=prop.scientific_scope,
+                    material_dimensions=prop.material_dimensions, target_dimensions=prop.target_dimensions))
+                key = _digest(request)
+                grouped.setdefault(key, []).append(prop.relationship_id)
+            resolved.append((prop, tuple(premise_rows), eligible, key))
+        result = []
+        for prop, premises, eligible, key in resolved:
+            candidate = registered.get(key) if key else None
+            associated_item = associated.get(key) if key else None
+            saved_rel = associated_item[1] if associated_item else None
+            shared = tuple(item for item in grouped.get(key, ()) if item != prop.relationship_id) if key else ()
+            result.append(SynthesisRelationshipCoverage(relationship_id=prop.relationship_id,
+                aspect_id=prop.aspect_id, kind=prop.kind, text=prop.text, scientific_scope=prop.scientific_scope,
+                material_dimensions=prop.material_dimensions, target_dimensions=prop.target_dimensions,
+                premise_finding_ids=prop.premise_finding_ids, premises=premises, eligible=eligible,
+                canonical_candidate_id=candidate.candidate_id if candidate else None, shared_with_relationship_ids=shared,
+                relationship_result_id=associated_item[0] if associated_item else None,
+                diagnostic_result_id=self._candidate_diagnostic_result(workflow, candidate.candidate_id,
+                    "relationship_verification") if candidate else None,
+                scientific_verdict=(saved_rel.assessment.verdict if saved_rel and not saved_rel.assessment.withheld
+                    else None),
+                operational_state=("completed" if saved_rel else reservation_states.get(candidate.candidate_id,
+                    self._resolve_candidate_state(workflow, candidate.candidate_id,
+                        "relationship_verification"))[0] if candidate else "unverified"),
+                limitations=tuple(filter(None, [saved_rel.assessment.withholding_reason if saved_rel and
+                    saved_rel.assessment.withheld else None, None if saved_rel else reservation_states.get(
+                    candidate.candidate_id, (None, None))[1] if candidate else
+                    ("relationship proposition has no supported premises" if not eligible else None)]))))
+        return tuple(result)
 
     def _claim_binder(self, workflow):
         def bind(auth, plan):
@@ -482,22 +1050,14 @@ class VerifiedSynthesisWorkflow:
         return any(item.stage in stages for item in self.claims.scheduler.attempts_for_operation(operation_id))
 
     def _reservation_candidate_state(self, workflow, reservation, candidate_id):
-        operation_id = reservation["operation_id"]
-        bindings = json.loads(reservation["stage_bindings_json"])
-        stages = [item for item in bindings if candidate_id in item.get("candidate_ids", ())]
-        if not stages:
-            raise ValueError("candidate is not bound to inspected claim reservation")
-        attempted = self._candidate_attempted(operation_id, bindings, candidate_id)
-        op_state = self.persistence.load_operation_state(workflow.workspace_id, operation_id).state
-        if attempted:
-            if op_state == "outcome_unknown": return "unknown_remote_outcome", "remote verification outcome is unknown"
-            if op_state in {"cancelled", "revoked", "expired"}: return "cancelled", f"operation {op_state} after attempt"
-            return "operational_failure", "claim verification was attempted but produced no valid associated result"
-        if op_state in {"cancelled", "revoked", "expired"}:
-            return None, None  # terminal zero-attempt stage is released below and may be planned again
-        if op_state in {"completed", "failed"}:
+        if reservation["operation_id"] is None:
+            if reservation["state"] == "released":
+                return None, None
+            return "not_attempted", "claim capacity is reserved but not attached to an operation"
+        state, reason = self._resolve_candidate_state(workflow, candidate_id, "claim_verification")
+        if state in {"not_attempted", "cancelled", "authorization_denied_or_unavailable"}:
             return None, None
-        return "not_attempted", "an attached claim operation already owns this unattempted candidate"
+        return state, reason
 
     def _record_plan_outcomes(self, workflow, plan, outcomes):
         for item in plan.candidate_outcomes:
@@ -616,43 +1176,33 @@ class VerifiedSynthesisWorkflow:
         authoritative_candidates = candidates_from_persisted_result(self.persistence, workflow.workspace_id, parent_id,
             "grounded_synthesis", synthesis_workflow=self.synthesis) if saved.candidate.findings else ()
         result_by_candidate = self._associated_claims(workflow, authoritative_candidates)
-        diagnostic_by_candidate = {}
-        for reservation in self.persistence.workflow_record(workflow.workspace_id, workflow.workflow_id)["reservations"]:
-            if reservation["role"] != "claim_verification" or not reservation["operation_id"]:
-                continue
-            for binding in json.loads(reservation["stage_bindings_json"]):
-                for result_id in self.persistence.result_ids_for_stage(workflow.workspace_id,
-                        reservation["operation_id"], binding["stage_id"]):
-                    record, _provenance = self.persistence.load_result(workflow.workspace_id, result_id)
-                    if record.application_validation == "invalid" and record.transport_outcome == "succeeded":
-                        for candidate_id in binding.get("candidate_ids", ()):
-                            diagnostic_by_candidate.setdefault(candidate_id, result_id)
         positions = tuple(SynthesisPositionCoverage(paper_id=p.paper_id, aspect_id=p.aspect_id,
             position_status=p.status, finding_ids=p.finding_ids,
             limitations=(p.coverage_note,) if p.coverage_note else ()) for p in saved.candidate.positions)
         limitations = list(self._preparation_limitations(workflow, preparation))
-        outcomes = {item["candidate_id"]: item for item in self.persistence.workflow_candidate_outcomes(
-            workflow.workspace_id, workflow.workflow_id)}
         transient = ({item.candidate_id: item for item in claims.candidate_results}
                      if claims is not None else {})
         findings = []
         for candidate in authoritative_candidates:
             hit = result_by_candidate.get(candidate.candidate_id)
-            outcome = outcomes.get(candidate.candidate_id)
             blocked_item = blocked.get(candidate.candidate_id)
             child_item = transient.get(candidate.candidate_id)
-            status = ("completed" if hit else blocked_item[0] if blocked_item else
-                      outcome["execution_state"] if outcome else
-                      self._candidate_execution_state(child_item.status) if child_item else "unverified")
-            reason = (None if hit else blocked_item[1] if blocked_item else outcome.get("reason") if outcome else
-                      "; ".join(child_item.reasons) or child_item.status if child_item else None)
+            state, state_reason = self._resolve_candidate_state(workflow, candidate.candidate_id,
+                                                                   "claim_verification")
+            status = "completed" if hit else state
+            if status == "unverified" and blocked_item:
+                status, state_reason = blocked_item
+            reason = None if hit else state_reason
+            if child_item is not None and hit is None and state == "unverified":
+                status = self._candidate_execution_state(child_item.status)
+                reason = "; ".join(child_item.reasons) or child_item.status
             location = candidate.finding_location.split(".")
             finding_id = location[-1]
             aspect_id = location[1] if len(location) >= 4 and location[0] == "aspects" else "unknown"
             findings.append(SynthesisClaimCoverage(candidate=candidate, finding_id=finding_id, aspect_id=aspect_id,
                 result_id=hit[0] if hit else None,
-                diagnostic_result_id=(child_item.diagnostic_result_id if child_item else None) or
-                                     diagnostic_by_candidate.get(candidate.candidate_id),
+                diagnostic_result_id=self._candidate_diagnostic_result(workflow, candidate.candidate_id,
+                    "claim_verification") or (child_item.diagnostic_result_id if child_item else None),
                 verdict=hit[1] if hit else None, execution_status=status, limitation=reason))
             if reason:
                 limitations.append(SynthesisCoverageLimitation(scope="finding", category=self._limitation_category(status, reason),
@@ -741,4 +1291,5 @@ class VerifiedSynthesisWorkflow:
 
 
 __all__ = ["VerifiedSynthesisPreparation", "VerifiedSynthesisExecution", "SynthesisPositionCoverage",
-           "SynthesisClaimCoverage", "SynthesisCoverageLimitation", "VerifiedSynthesisWorkflow"]
+           "SynthesisClaimCoverage", "SynthesisPremiseCoverage", "SynthesisRelationshipCoverage",
+           "SynthesisCoverageLimitation", "VerifiedSynthesisWorkflow"]

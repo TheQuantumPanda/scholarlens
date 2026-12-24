@@ -122,6 +122,7 @@ def _build_synthesis_env(
     supplementary_evidence: bool = False,
     representation_limited: bool = False,
     allow_nonprepared: bool = False,
+    duplicate_relationship: bool = False,
 ):
     repo, search, _old_consent, old_scheduler, _old_qa, _old_plan, _old_calls = _qa_system(
         tmp_path / "base", task_kind="cross_paper", paper_count=2
@@ -152,16 +153,48 @@ def _build_synthesis_env(
         topic=topic,
         aspect_ids=aspect_ids,
     )
-    state = {"time": 20.0, "preparation": None, "claim_plan": None, "claim_verdicts": {}}
+    state = {"time": 20.0, "preparation": None, "claim_plan": None,
+             "relationship_plan": None, "relationship_plan_history": [], "relationship_denied": False,
+             "relationship_consent_calls": 0, "relationship_response_mode": "valid",
+             "claim_response_mode": "valid", "claim_verdicts": {}}
     calls: list[httpx.Request] = []
 
     def handler(http_request: httpx.Request) -> httpx.Response:
         calls.append(http_request)
         body = json.loads(http_request.content.decode("utf-8"))
         schema_props = body["response_format"]["json_schema"]["schema"]["properties"]
+        usage_total = 570
         if "decisions" in schema_props:
+            if state.get("relationship_plan") is not None:
+                if state["relationship_response_mode"] == "unknown":
+                    raise RuntimeError("injected unknown relationship transport outcome")
+                plan = state["relationship_plan"]
+                user_text = json.dumps(body["messages"])
+                batch = next(batch for batch in plan.batches if all(alias in user_text for alias in batch.relationship_aliases))
+                decisions = []
+                for alias in batch.relationship_aliases:
+                    permissions = [item for item in batch.permissions if item.relationship_alias == alias]
+                    evidence_aliases = sorted({value for permission in permissions
+                        for value in permission.permitted_aliases})
+                    evidence_alias = evidence_aliases[0]
+                    context = []
+                    for dimension in ("task", "dataset", "metric", "baseline", "method", "experimental_conditions", "scope"):
+                        comparable = dimension in {"task", "dataset", "scope"}
+                        context.append({"dimension": dimension, "status": "comparable" if comparable else "unknown",
+                            "reasoning": "The persisted premises address the stated proposition scope." if comparable else
+                            "The premise records do not establish this context dimension.",
+                            "evidence_aliases": evidence_aliases if comparable else []})
+                    decisions.append({"relationship_alias": alias, "verdict": "supported",
+                        "justification": "Both supported premises align within the stated scope.",
+                        "evidence_aliases": evidence_aliases, "context": context})
+                content = json.dumps({"decisions": []}) if state["relationship_response_mode"] == "invalid" else json.dumps({"decisions": decisions})
+                return httpx.Response(200, json={"model": "qwen/qwen3.8-27b", "choices": [{"index": 0,
+                    "finish_reason": "stop", "message": {"role": "assistant", "content": content}}],
+                    "usage": {"prompt_tokens": 450, "completion_tokens": 120, "total_tokens": 570}})
             plan = state["claim_plan"]
             assert plan is not None
+            if state["claim_response_mode"] == "unknown":
+                raise RuntimeError("injected unknown claim transport outcome")
             user_text = json.dumps(body["messages"])
             matched_batch = next(
                 batch for batch in plan.batches if all(alias in user_text for alias in batch.claim_aliases)
@@ -180,7 +213,9 @@ def _build_synthesis_env(
                         "evidence_aliases": [] if verdict == "insufficient_evidence" else [ev_alias],
                     }
                 )
-            content = json.dumps({"decisions": decisions})
+            content = json.dumps({"unexpected": []}) if state["claim_response_mode"] == "invalid" else json.dumps({"decisions": decisions})
+            usage_total = (matched_batch.accounting.total_token_reservation
+                if state.get("claim_full_reservation_usage") else 570)
         else:
             prep = state["preparation"]
             assert prep is not None
@@ -246,6 +281,10 @@ def _build_synthesis_env(
                             "premise_refs": [f"f-{second_aspect}-1", f"f-{second_aspect}-2"],
                         }
                     )
+                if duplicate_relationship:
+                    duplicate = dict(relationships[0])
+                    duplicate["relationship_ref"] = "rel-1-duplicate-original"
+                    relationships.append(duplicate)
             content = json.dumps({"positions": [], "relationships": []}) if malformed_response else json.dumps(
                 {"positions": positions, "relationships": relationships}
             )
@@ -254,7 +293,7 @@ def _build_synthesis_env(
             json={
                 "model": "qwen/qwen3.8-27b",
                 "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": content}}],
-                "usage": {"prompt_tokens": 450, "completion_tokens": 120, "total_tokens": 570},
+                "usage": {"prompt_tokens": usage_total, "completion_tokens": 0, "total_tokens": usage_total},
             },
         )
 
@@ -289,6 +328,16 @@ def _build_synthesis_env(
                 reserved_tokens=plan.total_reserved_tokens,
                 total_requests=plan.total_requests,
             )
+
+        async def confirm_exact_relationship_verification(self, plan, authorization):
+            state["relationship_consent_calls"] += 1
+            if state["relationship_denied"]:
+                return None
+            from scholarlens.core.relationship_workflow import RelationshipConsentGrant
+            return RelationshipConsentGrant(plan_identity=plan.plan_identity,
+                authorization_identity=authorization.identity,
+                receipt_id="test-receipt-" + authorization.identity[:20],
+                reserved_tokens=plan.planned_reservation, total_requests=len(plan.batches))
 
     consent = UnifiedConsent()
     scheduler = ResearchInferenceScheduler(
@@ -411,6 +460,7 @@ def _build_synthesis_env(
         "reservation_id": reservation_id,
         "state": state,
         "calls": calls,
+        "consent": consent,
     }
 
 

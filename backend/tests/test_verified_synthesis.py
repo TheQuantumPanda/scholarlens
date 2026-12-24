@@ -71,9 +71,11 @@ def test_coverage_contract_keeps_empty_positions_and_unexecuted_claims_distinct(
 
 
 def _prepare_coordinator(tmp_path, *, denied_claim=False, token_ceiling=500_000, request_ceiling=20,
-                         supplementary_evidence=False):
-    env = _build_synthesis_env(tmp_path, aspect_ids=("evaluation_results",), with_relationships=True,
-                               supplementary_evidence=supplementary_evidence)
+                         supplementary_evidence=False, duplicate_relationship=False,
+                         aspect_ids=("evaluation_results",)):
+    env = _build_synthesis_env(tmp_path, aspect_ids=aspect_ids, with_relationships=True,
+                               supplementary_evidence=supplementary_evidence,
+                               duplicate_relationship=duplicate_relationship)
     env["calls"].clear()
     from scholarlens.core.verified_synthesis import VerifiedSynthesisWorkflow
 
@@ -104,6 +106,764 @@ def _prepare_coordinator(tmp_path, *, denied_claim=False, token_ceiling=500_000,
 
     coordinator.claims.execute = execute
     return env, coordinator, prepared, allowed
+
+
+def _track_claim_plan(env, coordinator):
+    original = coordinator.claims.execute
+    async def tracked(plan, **kwargs):
+        env["state"]["claim_plan"] = plan
+        return await original(plan, **kwargs)
+    coordinator.claims.execute = tracked
+
+
+def _enable_relationships(env, coordinator):
+    from scholarlens.core.relationship_workflow import RelationshipVerificationWorkflow
+    relationship_workflow = RelationshipVerificationWorkflow(repository=env["repo"],
+        scheduler=env["scheduler"], consent=env["consent"], persistence=env["persistence"],
+        monotonic=lambda: env["state"]["time"])
+    dispatch = env["scheduler"].dispatch
+    async def tracked_dispatch(**kwargs):
+        try:
+            return await dispatch(**kwargs)
+        except Exception as exc:
+            env["state"]["dispatch_error"] = f"{type(exc).__name__}: {exc}"
+            raise
+    env["scheduler"].dispatch = tracked_dispatch
+    execute = relationship_workflow.execute
+
+    async def tracked(plan, **kwargs):
+        env["state"]["relationship_plan"] = plan
+        env["state"]["relationship_plan_history"].append(plan)
+        try:
+            return await execute(plan, **kwargs)
+        finally:
+            env["state"]["relationship_plan"] = None
+
+    relationship_workflow.execute = tracked
+    from scholarlens.core.verified_synthesis import VerifiedSynthesisWorkflow
+    checked = VerifiedSynthesisWorkflow(synthesis=coordinator.synthesis, claims=coordinator.claims,
+        relationships=relationship_workflow, persistence=coordinator.persistence)
+    coordinator.relationships = checked.relationships
+    return relationship_workflow
+
+
+def _exact_attempt_token_charges(env, ledger):
+    charges = []
+    for reservation in ledger["reservations"]:
+        if not reservation["operation_id"]:
+            continue
+        for attempt in env["scheduler"].attempts_for_operation(reservation["operation_id"]):
+            charges.append(attempt.provider_reported_tokens if attempt.usage_reliable and
+                attempt.provider_reported_tokens is not None else attempt.estimated_reserved_tokens)
+    return sum(charges)
+
+
+def test_relationship_coordinator_uses_separate_authorization_and_associates_exact_result(tmp_path):
+    env, coordinator, prepared, _allowed = _prepare_coordinator(tmp_path)
+    relationships = _enable_relationships(env, coordinator)
+    grounded = asyncio.run(coordinator.execute_new(prepared, continue_verification=True,
+        claim_configuration_identity=env["registration"].configuration_identity, limits=_limits(),
+        authorization_expires_at=500.0, max_claim_requests=5))
+    assert grounded.parent_result_id
+    assert len(grounded.relationship_coverage) == 1
+    assert grounded.relationship_coverage[0].eligible
+    zero = asyncio.run(coordinator.verify_relationships(prepared.workflow,
+        relationship_configuration_identity=env["registration"].configuration_identity, limits=_limits(),
+        authorization_expires_at=500.0, max_relationship_requests=0))
+    assert zero.relationship_coverage[0].eligible and zero.relationship_coverage[0].operational_state == "capacity_limited"
+    assert env["state"]["relationship_consent_calls"] == 0
+    assert not env["state"]["relationship_plan_history"]
+    assert not [row for row in env["persistence"].workflow_record("w", prepared.workflow.workflow_id)["reservations"]
+        if row["role"] == "relationship_verification"]
+    result = asyncio.run(coordinator.verify_relationships(prepared.workflow,
+        relationship_configuration_identity=env["registration"].configuration_identity, limits=_limits(),
+        authorization_expires_at=500.0))
+    assert result.parent_result_id == grounded.parent_result_id
+    assert len(result.relationship_coverage) == 1
+    coverage = result.relationship_coverage[0]
+    assert coverage.eligible and coverage.relationship_result_id, (result.relationships.candidate_results,
+        result.relationships.batch_results, env["calls"], env["state"].get("dispatch_error"))
+    assert coverage.scientific_verdict == "supported"
+    assert coverage.canonical_candidate_id
+    assert len(env["calls"]) == 3  # one generation, one batched claims request, one relationship request
+    ledger = env["persistence"].workflow_record("w", prepared.workflow.workflow_id)
+    assert [row["role"] for row in ledger["reservations"]].count("relationship_verification") == 1
+    assert len(env["persistence"].workflow_results("w", prepared.workflow.workflow_id,
+        role="relationship_verification")) == 1
+    assert ledger["request_attempts"] == 3
+    assert ledger["requests_reserved"] == 0 and ledger["tokens_reserved"] == 0
+    relationship_reservation = next(row for row in ledger["reservations"]
+        if row["role"] == "relationship_verification")
+    relationship_stages = __import__("json").loads(relationship_reservation["stage_bindings_json"])
+    relationship_tokens = sum(row["reserved_tokens"] for row in relationship_stages)
+    assert relationship_tokens > 0
+    assert ledger["tokens_consumed"] == _exact_attempt_token_charges(env, ledger)
+    assert len(coordinator.relationships.scheduler.attempts_for_operation(relationship_reservation["operation_id"])) == 1
+    assert relationships is coordinator.relationships
+    repeated = asyncio.run(coordinator.verify_relationships(prepared.workflow,
+        relationship_configuration_identity=env["registration"].configuration_identity, limits=_limits(),
+        authorization_expires_at=500.0, max_relationship_requests=0))
+    assert repeated.relationship_coverage == result.relationship_coverage
+    assert len(env["calls"]) == 3
+    with pytest.raises(ValueError, match="request limit must be nonnegative"):
+        asyncio.run(coordinator.verify_relationships(prepared.workflow,
+            relationship_configuration_identity=env["registration"].configuration_identity, limits=_limits(),
+            authorization_expires_at=500.0, max_relationship_requests=-1))
+    assert len(env["calls"]) == 3
+    assert env["persistence"].workflow_record("w", prepared.workflow.workflow_id) == ledger
+
+
+def test_relationship_denial_is_visible_and_later_explicit_call_executes_once(tmp_path):
+    env, coordinator, prepared, _allowed = _prepare_coordinator(tmp_path)
+    _enable_relationships(env, coordinator)
+    grounded = asyncio.run(coordinator.execute_new(prepared, continue_verification=True,
+        claim_configuration_identity=env["registration"].configuration_identity, limits=_limits(),
+        authorization_expires_at=500.0, max_claim_requests=5))
+    env["state"]["relationship_denied"] = True
+    denied = asyncio.run(coordinator.verify_relationships(prepared.workflow,
+        relationship_configuration_identity=env["registration"].configuration_identity, limits=_limits(),
+        authorization_expires_at=500.0))
+    assert not denied.relationship_coverage[0].relationship_result_id
+    assert denied.relationship_coverage[0].scientific_verdict is None
+    assert denied.relationship_coverage[0].operational_state == "authorization_denied_or_unavailable"
+    assert len(env["calls"]) == 2
+    env["state"]["relationship_denied"] = False
+    continued = asyncio.run(coordinator.verify_relationships(prepared.workflow,
+        relationship_configuration_identity=env["registration"].configuration_identity, limits=_limits(),
+        authorization_expires_at=500.0))
+    assert continued.parent_result_id == grounded.parent_result_id
+    assert continued.relationship_coverage[0].relationship_result_id
+    assert continued.relationship_coverage[0].scientific_verdict == "supported"
+    assert len(env["calls"]) == 3
+
+
+def test_historical_parent_requires_explicit_claim_and_relationship_authorization(tmp_path):
+    env = _build_synthesis_env(tmp_path, aspect_ids=("evaluation_results",), with_relationships=True)
+    generation_call_count = len(env["calls"])
+    from scholarlens.core.verified_synthesis import VerifiedSynthesisWorkflow
+    coordinator = VerifiedSynthesisWorkflow(synthesis=env["syn_workflow"], claims=env["claim_workflow"],
+        persistence=env["persistence"])
+    _track_claim_plan(env, coordinator)
+    workflow = coordinator.start_existing("w", env["executed"].result_id,
+        token_ceiling=500_000, request_ceiling=20)
+    relationships = _enable_relationships(env, coordinator)
+    assert len(env["calls"]) == generation_call_count
+    assert not env["persistence"].workflow_results("w", workflow.workflow_id,
+        role="relationship_verification")
+    claims = asyncio.run(coordinator.verify_existing(workflow,
+        claim_configuration_identity=env["registration"].configuration_identity, limits=_limits(),
+        authorization_expires_at=500.0, max_claim_requests=5))
+    assert claims.parent_result_id == env["executed"].result_id
+    assert claims.findings and all(item.result_id and item.verdict == "supported" for item in claims.findings)
+    assert len(env["calls"]) == generation_call_count + 1
+    assert env["state"]["relationship_consent_calls"] == 0
+    result = asyncio.run(coordinator.verify_relationships(workflow,
+        relationship_configuration_identity=env["registration"].configuration_identity, limits=_limits(),
+        authorization_expires_at=500.0))
+    assert result.parent_result_id == env["executed"].result_id
+    assert result.relationship_coverage and result.relationship_coverage[0].relationship_result_id
+    assert len(env["calls"]) == generation_call_count + 2
+    assert env["state"]["relationship_consent_calls"] == 1
+    association = env["persistence"].workflow_results("w", workflow.workflow_id,
+        role="relationship_verification")
+    assert len(association) == 1
+    assert association[0]["operation_id"] == result.relationships.operation_id
+    ledger = env["persistence"].workflow_record("w", workflow.workflow_id)
+    assert ledger["request_attempts"] == 2
+    assert ledger["tokens_consumed"] == _exact_attempt_token_charges(env, ledger)
+    assert relationships is coordinator.relationships
+
+    from scholarlens.core.grounded_synthesis import prepare_grounded_synthesis
+    second_request = SynthesisRequest(workspace_id="w", paper_ids=env["executed"].candidate.paper_ids,
+        topic="a separate historical parent for workflow isolation", aspect_ids=("evaluation_results",))
+    second_preparation = prepare_grounded_synthesis(env["repo"], env["search"], second_request,
+        index_bindings=env["bindings"], registration=env["registration"],
+        requirements=AssemblyRequirements(), limits=_limits(), reservation_limit=100_000)
+    env["state"]["preparation"] = second_preparation
+    second_plan = env["syn_workflow"].execution_plan(second_preparation, reservation_limit=100_000,
+        authorization_expires_at=500.0)
+    second_parent = asyncio.run(env["syn_workflow"].execute(second_plan))
+    assert second_parent.result_id and second_parent.result_id != env["executed"].result_id
+    second = coordinator.start_existing("w", second_parent.result_id, token_ceiling=500_000, request_ceiling=20)
+    assert not env["persistence"].workflow_results("w", second.workflow_id,
+        role="relationship_verification")
+    second_claims = asyncio.run(coordinator.verify_existing(second,
+        claim_configuration_identity=env["registration"].configuration_identity, limits=_limits(),
+        authorization_expires_at=500.0, max_claim_requests=5))
+    assert second_claims.parent_result_id == second_parent.result_id
+    second_result = asyncio.run(coordinator.verify_relationships(second,
+        relationship_configuration_identity=env["registration"].configuration_identity, limits=_limits(),
+        authorization_expires_at=500.0))
+    assert second_result.relationship_coverage[0].relationship_result_id
+    assert second_result.relationship_coverage[0].relationship_result_id != result.relationship_coverage[0].relationship_result_id
+    assert len(env["persistence"].workflow_results("w", second.workflow_id,
+        role="relationship_verification")) == 1
+
+    before = env["persistence"].workflow_record("w", workflow.workflow_id)
+    from scholarlens.core.relationship_workflow import RelationshipVerificationWorkflow
+    incompatible = RelationshipVerificationWorkflow(repository=object(), scheduler=env["scheduler"],
+        consent=env["consent"], persistence=env["persistence"], monotonic=lambda: env["state"]["time"])
+    with pytest.raises(ValueError, match="share repository, scheduler, and persistence"):
+        VerifiedSynthesisWorkflow(synthesis=coordinator.synthesis, claims=coordinator.claims,
+            relationships=incompatible, persistence=coordinator.persistence)
+    assert env["persistence"].workflow_record("w", workflow.workflow_id) == before
+
+
+def test_exhausted_cumulative_request_and_token_capacity_prevents_relationship_consent(tmp_path):
+    env = _build_synthesis_env(tmp_path, aspect_ids=("evaluation_results",), with_relationships=True)
+    from scholarlens.core.claim_verification import candidates_from_persisted_result, plan_verification_batches
+    from scholarlens.core.research_evidence import ResearchScope
+    candidates = candidates_from_persisted_result(env["persistence"], "w", env["executed"].result_id,
+        "grounded_synthesis", synthesis_workflow=env["syn_workflow"])
+    claim_plan = plan_verification_batches(env["persistence"], ResearchScope(workspace_id="w",
+        paper_ids=env["executed"].candidate.paper_ids), candidates,
+        registration=env["scheduler"].registered_client(env["registration"].configuration_identity),
+        limits=_limits(), aggregate_token_budget=500_000, max_requests=20)
+    claim_tokens = sum(batch.accounting.total_token_reservation for batch in claim_plan.batches)
+    claim_requests = len(claim_plan.batches)
+    assert claim_tokens > 0 and claim_requests > 0
+    from scholarlens.core.verified_synthesis import VerifiedSynthesisWorkflow
+    coordinator = VerifiedSynthesisWorkflow(synthesis=env["syn_workflow"], claims=env["claim_workflow"],
+        persistence=env["persistence"])
+    _track_claim_plan(env, coordinator)
+    workflow = coordinator.start_existing("w", env["executed"].result_id,
+        token_ceiling=claim_tokens, request_ceiling=claim_requests + 1)
+    env["state"]["claim_full_reservation_usage"] = True
+    _enable_relationships(env, coordinator)
+    claims = asyncio.run(coordinator.verify_existing(workflow,
+        claim_configuration_identity=env["registration"].configuration_identity, limits=_limits(),
+        authorization_expires_at=500.0, max_claim_requests=20))
+    assert claims.findings and all(item.result_id for item in claims.findings)
+    ledger = env["persistence"].workflow_record("w", workflow.workflow_id)
+    assert ledger["tokens_consumed"] == claim_tokens and ledger["tokens_reserved"] == 0
+    assert ledger["request_attempts"] == claim_requests
+    before = len(env["calls"])
+    result = asyncio.run(coordinator.verify_relationships(workflow,
+        relationship_configuration_identity=env["registration"].configuration_identity, limits=_limits(),
+        authorization_expires_at=500.0))
+    after = env["persistence"].workflow_record("w", workflow.workflow_id)
+    assert result.relationship_coverage and all(item.eligible and not item.relationship_result_id
+        and item.operational_state == "capacity_limited" for item in result.relationship_coverage)
+    assert len(env["calls"]) == before
+    assert env["state"]["relationship_consent_calls"] == 0
+    assert after["request_attempts"] == claim_requests and after["tokens_consumed"] == claim_tokens
+    assert not [row for row in after["reservations"] if row["role"] == "relationship_verification"]
+
+
+def test_exhausted_cumulative_request_capacity_prevents_relationship_consent(tmp_path):
+    env, coordinator, prepared, _allowed = _prepare_coordinator(tmp_path, request_ceiling=2)
+    _enable_relationships(env, coordinator)
+    grounded = asyncio.run(coordinator.execute_new(prepared, continue_verification=True,
+        claim_configuration_identity=env["registration"].configuration_identity, limits=_limits(),
+        authorization_expires_at=500.0, max_claim_requests=5))
+    before = env["persistence"].workflow_record("w", prepared.workflow.workflow_id)
+    assert before["request_attempts"] == 2
+    result = asyncio.run(coordinator.verify_relationships(prepared.workflow,
+        relationship_configuration_identity=env["registration"].configuration_identity, limits=_limits(),
+        authorization_expires_at=500.0))
+    after = env["persistence"].workflow_record("w", prepared.workflow.workflow_id)
+    assert grounded.parent_result_id
+    assert result.relationship_coverage and all(item.eligible and item.operational_state == "capacity_limited"
+        and not item.relationship_result_id for item in result.relationship_coverage)
+    assert after["request_attempts"] == before["request_attempts"]
+    assert env["state"]["relationship_consent_calls"] == 0
+    assert not [row for row in after["reservations"] if row["role"] == "relationship_verification"]
+
+
+def test_mixed_supported_unsupported_and_insufficient_premises_preserve_complete_blocked_coverage(tmp_path):
+    env = _build_synthesis_env(tmp_path, aspect_ids=("evaluation_results", "limitations"),
+        with_relationships=True)
+    env["calls"].clear()
+    from scholarlens.core.verified_synthesis import VerifiedSynthesisWorkflow
+    coordinator = VerifiedSynthesisWorkflow(synthesis=env["syn_workflow"], claims=env["claim_workflow"],
+        persistence=env["persistence"])
+    _track_claim_plan(env, coordinator)
+    prepared = coordinator.prepare_new(env["prep"].request_input, search=env["search"],
+        index_bindings=env["bindings"], requirements=AssemblyRequirements(), limits=_limits(),
+        registration=env["registration"], reservation_limit=100_000, token_ceiling=500_000,
+        request_ceiling=20, authorization_expires_at=500.0)
+    _enable_relationships(env, coordinator)
+    generated = asyncio.run(coordinator.execute_new(prepared))
+    blocked_proposition = generated.relationship_propositions[-1]
+    assert len(blocked_proposition.premise_finding_ids) >= 2
+    finding_candidates = {item.finding_id: item.candidate.candidate_id for item in generated.findings}
+    env["state"]["claim_verdicts"] = {
+        finding_candidates[blocked_proposition.premise_finding_ids[0]]: "unsupported",
+        finding_candidates[blocked_proposition.premise_finding_ids[1]]: "insufficient_evidence",
+    }
+    claim_coverage = asyncio.run(coordinator.verify_existing(prepared.workflow,
+        claim_configuration_identity=env["registration"].configuration_identity, limits=_limits(),
+        authorization_expires_at=500.0, max_claim_requests=5))
+    result = asyncio.run(coordinator.verify_relationships(prepared.workflow,
+        relationship_configuration_identity=env["registration"].configuration_identity, limits=_limits(),
+        authorization_expires_at=500.0))
+    coverage = result.relationship_coverage
+    assert len(coverage) == 2
+    assert [item.relationship_id for item in coverage] == [item.relationship_id for item in result.relationship_propositions]
+    eligible, blocked = next(item for item in coverage if item.eligible), next(item for item in coverage if not item.eligible)
+    assert eligible.relationship_result_id and eligible.scientific_verdict == "supported"
+    assert blocked.relationship_result_id is None and blocked.scientific_verdict is None
+    assert blocked.relationship_id == blocked_proposition.relationship_id
+    assert blocked.premise_finding_ids == blocked_proposition.premise_finding_ids
+    assert [item.scientific_verdict for item in blocked.premises] == ["unsupported", "insufficient_evidence"]
+    assert all(item.operational_state == "completed" for item in blocked.premises)
+    assert all(item.scientific_reason and "Synthetic claim" in item.scientific_reason for item in blocked.premises)
+    assert [item.finding_id for item in blocked.premises] == list(blocked.premise_finding_ids)
+    assert [item.candidate_id for item in blocked.premises] == [finding_candidates[fid]
+        for fid in blocked_proposition.premise_finding_ids]
+    assert all(item.claim_result_id for item in blocked.premises)
+    assert [item.claim_result_id for item in blocked.premises] == [next(item.result_id for item in claim_coverage.findings
+        if item.candidate.candidate_id == candidate_id) for candidate_id in
+            [finding_candidates[fid] for fid in blocked_proposition.premise_finding_ids]]
+    blocked_claims = [item for item in claim_coverage.findings if item.candidate.candidate_id in
+        {premise.candidate_id for premise in blocked.premises}]
+    assert all(item.result_id and item.candidate.scientific_conditions and item.candidate.relevant_limitations
+        for item in blocked_claims)
+    assert len(env["state"]["relationship_plan_history"]) == 1
+    assert len(env["state"]["relationship_plan_history"][0].requests) == 1
+    assert len(env["persistence"].workflow_relationship_candidates("w", prepared.workflow.workflow_id)) == 1
+    assert len(env["persistence"].workflow_results("w", prepared.workflow.workflow_id,
+        role="relationship_verification")) == 1
+
+
+def test_unattempted_premises_and_empty_inventory_create_no_relationship_authorization(tmp_path):
+    env, coordinator, prepared, _allowed = _prepare_coordinator(tmp_path)
+    _enable_relationships(env, coordinator)
+    asyncio.run(coordinator.execute_new(prepared))
+    claims = asyncio.run(coordinator.verify_existing(prepared.workflow,
+        claim_configuration_identity=env["registration"].configuration_identity, limits=_limits(),
+        authorization_expires_at=500.0, max_claim_requests=0))
+    result = asyncio.run(coordinator.verify_relationships(prepared.workflow,
+        relationship_configuration_identity=env["registration"].configuration_identity, limits=_limits(),
+        authorization_expires_at=500.0))
+    assert result.relationship_coverage
+    assert all(not item.eligible and item.scientific_verdict is None for item in result.relationship_coverage)
+    assert all(premise.operational_state == "capacity_limited" for item in result.relationship_coverage
+        for premise in item.premises)
+    assert not env["state"]["relationship_plan_history"]
+    assert env["state"]["relationship_consent_calls"] == 0
+    assert not [row for row in env["persistence"].workflow_record("w", prepared.workflow.workflow_id)["reservations"]
+        if row["role"] == "relationship_verification"]
+    assert len(env["calls"]) == 1
+    assert claims.findings
+
+    empty_env = _build_synthesis_env(tmp_path / "empty", aspect_ids=("evaluation_results",),
+        empty_findings=True, with_relationships=False)
+    empty_env["calls"].clear()
+    from scholarlens.core.verified_synthesis import VerifiedSynthesisWorkflow
+    empty_coordinator = VerifiedSynthesisWorkflow(synthesis=empty_env["syn_workflow"],
+        claims=empty_env["claim_workflow"], persistence=empty_env["persistence"])
+    empty_prepared = empty_coordinator.prepare_new(empty_env["prep"].request_input, search=empty_env["search"],
+        index_bindings=empty_env["bindings"], requirements=AssemblyRequirements(), limits=_limits(),
+        registration=empty_env["registration"], reservation_limit=100_000, token_ceiling=500_000,
+        request_ceiling=20, authorization_expires_at=500.0)
+    empty_relationships = _enable_relationships(empty_env, empty_coordinator)
+    asyncio.run(empty_coordinator.execute_new(empty_prepared))
+    empty = asyncio.run(empty_coordinator.verify_relationships(empty_prepared.workflow,
+        relationship_configuration_identity=empty_env["registration"].configuration_identity, limits=_limits(),
+        authorization_expires_at=500.0))
+    assert empty.relationship_coverage == ()
+    assert empty.relationships is None
+    assert empty_env["state"]["relationship_consent_calls"] == 0
+    assert not [row for row in empty_env["persistence"].workflow_record("w", empty_prepared.workflow.workflow_id)["reservations"]
+        if row["role"] == "relationship_verification"]
+    assert empty_relationships is empty_coordinator.relationships
+
+
+@pytest.mark.parametrize("response_mode,expected_operational", [("invalid", "operational_failure"),
+    ("unknown", "unknown_remote_outcome")])
+def test_unresolved_claim_outcomes_block_relationship_execution_without_verdict(
+        tmp_path, response_mode, expected_operational):
+    env, coordinator, prepared, _allowed = _prepare_coordinator(tmp_path)
+    _enable_relationships(env, coordinator)
+    env["state"]["claim_response_mode"] = response_mode
+    asyncio.run(coordinator.execute_new(prepared))
+    before = len(env["calls"])
+    asyncio.run(coordinator.verify_existing(prepared.workflow,
+        claim_configuration_identity=env["registration"].configuration_identity, limits=_limits(),
+        authorization_expires_at=500.0, max_claim_requests=5))
+    result = asyncio.run(coordinator.verify_relationships(prepared.workflow,
+        relationship_configuration_identity=env["registration"].configuration_identity, limits=_limits(),
+        authorization_expires_at=500.0))
+    assert len(result.relationship_coverage) == 1
+    assert not result.relationship_coverage[0].eligible
+    assert result.relationship_coverage[0].scientific_verdict is None, result.relationship_coverage[0].model_dump()
+    assert all(item.operational_state == expected_operational for item in result.relationship_coverage[0].premises), \
+        [item.model_dump() for item in result.relationship_coverage[0].premises]
+    assert len(env["calls"]) == before + 1  # claim attempt only; no relationship transport
+    assert env["state"]["relationship_consent_calls"] == 0
+    assert not [row for row in env["persistence"].workflow_record("w", prepared.workflow.workflow_id)["reservations"]
+        if row["role"] == "relationship_verification"]
+
+
+@pytest.mark.parametrize("response_mode,expected_status", [("invalid", "operational_failure"),
+    ("unknown", "unknown_remote_outcome")])
+def test_invalid_and_unknown_relationship_responses_remain_operational_and_protected(
+        tmp_path, response_mode, expected_status):
+    env, coordinator, prepared, _allowed = _prepare_coordinator(tmp_path)
+    _enable_relationships(env, coordinator)
+    grounded = asyncio.run(coordinator.execute_new(prepared, continue_verification=True,
+        claim_configuration_identity=env["registration"].configuration_identity, limits=_limits(),
+        authorization_expires_at=500.0, max_claim_requests=5))
+    env["state"]["relationship_response_mode"] = response_mode
+    first = asyncio.run(coordinator.verify_relationships(prepared.workflow,
+        relationship_configuration_identity=env["registration"].configuration_identity, limits=_limits(),
+        authorization_expires_at=500.0))
+    coverage = first.relationship_coverage[0]
+    assert not coverage.relationship_result_id and coverage.scientific_verdict is None
+    assert coverage.operational_state == expected_status
+    assert coverage.premises and all(item.scientific_verdict == "supported" for item in coverage.premises)
+    if response_mode == "invalid":
+        assert coverage.diagnostic_result_id
+    else:
+        assert coverage.diagnostic_result_id is None
+    ledger = env["persistence"].workflow_record("w", prepared.workflow.workflow_id)
+    reservation = next(row for row in ledger["reservations"] if row["role"] == "relationship_verification")
+    assert reservation["operation_id"]
+    assert len(coordinator.relationships.scheduler.attempts_for_operation(reservation["operation_id"])) == 1
+    calls = len(env["calls"])
+    attempts = coordinator.relationships.scheduler.attempts_for_operation(reservation["operation_id"])
+    assert len(attempts) == 1
+    repeated = asyncio.run(coordinator.verify_relationships(prepared.workflow,
+        relationship_configuration_identity=env["registration"].configuration_identity, limits=_limits(),
+        authorization_expires_at=500.0))
+    assert repeated.relationship_coverage == first.relationship_coverage
+    assert len(env["calls"]) == calls
+    assert coordinator.relationships.scheduler.attempts_for_operation(reservation["operation_id"]) == attempts
+    after = env["persistence"].workflow_record("w", prepared.workflow.workflow_id)
+    assert after["request_attempts"] == ledger["request_attempts"]
+    assert after["tokens_consumed"] == ledger["tokens_consumed"]
+    assert grounded.parent_result_id
+
+
+def test_released_zero_attempt_relationship_reservation_does_not_shadow_later_invalid_attempt(tmp_path):
+    env, coordinator, prepared, _allowed = _prepare_coordinator(tmp_path)
+    _enable_relationships(env, coordinator)
+    asyncio.run(coordinator.execute_new(prepared, continue_verification=True,
+        claim_configuration_identity=env["registration"].configuration_identity, limits=_limits(),
+        authorization_expires_at=500.0, max_claim_requests=5))
+    scheduler = coordinator.relationships.scheduler
+    original_dispatch = scheduler.dispatch
+
+    async def cancel_before_transport(**kwargs):
+        scheduler.cancel(kwargs["operation_id"])
+        return await original_dispatch(**kwargs)
+
+    scheduler.dispatch = cancel_before_transport
+    cancelled = asyncio.run(coordinator.verify_relationships(prepared.workflow,
+        relationship_configuration_identity=env["registration"].configuration_identity, limits=_limits(),
+        authorization_expires_at=500.0))
+    scheduler.dispatch = original_dispatch
+    ledger = env["persistence"].workflow_record("w", prepared.workflow.workflow_id)
+    old = next(row for row in ledger["reservations"] if row["role"] == "relationship_verification")
+    # Terminal stage capacity is released while the reservation row itself remains completed.
+    assert old["state"] == "completed"
+    assert not scheduler.attempts_for_operation(old["operation_id"])
+    assert cancelled.relationship_coverage[0].scientific_verdict is None
+
+    env["state"]["relationship_response_mode"] = "invalid"
+    attempted = asyncio.run(coordinator.verify_relationships(prepared.workflow,
+        relationship_configuration_identity=env["registration"].configuration_identity, limits=_limits(),
+        authorization_expires_at=500.0))
+    current = attempted.relationship_coverage[0]
+    assert current.operational_state == "operational_failure"
+    assert current.diagnostic_result_id
+    assert current.scientific_verdict is None
+    assert len(scheduler.attempts_for_operation(old["operation_id"])) == 0
+    later = next(row for row in env["persistence"].workflow_record(
+        "w", prepared.workflow.workflow_id)["reservations"]
+        if row["role"] == "relationship_verification" and row["reservation_id"] != old["reservation_id"])
+    assert scheduler.attempts_for_operation(later["operation_id"])
+    before = env["persistence"].workflow_record("w", prepared.workflow.workflow_id)
+    calls = len(env["calls"])
+    repeated = asyncio.run(coordinator.verify_relationships(prepared.workflow,
+        relationship_configuration_identity=env["registration"].configuration_identity, limits=_limits(),
+        authorization_expires_at=500.0))
+    assert repeated.relationship_coverage == attempted.relationship_coverage
+    assert len(env["calls"]) == calls
+    assert env["persistence"].workflow_record("w", prepared.workflow.workflow_id)["request_attempts"] == before["request_attempts"]
+
+
+def test_equivalent_original_propositions_deduplicate_candidate_and_keep_every_mapping(tmp_path):
+    env, coordinator, prepared, _allowed = _prepare_coordinator(tmp_path, duplicate_relationship=True,
+        aspect_ids=("evaluation_results", "limitations"))
+    relationships = _enable_relationships(env, coordinator)
+    grounded = asyncio.run(coordinator.execute_new(prepared, continue_verification=True,
+        claim_configuration_identity=env["registration"].configuration_identity, limits=_limits(),
+        authorization_expires_at=500.0, max_claim_requests=5))
+    assert len(grounded.relationship_propositions) == 3
+    assert len({item.relationship_id for item in grounded.relationship_propositions}) == 3
+    assert len(grounded.findings) == 4 and all(item.result_id and item.verdict == "supported" for item in grounded.findings)
+    asyncio.run(coordinator.verify_relationships(prepared.workflow,
+        relationship_configuration_identity=env["registration"].configuration_identity, limits=_limits(),
+        authorization_expires_at=500.0, max_relationship_requests=0))
+    from scholarlens.core.relationship_verification import RelationshipCandidate, RelationshipCandidateInput, plan_relationship_batches
+    registered_before_dispatch = env["persistence"].workflow_relationship_candidates("w", prepared.workflow.workflow_id)
+    dry_inputs = tuple(RelationshipCandidateInput(premise_result_ids=tuple(item.result_id for item in candidate.premises),
+        proposition=candidate.proposition) for candidate in (RelationshipCandidate.model_validate_json(
+            __import__("json").dumps(raw)) for raw in registered_before_dispatch))
+    dry_plan = plan_relationship_batches(persistence=env["persistence"], workspace_id="w", candidates=dry_inputs,
+        configuration_identity=env["registration"].configuration_identity, scheduler=env["scheduler"],
+        limits=_limits(), aggregate_token_budget=500_000, max_requests=20, paper_ids=prepared.workflow.paper_ids)
+    assert len(dry_plan.batches) == 1  # Existing small evidence fixture packs both distinct candidates into one stage.
+    result = asyncio.run(coordinator.verify_relationships(prepared.workflow,
+        relationship_configuration_identity=env["registration"].configuration_identity, limits=_limits(),
+        authorization_expires_at=500.0, max_relationship_requests=1))
+    first, distinct, duplicate = result.relationship_coverage
+    assert first.eligible and duplicate.eligible, [item.model_dump() for item in result.relationship_coverage]
+    assert first.relationship_id != duplicate.relationship_id
+    assert first.canonical_candidate_id == duplicate.canonical_candidate_id
+    assert first.relationship_result_id == duplicate.relationship_result_id
+    assert first.relationship_result_id
+    assert duplicate.shared_with_relationship_ids == (first.relationship_id,)
+    assert distinct.canonical_candidate_id != first.canonical_candidate_id
+    assert distinct.relationship_result_id
+    plan = env["state"]["relationship_plan_history"][0]
+    assert len(plan.requests) == 2 and len(plan.batches) == 1 and len(plan.outcomes) == 2
+    registered = env["persistence"].workflow_relationship_candidates("w", prepared.workflow.workflow_id)
+    associated = env["persistence"].workflow_results("w", prepared.workflow.workflow_id,
+        role="relationship_verification")
+    assert len(registered) == 2 and len(associated) == 2
+    from scholarlens.core.relationship_workflow import open_saved_relationship_assessment
+    associated_candidates = [open_saved_relationship_assessment(env["persistence"], "w", row["result_id"]).candidate.candidate_id
+        for row in associated]
+    assert associated_candidates.count(first.canonical_candidate_id) == 1
+    assert associated_candidates.count(distinct.canonical_candidate_id) == 1
+    assert env["persistence"].workflow_record("w", prepared.workflow.workflow_id)["request_attempts"] == 3
+    calls = len(env["calls"])
+    ledger = env["persistence"].workflow_record("w", prepared.workflow.workflow_id)
+    repeated = asyncio.run(coordinator.verify_relationships(prepared.workflow,
+        relationship_configuration_identity=env["registration"].configuration_identity, limits=_limits(),
+        authorization_expires_at=500.0))
+    after = env["persistence"].workflow_record("w", prepared.workflow.workflow_id)
+    assert repeated.relationship_coverage == result.relationship_coverage
+    assert len(env["calls"]) == calls
+    assert after["request_attempts"] == ledger["request_attempts"]
+    assert after["tokens_consumed"] == ledger["tokens_consumed"]
+
+
+def test_relationship_persisted_result_association_failure_recovers_without_redispatch(tmp_path):
+    env, coordinator, prepared, _allowed = _prepare_coordinator(tmp_path)
+    _enable_relationships(env, coordinator)
+    grounded = asyncio.run(coordinator.execute_new(prepared, continue_verification=True,
+        claim_configuration_identity=env["registration"].configuration_identity, limits=_limits(),
+        authorization_expires_at=500.0, max_claim_requests=5))
+    original_associate = env["persistence"].associate_verified_workflow_result
+    failed = {"once": False}
+
+    def fail_relationship_association(*args, **kwargs):
+        if kwargs.get("role") == "relationship_verification" and not failed["once"]:
+            failed["once"] = True
+            raise RuntimeError("injected relationship association checkpoint failure")
+        return original_associate(*args, **kwargs)
+
+    env["persistence"].associate_verified_workflow_result = fail_relationship_association
+    with pytest.raises(RuntimeError, match="injected relationship association checkpoint failure"):
+        asyncio.run(coordinator.verify_relationships(prepared.workflow,
+            relationship_configuration_identity=env["registration"].configuration_identity, limits=_limits(),
+            authorization_expires_at=500.0))
+    env["persistence"].associate_verified_workflow_result = original_associate
+    ledger = env["persistence"].workflow_record("w", prepared.workflow.workflow_id)
+    reservation = next(item for item in ledger["reservations"] if item["role"] == "relationship_verification")
+    stage = __import__("json").loads(reservation["stage_bindings_json"])[0]
+    persisted_ids = env["persistence"].result_ids_for_stage("w", reservation["operation_id"], stage["stage_id"])
+    assert len(persisted_ids) == 1
+    assert not env["persistence"].workflow_results("w", prepared.workflow.workflow_id,
+        role="relationship_verification")
+    attempt_ids = {item.attempt_identity for item in coordinator.relationships.scheduler.attempts_for_operation(reservation["operation_id"])}
+    assert attempt_ids
+    before_competing = env["persistence"].workflow_record("w", prepared.workflow.workflow_id)
+    from scholarlens.core.verified_workflow import WorkflowStageBinding, reserve_workflow_operation
+    from scholarlens.storage.research import ResearchPersistenceConflict
+    plan = env["state"]["relationship_plan_history"][-1]
+    relationship = coordinator.relationships
+    authorization = relationship._build_authorization(plan, authorization_expires_at=500.0)
+    binding = WorkflowStageBinding(stage_id=stage["stage_id"], request_identity=plan.batches[0].request.request_identity,
+        payload_identity=plan.batches[0].payload.payload_identity,
+        accounting_identity=__import__("scholarlens.core.accounting", fromlist=["accounting_identity"])
+            .accounting_identity(plan.batches[0].accounting),
+        reserved_tokens=plan.batches[0].accounting.total_token_reservation,
+        candidate_ids=tuple(stage["candidate_ids"]))
+    with pytest.raises(ResearchPersistenceConflict, match="relationship candidate already has protected ownership"):
+        reserve_workflow_operation(env["persistence"], authorization, workflow_id=prepared.workflow.workflow_id,
+            role="relationship_verification", reservation_id="c" * 64, stages=(binding,))
+    assert env["persistence"].workflow_record("w", prepared.workflow.workflow_id) == before_competing
+    calls = len(env["calls"])
+    recovered = asyncio.run(coordinator.recover_child(prepared.workflow, operation_id=reservation["operation_id"],
+        role="relationship_verification"))
+    repeated = asyncio.run(coordinator.recover_child(prepared.workflow, operation_id=reservation["operation_id"],
+        role="relationship_verification"))
+    assert recovered.operation_id == repeated.operation_id == reservation["operation_id"]
+    assert len(env["persistence"].workflow_results("w", prepared.workflow.workflow_id,
+        role="relationship_verification")) == 1
+    assert len(env["calls"]) == calls == 3
+    after = env["persistence"].workflow_record("w", prepared.workflow.workflow_id)
+    assert after["request_attempts"] == 3
+    assert after["tokens_consumed"] == before_competing["tokens_consumed"]
+    assert after["tokens_consumed"] == _exact_attempt_token_charges(env, after)
+    associated = env["persistence"].workflow_results("w", prepared.workflow.workflow_id,
+        role="relationship_verification")[0]
+    assert associated["result_id"] == persisted_ids[0]
+    assert associated["operation_id"] == reservation["operation_id"]
+    assert associated["reservation_id"] == reservation["reservation_id"]
+    assert associated["role"] == "relationship_verification"
+    assert env["persistence"].workflow_record("w", prepared.workflow.workflow_id)["request_attempts"] == before_competing["request_attempts"]
+    recovered_coverage = asyncio.run(coordinator.verify_relationships(prepared.workflow,
+        relationship_configuration_identity=env["registration"].configuration_identity, limits=_limits(),
+        authorization_expires_at=500.0))
+    assert recovered_coverage.relationship_coverage[0].relationship_result_id == persisted_ids[0]
+    assert recovered_coverage.relationship_coverage[0].canonical_candidate_id == stage["candidate_ids"][0]
+    assert len(env["calls"]) == calls
+    assert grounded.parent_result_id
+
+
+def test_relationship_durable_response_persistence_failure_recovers_through_coordinator(tmp_path):
+    env, coordinator, prepared, _allowed = _prepare_coordinator(tmp_path)
+    _enable_relationships(env, coordinator)
+    grounded = asyncio.run(coordinator.execute_new(prepared, continue_verification=True,
+        claim_configuration_identity=env["registration"].configuration_identity, limits=_limits(),
+        authorization_expires_at=500.0, max_claim_requests=5))
+    persistence = env["persistence"]
+    original_save = persistence.save_result_bundles
+    failed = {"once": False}
+
+    def fail_relationship_bundle(entries, *args, **kwargs):
+        entries = tuple(entries)
+        if entries and entries[0][0].stage_id.startswith("relationship_batch_") and not failed["once"]:
+            failed["once"] = True
+            raise OSError("injected relationship application-result persistence failure")
+        return original_save(entries, *args, **kwargs)
+
+    persistence.save_result_bundles = fail_relationship_bundle
+    pending = asyncio.run(coordinator.verify_relationships(prepared.workflow,
+        relationship_configuration_identity=env["registration"].configuration_identity, limits=_limits(),
+        authorization_expires_at=500.0))
+    persistence.save_result_bundles = original_save
+    assert pending.relationships.status == "awaiting_persistence"
+    assert pending.relationship_coverage[0].relationship_result_id is None
+    assert pending.relationship_coverage[0].scientific_verdict is None
+    record = persistence.workflow_record("w", prepared.workflow.workflow_id)
+    reservation = next(item for item in record["reservations"] if item["role"] == "relationship_verification")
+    stage = __import__("json").loads(reservation["stage_bindings_json"])[0]
+    operation_id = reservation["operation_id"]
+    assert persistence.result_ids_for_stage("w", operation_id, stage["stage_id"]) == ()
+    attempts_before = coordinator.relationships.scheduler.attempts_for_operation(operation_id)
+    assert len(attempts_before) == 1 and attempts_before[0].stage == stage["stage_id"]
+    response = coordinator.relationships.scheduler.completed_response(operation_id, stage["stage_id"])
+    assert response is not None
+    from scholarlens.core.verified_workflow import WorkflowStageBinding, reserve_workflow_operation
+    from scholarlens.storage.research import ResearchPersistenceConflict
+    plan = env["state"]["relationship_plan_history"][-1]
+    authorization = coordinator.relationships._build_authorization(plan, authorization_expires_at=500.0)
+    binding = WorkflowStageBinding(stage_id=stage["stage_id"],
+        request_identity=plan.batches[0].request.request_identity,
+        payload_identity=plan.batches[0].payload.payload_identity,
+        accounting_identity=accounting_identity(plan.batches[0].accounting),
+        reserved_tokens=plan.batches[0].accounting.total_token_reservation,
+        candidate_ids=tuple(stage["candidate_ids"]))
+    before_competing = persistence.workflow_record("w", prepared.workflow.workflow_id)
+    with pytest.raises(ResearchPersistenceConflict, match="relationship candidate already has protected ownership"):
+        reserve_workflow_operation(persistence, authorization, workflow_id=prepared.workflow.workflow_id,
+            role="relationship_verification", reservation_id="d" * 64, stages=(binding,))
+    assert persistence.workflow_record("w", prepared.workflow.workflow_id) == before_competing
+    calls = len(env["calls"])
+    requests_before, tokens_before = record["request_attempts"], record["tokens_consumed"]
+    recovered = asyncio.run(coordinator.recover_child(prepared.workflow, operation_id=operation_id,
+        role="relationship_verification"))
+    repeated = asyncio.run(coordinator.recover_child(prepared.workflow, operation_id=operation_id,
+        role="relationship_verification"))
+    associated = persistence.workflow_results("w", prepared.workflow.workflow_id, role="relationship_verification")
+    assert recovered.operation_id == repeated.operation_id == operation_id
+    assert len(associated) == 1 and associated[0]["operation_id"] == operation_id
+    assert associated[0]["result_id"] == persistence.result_ids_for_stage("w", operation_id, stage["stage_id"])[0]
+    assert len(env["calls"]) == calls
+    after = persistence.workflow_record("w", prepared.workflow.workflow_id)
+    assert after["request_attempts"] == requests_before and after["tokens_consumed"] == tokens_before
+    assert after["tokens_consumed"] == _exact_attempt_token_charges(env, after)
+    recovered_coverage = asyncio.run(coordinator.verify_relationships(prepared.workflow,
+        relationship_configuration_identity=env["registration"].configuration_identity, limits=_limits(),
+        authorization_expires_at=500.0))
+    assert recovered_coverage.relationship_coverage[0].relationship_result_id == associated[0]["result_id"]
+    assert recovered_coverage.relationship_coverage[0].canonical_candidate_id == stage["candidate_ids"][0]
+    assert len(env["calls"]) == calls
+    assert grounded.parent_result_id
+
+
+def test_relationship_default_recovery_is_non_dispatching_and_explicit_continuation_keeps_ownership(tmp_path):
+    env, coordinator, prepared, _allowed = _prepare_coordinator(tmp_path)
+    relationships = _enable_relationships(env, coordinator)
+    grounded = asyncio.run(coordinator.execute_new(prepared, continue_verification=True,
+        claim_configuration_identity=env["registration"].configuration_identity, limits=_limits(),
+        authorization_expires_at=500.0, max_claim_requests=5))
+    registered = asyncio.run(coordinator.verify_relationships(prepared.workflow,
+        relationship_configuration_identity=env["registration"].configuration_identity, limits=_limits(),
+        authorization_expires_at=500.0, max_relationship_requests=0))
+    assert registered.relationship_coverage[0].eligible
+    from scholarlens.core.relationship_verification import (RelationshipCandidate, RelationshipCandidateInput,
+        plan_relationship_batches)
+    from scholarlens.core.relationship_workflow import relationship_stage_id
+    raw = env["persistence"].workflow_relationship_candidates("w", prepared.workflow.workflow_id)[0]
+    candidate = RelationshipCandidate.model_validate_json(__import__("json").dumps(raw))
+    request = RelationshipCandidateInput(premise_result_ids=tuple(item.result_id for item in candidate.premises),
+        proposition=candidate.proposition)
+    plan = plan_relationship_batches(persistence=env["persistence"], workspace_id="w", candidates=(request,),
+        configuration_identity=env["registration"].configuration_identity, scheduler=env["scheduler"],
+        limits=_limits(), aggregate_token_budget=500_000, max_requests=1, paper_ids=prepared.workflow.paper_ids)
+    assert len(plan.batches) == 1
+
+    async def checkpoint_authorized_pending():
+        authorization = relationships._build_authorization(plan, authorization_expires_at=500.0)
+        bind = coordinator._relationship_binder(prepared.workflow)
+        bound = bind(authorization, plan)
+        grant = await env["consent"].confirm_exact_relationship_verification(plan, bound)
+        assert grant is not None
+        operation_id = await env["scheduler"].authorize_operation(bound, expected_receipt_id=grant.receipt_id)
+        batch = plan.batches[0]
+        env["persistence"].save_prepared_request(operation_id=operation_id,
+            stage_id=relationship_stage_id(batch.batch_index), manifest=batch.manifest,
+            request=batch.request, payload=batch.payload, accounting=batch.accounting,
+            created_at_utc=relationships.utc_now())
+        return operation_id, bind.reservation, bound.identity, relationship_stage_id(batch.batch_index)
+
+    operation_id, reservation_id, authorization_id, stage_id = asyncio.run(checkpoint_authorized_pending())
+    before = env["persistence"].workflow_record("w", prepared.workflow.workflow_id)
+    calls = len(env["calls"])
+    default = asyncio.run(coordinator.verify_relationships(prepared.workflow,
+        relationship_configuration_identity=env["registration"].configuration_identity, limits=_limits(),
+        authorization_expires_at=500.0))
+    assert len(env["calls"]) == calls
+    assert default.relationship_coverage[0].operational_state == "pending"
+    assert not default.relationship_coverage[0].relationship_result_id
+    assert env["persistence"].workflow_record("w", prepared.workflow.workflow_id) == before
+    reservation = next(row for row in before["reservations"] if row["reservation_id"] == reservation_id)
+    assert reservation["operation_id"] == operation_id
+    assert coordinator.relationships.scheduler.attempts_for_operation(operation_id) == ()
+    assert coordinator.relationships.scheduler.operation_authorization(operation_id).identity == authorization_id
+
+    env["state"]["relationship_plan"] = plan
+    try:
+        recovered = asyncio.run(coordinator.recover_child(prepared.workflow, operation_id=operation_id,
+            role="relationship_verification", continue_pending=True))
+    finally:
+        env["state"]["relationship_plan"] = None
+    assert recovered.operation_id == operation_id
+    assert len(env["calls"]) == calls + 1
+    reservation_after = next(row for row in env["persistence"].workflow_record("w", prepared.workflow.workflow_id)["reservations"]
+        if row["reservation_id"] == reservation_id)
+    assert reservation_after["operation_id"] == operation_id
+    assert len(relationships.scheduler.attempts_for_operation(operation_id)) == 1
+    assert relationships.scheduler.operation_authorization(operation_id).identity == authorization_id
+    assert __import__("json").loads(reservation_after["stage_bindings_json"])[0]["stage_id"] == stage_id
+    assert len(env["persistence"].workflow_results("w", prepared.workflow.workflow_id,
+        role="relationship_verification")) == 1
+    calls = len(env["calls"])
+    requests = env["persistence"].workflow_record("w", prepared.workflow.workflow_id)["request_attempts"]
+    repeat = asyncio.run(coordinator.recover_child(prepared.workflow, operation_id=operation_id,
+        role="relationship_verification", continue_pending=True))
+    assert repeat.operation_id == operation_id and len(env["calls"]) == calls
+    after = env["persistence"].workflow_record("w", prepared.workflow.workflow_id)
+    assert after["request_attempts"] == requests
+    assert after["request_attempts"] == 3 and grounded.parent_result_id
 
 
 def test_end_to_end_coordinator_authorizes_and_accounts_for_generation_and_claims(tmp_path):
@@ -431,11 +1191,22 @@ def test_unknown_claim_outcome_is_charged_and_never_replayed(tmp_path):
     assert next(item for item in final["reservations"] if item["role"] == "claim_verification")["state"] == "unknown"
 
 
-def test_invalid_claim_diagnostic_is_operational_and_never_replayed(tmp_path):
-    env, coordinator, prepared, _allowed = _prepare_coordinator(tmp_path)
+@pytest.mark.parametrize("initial_limitation", ["capacity_limited", "authorization_denied_or_unavailable"])
+def test_later_invalid_claim_execution_supersedes_pre_dispatch_limitation_consistently(tmp_path, initial_limitation):
+    env, coordinator, prepared, allowed = _prepare_coordinator(tmp_path,
+        denied_claim=initial_limitation == "authorization_denied_or_unavailable")
+    _enable_relationships(env, coordinator)
     asyncio.run(coordinator.execute_new(prepared))
     scheduler = coordinator.claims.scheduler
     config_id = env["registration"].configuration_identity
+    limited = asyncio.run(coordinator.verify_existing(prepared.workflow,
+        claim_configuration_identity=config_id, limits=_limits(), authorization_expires_at=500.0,
+        max_claim_requests=0 if initial_limitation == "capacity_limited" else 5))
+    candidate_id = limited.findings[0].candidate.candidate_id
+    prior = next(row for row in env["persistence"].workflow_candidate_outcomes("w", prepared.workflow.workflow_id)
+                 if row["candidate_id"] == candidate_id)
+    assert prior["execution_state"] == initial_limitation
+    allowed["value"] = True
     original = scheduler._registrations[config_id]
     dispatches = {"count": 0}
 
@@ -455,6 +1226,23 @@ def test_invalid_claim_diagnostic_is_operational_and_never_replayed(tmp_path):
     assert dispatches["count"] == 1
     assert all(item.result_id is None and item.verdict is None for item in first.findings)
     assert all(item.execution_status == "operational_failure" for item in first.findings)
+    diagnostic = first.findings[0].diagnostic_result_id
+    assert diagnostic
+    after = next(row for row in env["persistence"].workflow_candidate_outcomes("w", prepared.workflow.workflow_id)
+                 if row["candidate_id"] == candidate_id)
+    assert after == prior  # candidate outcomes are historical write-once evidence
+    relationship = asyncio.run(coordinator.verify_relationships(prepared.workflow,
+        relationship_configuration_identity=config_id, limits=_limits(), authorization_expires_at=500.0))
+    assert relationship.findings[0].execution_status == "operational_failure"
+    premise = relationship.relationship_coverage[0].premises[0]
+    assert premise.candidate_id == candidate_id and premise.operational_state == "operational_failure"
+    assert premise.scientific_verdict == "unverified" and premise.claim_result_id is None
+    assert relationship.findings[0].diagnostic_result_id == diagnostic
+    assert len(env["calls"]) == 1
+    assert asyncio.run(coordinator.verify_relationships(prepared.workflow,
+        relationship_configuration_identity=config_id, limits=_limits(), authorization_expires_at=500.0)).relationship_coverage == \
+        relationship.relationship_coverage
+    assert len(env["calls"]) == 1
     assert first.claims.batch_results[0].diagnostic_result_id
     second = asyncio.run(coordinator.verify_existing(prepared.workflow,
         claim_configuration_identity=config_id, limits=_limits(), authorization_expires_at=500.0,
@@ -807,3 +1595,44 @@ def test_partial_multistage_checkpoint_recovery_associates_completed_stage_then_
     assert len(env["calls"]) == calls_before_recovery
     assert {item.result_id for item in again.candidate_results if item.result_id} == {
         row["result_id"] for row in associated}
+
+
+def test_claim_candidate_state_uses_its_exact_stage_when_invalid_stage_halts_later_stage(tmp_path):
+    env, coordinator, prepared, _allowed = _prepare_coordinator(tmp_path)
+    asyncio.run(coordinator.execute_new(prepared))
+    scheduler = coordinator.claims.scheduler
+    config_id = env["registration"].configuration_identity
+    registration = scheduler._registrations[config_id]
+    dispatches = {"count": 0}
+
+    async def invalid_first_stage(request, payload, accounting, approval):
+        dispatches["count"] += 1
+        assert approval.consume(scheduler_id=approval.scheduler_id, client_id=approval.client_id,
+            request_identity=request.request_identity, payload_identity=payload.payload_identity,
+            accounting_digest=accounting_identity(accounting), reservation_identity=approval.reservation_identity)
+        return ResearchInferenceResponse(request_identity=request.request_identity, content="{invalid",
+            usage=None, transport=InferenceTransportMetadata(provider_id="groq", model_id="synthetic-model",
+                                                               http_status=200))
+
+    scheduler._registrations[config_id] = replace(registration, dispatch=invalid_first_stage)
+    limits = _limits().model_copy(update={"max_evidence_objects": 1})
+    result = asyncio.run(coordinator.verify_existing(prepared.workflow,
+        claim_configuration_identity=config_id, limits=limits, authorization_expires_at=500.0,
+        max_claim_requests=5))
+    reservation = next(row for row in env["persistence"].workflow_record(
+        "w", prepared.workflow.workflow_id)["reservations"] if row["role"] == "claim_verification")
+    bindings = __import__("json").loads(reservation["stage_bindings_json"])
+    assert len(bindings) == 2 and dispatches["count"] == 1
+    by_stage = {binding["stage_id"]: binding["candidate_ids"] for binding in bindings}
+    by_candidate = {item.candidate.candidate_id: item for item in result.findings}
+    invalid_candidate = by_stage[bindings[0]["stage_id"]][0]
+    assert all(item.result_id is None and item.verdict is None for item in result.findings)
+    assert by_candidate[invalid_candidate].execution_status == "operational_failure"
+    assert by_candidate[invalid_candidate].diagnostic_result_id
+    unattempted_candidate = by_stage[bindings[1]["stage_id"]][0]
+    assert by_candidate[unattempted_candidate].execution_status == "pending"
+    assert by_candidate[unattempted_candidate].diagnostic_result_id is None
+    assert len(scheduler.attempts_for_operation(reservation["operation_id"])) == 1
+    ledger = env["persistence"].workflow_record("w", prepared.workflow.workflow_id)
+    assert ledger["request_attempts"] == 2
+    assert ledger["tokens_consumed"] == _exact_attempt_token_charges(env, ledger)
