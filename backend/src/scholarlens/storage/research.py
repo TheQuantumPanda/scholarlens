@@ -2481,7 +2481,7 @@ class ResearchPersistence:
             expected_state_version: int, now_utc: datetime | None) -> ResearchResultContract:
         """Reopen every independent dependency while BEGIN IMMEDIATE excludes concurrent writers."""
         from scholarlens.core.verified_workflow import (VerifiedWorkflowContract,
-            build_verified_finalization, finalization_dependencies)
+            build_verified_finalization, finalization_dependencies, finalization_workflow_state)
         if not isinstance(result.result, dict):
             raise PersistenceValidationError("finalization result payload must be an object")
         try:
@@ -2497,16 +2497,14 @@ class ResearchPersistence:
         if (workflow.workflow_id != workflow_id or workflow.workspace_id != workspace_id or
                 not _same_canonical_value(workflow, durable_contract)):
             raise PersistenceValidationError("finalization workflow identity or source revision changed")
-        if workflow.workflow_type == "research_synthesis":
-            raise PersistenceValidationError("research synthesis deterministic finalization is deferred to Phase 6C.4c")
         authoritative = build_verified_finalization(self, workflow)
         if snapshot != authoritative:
             raise PersistenceValidationError("finalization snapshot is not the authoritative complete result")
         if (result.result.get("snapshot") != authoritative.model_dump(mode="json") or
                 result.result.get("semantic_identity") != authoritative.semantic_identity or
                 semantic_identity != authoritative.semantic_identity or
-                final_state != {"complete": "finalized", "partial": "partial", "abstained": "abstained"}[authoritative.status] or
-                result.semantic_verification != ("supported" if authoritative.semantic_status == "supported" else "insufficient") or
+                final_state != finalization_workflow_state(authoritative) or
+                result.semantic_verification != authoritative.semantic_status or
                 provenance.kind != "local"):
             raise PersistenceValidationError("finalization payload or outcome differs from authoritative eligibility")
         expected_dependencies = finalization_dependencies(authoritative, result.result_id)

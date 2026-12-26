@@ -72,10 +72,10 @@ def test_coverage_contract_keeps_empty_positions_and_unexecuted_claims_distinct(
 
 def _prepare_coordinator(tmp_path, *, denied_claim=False, token_ceiling=500_000, request_ceiling=20,
                          supplementary_evidence=False, duplicate_relationship=False,
-                         aspect_ids=("evaluation_results",), topic="synthetic cross-paper topic"):
+                         aspect_ids=("evaluation_results",), topic="synthetic cross-paper topic", paper_count=2):
     env = _build_synthesis_env(tmp_path, aspect_ids=aspect_ids, with_relationships=True,
                                topic=topic, supplementary_evidence=supplementary_evidence,
-                               duplicate_relationship=duplicate_relationship)
+                               duplicate_relationship=duplicate_relationship, paper_count=paper_count)
     env["calls"].clear()
     from scholarlens.core.verified_synthesis import VerifiedSynthesisWorkflow
 
@@ -535,6 +535,12 @@ def test_invalid_and_unknown_relationship_responses_remain_operational_and_prote
     assert after["tokens_consumed"] == ledger["tokens_consumed"]
     assert grounded.parent_result_id
 
+    snapshot = coordinator.open_finalized("w", coordinator.persist_finalization(prepared.workflow).result_id)
+    assert not snapshot.synthesis.conclusions
+    assert snapshot.relationship_coverage[0].execution_state == expected_status
+    assert snapshot.relationship_coverage[0].scientific_outcome == "unverified"
+    assert len(env["calls"]) == calls
+
 
 def test_released_zero_attempt_relationship_reservation_does_not_shadow_later_invalid_attempt(tmp_path):
     env, coordinator, prepared, _allowed = _prepare_coordinator(tmp_path)
@@ -688,6 +694,10 @@ def test_relationship_persisted_result_association_failure_recovers_without_redi
         reserve_workflow_operation(env["persistence"], authorization, workflow_id=prepared.workflow.workflow_id,
             role="relationship_verification", reservation_id="c" * 64, stages=(binding,))
     assert env["persistence"].workflow_record("w", prepared.workflow.workflow_id) == before_competing
+    pending_revision = coordinator.persist_finalization(prepared.workflow)
+    pending_snapshot = coordinator.open_finalized("w", pending_revision.result_id)
+    assert pending_snapshot.synthesis.pending_work[0].state == "awaiting_association"
+    assert not pending_snapshot.synthesis.conclusions
     calls = len(env["calls"])
     recovered = asyncio.run(coordinator.recover_child(prepared.workflow, operation_id=reservation["operation_id"],
         role="relationship_verification"))
@@ -715,6 +725,8 @@ def test_relationship_persisted_result_association_failure_recovers_without_redi
     assert recovered_coverage.relationship_coverage[0].canonical_candidate_id == stage["candidate_ids"][0]
     assert len(env["calls"]) == calls
     assert grounded.parent_result_id
+
+    assert coordinator.open_finalized("w", pending_revision.result_id) == pending_snapshot
 
 
 def test_relationship_durable_response_persistence_failure_recovers_through_coordinator(tmp_path):
@@ -766,6 +778,10 @@ def test_relationship_durable_response_persistence_failure_recovers_through_coor
         reserve_workflow_operation(persistence, authorization, workflow_id=prepared.workflow.workflow_id,
             role="relationship_verification", reservation_id="d" * 64, stages=(binding,))
     assert persistence.workflow_record("w", prepared.workflow.workflow_id) == before_competing
+    pending_revision = coordinator.persist_finalization(prepared.workflow)
+    pending_snapshot = coordinator.open_finalized("w", pending_revision.result_id)
+    assert pending_snapshot.synthesis.pending_work[0].state == "awaiting_persistence"
+    assert not pending_snapshot.synthesis.conclusions
     calls = len(env["calls"])
     requests_before, tokens_before = record["request_attempts"], record["tokens_consumed"]
     recovered = asyncio.run(coordinator.recover_child(prepared.workflow, operation_id=operation_id,
@@ -787,6 +803,8 @@ def test_relationship_durable_response_persistence_failure_recovers_through_coor
     assert recovered_coverage.relationship_coverage[0].canonical_candidate_id == stage["candidate_ids"][0]
     assert len(env["calls"]) == calls
     assert grounded.parent_result_id
+
+    assert coordinator.open_finalized("w", pending_revision.result_id) == pending_snapshot
 
 
 def test_relationship_default_recovery_is_non_dispatching_and_explicit_continuation_keeps_ownership(tmp_path):
@@ -1752,3 +1770,152 @@ def test_grounded_generation_association_failure_recovers_exact_result_without_r
     final_record = persistence.workflow_record("w", prepared.workflow.workflow_id)
     assert (final_record["request_attempts"], final_record["tokens_consumed"]) == before_budget
     assert len([row for row in final_record["reservations"] if row["role"] == "grounded_generation"]) == 1
+
+
+# Phase 6C.4c acceptance: real authoritative persistence with mocked transport.
+def test_f1_f5_scoped_consensus_and_immutable_revisions(tmp_path):
+    env, coordinator, prepared, _ = _prepare_coordinator(tmp_path, topic=None, duplicate_relationship=True, paper_count=3)
+    env["state"]["finalization_empty_papers"] = (prepared.workflow.paper_ids[-1],)
+    _enable_relationships(env, coordinator)
+    generated = asyncio.run(coordinator.execute_new(prepared))
+    first = coordinator.persist_finalization(prepared.workflow)
+    snapshot = coordinator.open_finalized("w", first.result_id)
+    assert snapshot.synthesis.topic is None
+    assert not snapshot.synthesis.conclusions
+    assert len(snapshot.proposition_coverage) == len(generated.relationship_propositions)
+    assert coordinator.persist_finalization(prepared.workflow).result_id == first.result_id
+    asyncio.run(coordinator.verify_existing(prepared.workflow,
+        claim_configuration_identity=env["registration"].configuration_identity, limits=_limits(),
+        authorization_expires_at=500.0))
+    claims_only = coordinator.build_finalization(prepared.workflow)
+    assert claims_only.findings and not claims_only.synthesis.conclusions
+    asyncio.run(coordinator.verify_relationships(prepared.workflow,
+        relationship_configuration_identity=env["registration"].configuration_identity, limits=_limits(),
+        authorization_expires_at=500.0))
+    before_calls = len(env["calls"])
+    before_ledger = env["persistence"].workflow_record("w", prepared.workflow.workflow_id)
+    second = coordinator.persist_finalization(prepared.workflow)
+    newer = coordinator.open_finalized("w", second.result_id)
+    assert second.result_id != first.result_id
+    assert coordinator.open_finalized("w", first.result_id) == snapshot
+    assert all(c.classification == "consensus" for c in newer.synthesis.conclusions)
+    assert {c.source_id for c in newer.synthesis.conclusions} == {p.relationship_id for p in generated.relationship_propositions}
+    for conclusion in newer.synthesis.conclusions:
+        original = next(p for p in generated.relationship_propositions if p.relationship_id == conclusion.source_id)
+        assert conclusion.finding_ids == original.premise_finding_ids
+        assert conclusion.paper_ids == prepared.workflow.paper_ids[:2]
+        assert prepared.workflow.paper_ids[-1] not in conclusion.paper_ids
+    assert len(env["calls"]) == before_calls
+    after_ledger = env["persistence"].workflow_record("w", prepared.workflow.workflow_id)
+    for key in ("tokens_consumed", "tokens_reserved", "request_attempts", "requests_reserved"):
+        assert before_ledger[key] == after_ledger[key]
+
+
+@pytest.mark.parametrize("kind,verdict,comparable,different,classification", [
+    ("disagreement", "supported", {"task", "scope"}, {"dataset"}, "potential_disagreement"),
+    ("contradiction", "supported", {"task", "dataset", "metric", "experimental_conditions", "scope"}, set(), "potential_disagreement"),
+    ("contextual_difference", "supported", {"task", "scope"}, {"dataset"}, None),
+    ("superiority", "supported", {"task", "dataset", "metric", "experimental_conditions", "scope"}, set(), None),
+    ("agreement", "unsupported", {"task", "dataset", "scope"}, set(), None),
+    ("agreement", "supported", {"task", "scope"}, set(), None),
+    ("agreement", "insufficient_evidence", {"task", "scope"}, set(), "insufficient_evidence"),
+])
+def test_f2_f3_relationship_classification(tmp_path, kind, verdict, comparable, different, classification):
+    env, coordinator, prepared, _ = _prepare_coordinator(tmp_path)
+    env["state"].update(finalization_kind=kind, finalization_verdict=verdict,
+        finalization_comparable=comparable, finalization_different=different)
+    _enable_relationships(env, coordinator)
+    asyncio.run(coordinator.execute_new(prepared, continue_verification=True,
+        claim_configuration_identity=env["registration"].configuration_identity, limits=_limits(),
+        authorization_expires_at=500.0))
+    asyncio.run(coordinator.verify_relationships(prepared.workflow,
+        relationship_configuration_identity=env["registration"].configuration_identity, limits=_limits(),
+        authorization_expires_at=500.0))
+    result = coordinator.persist_finalization(prepared.workflow)
+    snapshot = coordinator.open_finalized("w", result.result_id)
+    assert len(snapshot.proposition_coverage) == 1
+    if verdict == "insufficient_evidence":
+        proposition = snapshot.proposition_coverage[0]
+        assert proposition.relationship_result_id
+        assert proposition.scientific_outcome == "insufficient_evidence"
+        assert not proposition.eligible_for_conclusion
+        from scholarlens.core.relationship_workflow import open_saved_relationship_assessment
+        saved = open_saved_relationship_assessment(env["persistence"], "w", proposition.relationship_result_id)
+        assert saved.assessment.verdict == "insufficient_evidence"
+        assert not saved.assessment.withheld
+        assert proposition.canonical_candidate_id == saved.candidate.candidate_id
+        assert proposition.premise_claim_result_ids == tuple(premise.result_id for premise in saved.candidate.premises)
+        assert proposition.kind == saved.candidate.proposition.kind
+        assert proposition.text == saved.candidate.proposition.text
+        assert proposition.scientific_scope == saved.candidate.proposition.scientific_scope
+        conclusion, = snapshot.synthesis.conclusions
+        expected_papers = tuple(position.paper_id for position in snapshot.synthesis.positions
+            if set(position.finding_ids) & set(proposition.premise_finding_ids))
+        assert conclusion.source_id == proposition.proposition_id
+        assert conclusion.relationship_kind == proposition.kind == kind
+        assert conclusion.finding_ids == proposition.premise_finding_ids
+        assert conclusion.paper_ids == expected_papers
+        assert snapshot.synthesis.aspect_ids == (conclusion.aspect_id,)
+        assert conclusion.scientific_scope == proposition.scientific_scope
+        assert conclusion.verification_result_id == proposition.relationship_result_id
+        return
+    assert snapshot.proposition_coverage[0].relationship_result_id
+    assert [c.classification for c in snapshot.synthesis.conclusions] == ([] if classification is None else [classification])
+    if classification:
+        assert snapshot.synthesis.conclusions[0].relationship_kind == kind
+    from scholarlens.core.relationship_workflow import open_saved_relationship_assessment
+    assessment = open_saved_relationship_assessment(env["persistence"], "w",
+        snapshot.proposition_coverage[0].relationship_result_id).assessment
+    assert len(assessment.context) == 7
+    assert {c.dimension for c in assessment.context if c.status == "different"} == different
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_f4_grounded_only_and_empty_positions(tmp_path, empty):
+    env = _build_synthesis_env(tmp_path, empty_findings=empty, with_relationships=not empty)
+    from scholarlens.core.verified_synthesis import VerifiedSynthesisWorkflow
+    coordinator = VerifiedSynthesisWorkflow(synthesis=env["syn_workflow"], claims=env["claim_workflow"])
+    workflow = coordinator.start_existing("w", env["executed"].result_id, token_ceiling=100000, request_ceiling=10)
+    result = coordinator.persist_finalization(workflow)
+    snapshot = coordinator.open_finalized("w", result.result_id)
+    assert snapshot.synthesis.positions == env["executed"].candidate.positions
+    assert snapshot.semantic_status == "unverified"
+    assert not snapshot.synthesis.conclusions
+    assert len(snapshot.finding_coverage) == len(env["executed"].candidate.findings)
+
+
+def test_f3_claim_insufficiency_and_blocked_proposition(tmp_path):
+    env, coordinator, prepared, _ = _prepare_coordinator(tmp_path)
+    generated = asyncio.run(coordinator.execute_new(prepared))
+    env["state"]["claim_verdicts"] = {generated.findings[0].candidate.candidate_id: "insufficient_evidence",
+        generated.findings[1].candidate.candidate_id: "unsupported"}
+    asyncio.run(coordinator.verify_existing(prepared.workflow,
+        claim_configuration_identity=env["registration"].configuration_identity, limits=_limits(),
+        authorization_expires_at=500.0))
+    snapshot = coordinator.open_finalized("w", coordinator.persist_finalization(prepared.workflow).result_id)
+    assert len(snapshot.synthesis.conclusions) == 1
+    assert snapshot.synthesis.conclusions[0].source_id == generated.findings[0].finding_id
+    assert snapshot.synthesis.conclusions[0].classification == "insufficient_evidence"
+    assert snapshot.proposition_coverage[0].execution_state == "blocked_by_premise"
+    assert snapshot.proposition_coverage[0].scientific_outcome == "unverified"
+
+
+def test_f6_finalization_rejects_forgery_omission_and_dependency_tampering(tmp_path):
+    from scholarlens.storage.research import PersistenceValidationError
+    from scholarlens.core.verified_workflow import SynthesisConclusion
+    env, coordinator, prepared, _ = _prepare_coordinator(tmp_path)
+    generated = asyncio.run(coordinator.execute_new(prepared))
+    snapshot = coordinator.build_finalization(prepared.workflow)
+    forged = SynthesisConclusion(source_id="invented", aspect_id="evaluation_results", finding_ids=(),
+        paper_ids=("p1", "p2"), classification="consensus", scientific_scope="invented",
+        verification_result_id="a" * 64, relationship_kind="agreement")
+    for changed in (snapshot.model_copy(update={"synthesis": snapshot.synthesis.model_copy(update={"conclusions": (forged,)})}),
+            snapshot.model_copy(update={"synthesis": snapshot.synthesis.model_copy(update={"positions": ()})}),
+            snapshot.model_copy(update={"proposition_coverage": ()})):
+        with pytest.raises(PersistenceValidationError):
+            coordinator.persist_finalization(prepared.workflow, changed)
+    result = coordinator.persist_finalization(prepared.workflow)
+    with env["persistence"].database.transaction() as connection:
+        connection.execute("DELETE FROM research_result_dependencies WHERE workspace_id=? AND result_id=?", ("w", result.result_id))
+    with pytest.raises(PersistenceValidationError):
+        coordinator.open_finalized("w", result.result_id)

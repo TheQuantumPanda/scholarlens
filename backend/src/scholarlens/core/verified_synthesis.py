@@ -1,6 +1,6 @@
 """Durable coordination for grounded synthesis, claim, and relationship verification.
 
-Scientific synthesis finalization intentionally remains outside this module.
+Finalization entrypoints delegate to the shared immutable revision infrastructure.
 """
 from __future__ import annotations
 
@@ -43,12 +43,12 @@ from scholarlens.core.research_scheduler import OperationAuthorization
 from scholarlens.core.grounded_synthesis import SynthesisRelationship
 from scholarlens.core.verification_workflow import ClaimVerificationWorkflow, VerificationWorkflowResult, open_saved_verification_claim, verification_stage_id
 from scholarlens.core.verified_workflow import (
-    ContractVersionBinding, VerifiedWorkflowContract, WorkflowStageBinding,
+    ContractVersionBinding, VerifiedWorkflowContract, VerifiedFinalizationSnapshot, WorkflowStageBinding,
     _resolve_candidate_execution,
     create_verified_workflow, load_verified_workflow, record_candidate_execution_outcome,
     reserve_workflow_operation, reuse_historical_result,
 )
-from scholarlens.storage.research import ResearchPersistence
+from scholarlens.storage.research import ResearchPersistence, ResearchResultContract
 
 logger = logging.getLogger(__name__)
 
@@ -1281,6 +1281,34 @@ class VerifiedSynthesisWorkflow:
         row = self.persistence.workflow_record(workflow.workspace_id, workflow.workflow_id)
         if order[checkpoint] > order[row["checkpoint"]]:
             self.persistence.advance_verified_workflow_checkpoint(workflow.workspace_id, workflow.workflow_id, checkpoint=checkpoint)
+
+    def build_finalization(self, workflow: VerifiedWorkflowContract | str, *,
+            workspace_id: str | None = None) -> VerifiedFinalizationSnapshot:
+        from scholarlens.core.verified_workflow import build_verified_finalization
+        if isinstance(workflow, str):
+            if workspace_id is None:
+                raise ValueError("workspace ID is required")
+            workflow = self._load(workspace_id, workflow)
+        self._validate(workflow)
+        return build_verified_finalization(self.persistence, workflow)
+
+    def persist_finalization(self, workflow: VerifiedWorkflowContract | str,
+            snapshot: VerifiedFinalizationSnapshot | None = None, *, workspace_id: str | None = None,
+            now_utc: datetime | None = None) -> ResearchResultContract:
+        from scholarlens.core.verified_workflow import persist_verified_finalization
+        if isinstance(workflow, str):
+            if workspace_id is None:
+                raise ValueError("workspace ID is required")
+            workflow = self._load(workspace_id, workflow)
+        self._validate(workflow)
+        return persist_verified_finalization(self.persistence, workflow, snapshot, now_utc=now_utc)
+
+    def open_finalized(self, workspace_id: str, result_id: str) -> VerifiedFinalizationSnapshot:
+        from scholarlens.core.verified_workflow import open_finalized_workflow_result
+        snapshot = open_finalized_workflow_result(self.persistence, workspace_id, result_id)
+        if snapshot.workflow_type != "research_synthesis":
+            raise ValueError("finalized result is not research synthesis")
+        return snapshot
 
     def _validate(self, workflow):
         row = self.persistence.workflow_record(workflow.workspace_id, workflow.workflow_id)

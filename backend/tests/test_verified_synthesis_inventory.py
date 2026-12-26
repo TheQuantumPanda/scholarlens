@@ -123,10 +123,16 @@ def _build_synthesis_env(
     representation_limited: bool = False,
     allow_nonprepared: bool = False,
     duplicate_relationship: bool = False,
+    paper_count: int = 2,
 ):
     repo, search, _old_consent, old_scheduler, _old_qa, _old_plan, _old_calls = _qa_system(
         tmp_path / "base", task_kind="cross_paper", paper_count=2
     )
+    if paper_count == 3:
+        from test_claim_verification import _add_paper_with_multimodal_evidence
+        _, _, _, third_binding, third_candidates = _add_paper_with_multimodal_evidence(repo, "p3", with_table_crop=False, with_figure=False)
+        search.bindings = (*search.bindings, third_binding)
+        search.candidates = (*search.candidates, *third_candidates.values())
     bindings = tuple(search.bindings)
     paper_ids = tuple(item.paper_id for item in bindings)
     if supplementary_evidence:
@@ -176,17 +182,23 @@ def _build_synthesis_env(
                     permissions = [item for item in batch.permissions if item.relationship_alias == alias]
                     evidence_aliases = sorted({value for permission in permissions
                         for value in permission.permitted_aliases})
-                    evidence_alias = evidence_aliases[0]
+                    verdict = state.get("finalization_verdict", "supported")
+                    decision_evidence_aliases = [] if verdict == "insufficient_evidence" else evidence_aliases
                     context = []
                     for dimension in ("task", "dataset", "metric", "baseline", "method", "experimental_conditions", "scope"):
-                        comparable = dimension in {"task", "dataset", "scope"}
-                        context.append({"dimension": dimension, "status": "comparable" if comparable else "unknown",
-                            "reasoning": "The persisted premises address the stated proposition scope." if comparable else
-                            "The premise records do not establish this context dimension.",
-                            "evidence_aliases": evidence_aliases if comparable else []})
-                    decisions.append({"relationship_alias": alias, "verdict": "supported",
+                        comparable = dimension in state.get("finalization_comparable", {"task", "dataset", "scope"})
+                        different = dimension in state.get("finalization_different", set())
+                        context_status = "unknown" if verdict == "insufficient_evidence" else (
+                            "different" if different else "comparable" if comparable else "unknown")
+                        context.append({"dimension": dimension, "status": context_status,
+                            "reasoning": ("The fixture does not establish this context dimension." if verdict == "insufficient_evidence" else
+                                "The fixture evidence establishes a difference in this dimension." if different else
+                                "The persisted premises address the stated proposition scope." if comparable else
+                                "The premise records do not establish this context dimension."),
+                            "evidence_aliases": evidence_aliases if verdict != "insufficient_evidence" and (comparable or different) else []})
+                    decisions.append({"relationship_alias": alias, "verdict": verdict,
                         "justification": "Both supported premises align within the stated scope.",
-                        "evidence_aliases": evidence_aliases, "context": context})
+                        "evidence_aliases": decision_evidence_aliases, "context": context})
                 content = json.dumps({"decisions": []}) if state["relationship_response_mode"] == "invalid" else json.dumps({"decisions": decisions})
                 return httpx.Response(200, json={"model": "qwen/qwen3.8-27b", "choices": [{"index": 0,
                     "finish_reason": "stop", "message": {"role": "assistant", "content": content}}],
@@ -226,7 +238,7 @@ def _build_synthesis_env(
             positions = []
             for aspect_index, aspect in enumerate(prep.request_input.aspect_ids):
                 for idx, paper in enumerate(prep.request_input.paper_ids, start=1):
-                    if empty_findings:
+                    if empty_findings or paper in state.get("finalization_empty_papers", ()):
                         positions.append(
                             {
                                 "aspect_id": aspect,
@@ -261,11 +273,11 @@ def _build_synthesis_env(
                 relationships.append(
                     {
                         "relationship_ref": "rel-1",
-                        "kind": "agreement",
+                        "kind": state.get("finalization_kind", "agreement"),
                         "text": f"Both papers report consistent {first_aspect} observations.",
                         "scientific_scope": f"Scope for {first_aspect}",
                         "material_dimensions": ["task", "dataset"],
-                        "target_dimensions": [],
+                        "target_dimensions": ["dataset"] if state.get("finalization_kind") == "contextual_difference" else [],
                         "premise_refs": [f"f-{first_aspect}-1", f"f-{first_aspect}-2"],
                     }
                 )
@@ -1307,15 +1319,14 @@ def test_proposition_identity_derivation_and_outcome_validation(tmp_path):
         register_relationship_proposition(persistence, wf, unrelated_plan.outcomes[0].candidate)
 
 
-def test_premature_synthesis_finalization_fails_closed(tmp_path):
+def test_synthesis_finalization_accepts_associated_parent_and_rejects_unknown_revision(tmp_path):
     env = _build_synthesis_env(tmp_path, bind_new_workflow=True)
     wf = env["workflow_contract"]
     persistence = env["persistence"]
 
-    with pytest.raises(ValueError, match="Phase 6C.4c"):
-        build_verified_finalization(persistence, wf)
-    with pytest.raises(PersistenceValidationError, match="Phase 6C.4c"):
-        persist_verified_finalization(persistence, wf)
+    snapshot = build_verified_finalization(persistence, wf)
+    result = persist_verified_finalization(persistence, wf, snapshot)
+    assert open_finalized_workflow_result(persistence, "w", result.result_id) == snapshot
     with pytest.raises(PersistenceValidationError):
         open_finalized_workflow_result(persistence, "w", "f" * 64)
     assert isinstance(WorkflowParentRef(result_id=env["executed"].result_id, workflow="grounded_synthesis"), WorkflowParentRef)
