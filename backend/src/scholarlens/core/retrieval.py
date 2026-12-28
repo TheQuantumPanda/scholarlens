@@ -20,6 +20,10 @@ class RankingPolicy(str, Enum):
     PAPER_SCOPED = "paper_scoped"
 
 
+EVIDENCE_REPRESENTATION_MULTIMODAL_V1 = "canonical-multimodal-v1"
+EVIDENCE_REPRESENTATION_TEXT_ONLY_V1 = "canonical-text-only-v1"
+
+
 class PreparedQueryVector(StrictRecord):
     """Immutable validated vector bound to the exact query and embedding identity."""
 

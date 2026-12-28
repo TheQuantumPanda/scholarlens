@@ -1029,7 +1029,9 @@ def _run_supplementary_verification_retrieval(
         global_mode=False,
     )
 
-    retrieved_bindings = tuple(item.candidate for item in supp_result.candidates)
+    # The search boundary is expected to honor top-k, but enforce the explicit
+    # supplementary budget here as well so an adapter cannot expand the pass.
+    retrieved_bindings = tuple(item.candidate for item in supp_result.candidates[:plan.max_candidates])
     retrieved_ids = tuple(item.evidence_id for item in retrieved_bindings)
     original_ids = {ref.evidence_id for ref in target.cited_evidence}
     dup_ids = tuple(item.evidence_id for item in retrieved_bindings if item.evidence_id in original_ids)

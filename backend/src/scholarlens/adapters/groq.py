@@ -28,6 +28,7 @@ from scholarlens.core.inference import (
     PromptText,
     ResearchInferenceResponse,
 )
+from scholarlens.core.evaluation_inference import EvaluationNoEvidenceRequest, evaluation_model_payload
 from scholarlens.core.accounting import (AccountingPolicy, ModelCapabilityProfile, PreparedOutboundPayload,
                                          RequestAccounting, account_payload, accounting_identity, verify_accounting)
 from scholarlens.core.research_scheduler import DispatchApproval, ResearchClientRegistration
@@ -166,8 +167,19 @@ def _serialize_typed_message(message: InferenceMessage) -> dict[str, object]:
     return {"role": message.role, "content": content}
 
 
-def prepare_groq_payload(request: PreparedInferenceRequest, config: "GroqConfig") -> PreparedOutboundPayload:
+def prepare_groq_payload(request: PreparedInferenceRequest | EvaluationNoEvidenceRequest, config: "GroqConfig") -> PreparedOutboundPayload:
     """Build the exact credential-free JSON body used by typed accounting and dispatch."""
+    if isinstance(request, EvaluationNoEvidenceRequest):
+        request = EvaluationNoEvidenceRequest.model_validate(request.model_dump(mode="python"))
+        settings = request.settings
+        if (settings.model_id, settings.temperature, settings.max_completion_tokens,
+            settings.reasoning_effort, settings.structured_output_mode) != (
+            config.model, config.temperature, config.max_completion_tokens,
+            config.reasoning_effort, config.structured_output_mode):
+            raise GroqGenerationError("prepared_settings_mismatch")
+        body = evaluation_model_payload(request.task, settings, request.response_schema_json)
+        return PreparedOutboundPayload(payload_version="groq-chat-json-v1", body=body,
+            payload_identity=hashlib.sha256(body).hexdigest())
     request = PreparedInferenceRequest.model_validate(request.model_dump(mode="python"))
     settings = request.settings
     if (settings.model_id, settings.temperature, settings.max_completion_tokens,
@@ -208,18 +220,20 @@ def prepare_groq_payload(request: PreparedInferenceRequest, config: "GroqConfig"
                                    payload_identity=hashlib.sha256(body).hexdigest())
 
 
-def account_groq_request(request: PreparedInferenceRequest, config: "GroqConfig", *,
+def account_groq_request(request: PreparedInferenceRequest | EvaluationNoEvidenceRequest, config: "GroqConfig", *,
                          profile: ModelCapabilityProfile, policy: AccountingPolicy) -> RequestAccounting:
     """Account the same exact payload bytes that generate_typed will transmit."""
     prepared = prepare_groq_payload(request, config)
     return account_payload(request_identity=request.request_identity, payload=prepared, profile=profile, policy=policy)
 
 
-def verify_groq_request_accounting(request: PreparedInferenceRequest, config: "GroqConfig", *,
+def verify_groq_request_accounting(request: PreparedInferenceRequest | EvaluationNoEvidenceRequest, config: "GroqConfig", *,
                                    profile: ModelCapabilityProfile, policy: AccountingPolicy,
                                    accounting: RequestAccounting) -> RequestAccounting:
     """Rebuild the provider body from the immutable request before authoritative accounting verification."""
-    request = PreparedInferenceRequest.model_validate(request.model_dump(mode="python"))
+    request = (EvaluationNoEvidenceRequest.model_validate(request.model_dump(mode="python"))
+               if isinstance(request, EvaluationNoEvidenceRequest)
+               else PreparedInferenceRequest.model_validate(request.model_dump(mode="python")))
     expected_payload = prepare_groq_payload(request, config)
     if accounting.payload_identity != expected_payload.payload_identity:
         raise ValueError("accounted payload is not the request's prepared provider payload")
@@ -568,7 +582,7 @@ class GroqClient:
         self._research_scheduler_id = scheduler_id
         self._research_scheduler_seal = approval_seal
 
-    async def generate_typed(self, request: PreparedInferenceRequest, *, payload: PreparedOutboundPayload | None = None,
+    async def generate_typed(self, request: PreparedInferenceRequest | EvaluationNoEvidenceRequest, *, payload: PreparedOutboundPayload | None = None,
                              accounting: RequestAccounting | None = None,
                              approval: DispatchApproval | None = None) -> ResearchInferenceResponse:
         """Transmit only a single-use scheduler-approved, pre-accounted research request."""
@@ -580,7 +594,9 @@ class GroqClient:
             if (approval is None or payload is None or accounting is None or self._research_scheduler_id is None):
                 raise GroqGenerationError("scheduler_approval_required")
             try:
-                request = PreparedInferenceRequest.model_validate(request.model_dump(mode="python"))
+                request = (EvaluationNoEvidenceRequest.model_validate(request.model_dump(mode="python"))
+                           if isinstance(request, EvaluationNoEvidenceRequest)
+                           else PreparedInferenceRequest.model_validate(request.model_dump(mode="python")))
             except (AttributeError, TypeError, ValueError) as exc:
                 raise GroqGenerationError("invalid_prepared_request") from exc
             settings = request.settings

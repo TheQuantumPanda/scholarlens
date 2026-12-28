@@ -9,7 +9,8 @@ from typing import Annotated, Literal, Union
 from pydantic import Field, TypeAdapter, model_validator
 
 from scholarlens.core.evidence import StrictRecord, TableCell
-from scholarlens.core.research_evidence import PreparedEvidenceManifest, validate_prepared_manifest
+from scholarlens.core.research_evidence import (PreparedEvidenceManifest, validate_prepared_manifest,
+    validate_text_only_manifest)
 
 
 class InferenceSettings(StrictRecord):
@@ -275,3 +276,17 @@ def serialize_manifest_request(
     return PreparedInferenceRequest(manifest_id=manifest.manifest_id, selected_aliases=serialized_aliases,
         paper_attributions=paper_attributions, settings=settings, messages=messages, response_schema_json=schema_json,
         request_identity=request_identity)
+
+
+def serialize_text_only_manifest_request(
+    manifest: PreparedEvidenceManifest,
+    *,
+    selected_aliases: tuple[str, ...],
+    prompt: str,
+    settings: InferenceSettings,
+    response_schema: dict[str, object] | None = None,
+) -> PreparedInferenceRequest:
+    """Serialize a text-only experimental manifest after rejecting every visual representation."""
+    validate_text_only_manifest(manifest)
+    return serialize_manifest_request(manifest, selected_aliases=selected_aliases, prompt=prompt,
+        settings=settings, response_schema=response_schema)

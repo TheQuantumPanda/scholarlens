@@ -33,6 +33,11 @@ from scholarlens.core.evidence import (
 )
 from scholarlens.core.models import RetrievalResult
 from scholarlens.core.retrieval import EmbeddingConfiguration, EmbeddingInput, EmbeddingOutput
+from scholarlens.core.inference import (CaptionContext, EvidenceImage, EvidenceTable, InferenceSettings,
+    serialize_text_only_manifest_request)
+from scholarlens.core.research_evidence import (AssemblyRequirements, CapacityLimits, EvidenceCandidate, ResearchScope,
+    TEXT_ONLY_ASSEMBLY_REQUIREMENTS,
+    assemble_representations, prepare_manifest, resolve_candidates)
 from scholarlens.embedding import (
     EmbeddingInputValidationError,
     EmbeddingResourceError,
@@ -40,6 +45,7 @@ from scholarlens.embedding import (
     LocalEmbeddingService,
     QwenEmbeddingAdapter,
     QwenRuntimeConfig,
+    TEXT_ONLY_POLICY_VERSION,
     plan_document_representations,
 )
 from scholarlens.storage import (
@@ -997,3 +1003,133 @@ def test_identity_change_between_batches_rejects_publication(env):
         LocalEmbeddingService(repo, retriever, ChangingEmbedder()).index_document("w", doc.document_id, batch_size=1)
     with repo.database.connection() as db:
         assert db.execute("SELECT count(*) FROM retrieval_indexes WHERE document_id=?", (doc.document_id,)).fetchone()[0] == 0
+
+
+def test_text_only_representation_plan_excludes_visual_inputs_and_keeps_caption_text(env):
+    repo, _, _, _ = env
+    doc = repo.register_pdf("w", paper_id="text-policy", source_filename="text-policy.pdf",
+        pdf_bytes=make_pdf("text-policy"))
+    snap = begin(repo, doc)
+    staged_table, table_crop = stage_crop(repo, "w", snap.snapshot_id, make_png(8, 8, (20, 30, 40)))
+    staged_figure, figure_crop = stage_crop(repo, "w", snap.snapshot_id, make_png(8, 8, (50, 60, 70)))
+    caption = text_evidence(doc, snap, text="Figure 1: Network architecture.")
+    plain = text_evidence(doc, snap, text="Accuracy improved under the stated conditions.")
+    table = make_table(doc, snap, crop=table_crop, cells=(
+        TableCell(row=0, column=0, text="Metric", is_header=True),
+        TableCell(row=0, column=1, text="Value", is_header=True),
+        TableCell(row=1, column=0, text="Top-1 accuracy"),
+        TableCell(row=1, column=1, text="91.2%"),
+    ))
+    crop_only_table = make_table(doc, snap, crop=table_crop, cells=(), structure_state="missing")
+    figure = make_figure(doc, snap, crop=figure_crop)
+    collection = EvidenceCollection(evidence=(caption, plain, table, crop_only_table, figure), relationships=(
+        CaptionRelationship(source_evidence_id=caption.evidence_id, target_evidence_id=figure.evidence_id,
+            origin="parser", validation="accepted", application_confirmed=True, caption_label="Figure 1"),
+    ))
+    repo.publish_snapshot("w", snap.snapshot_id, collection, staged_assets=(staged_table, staged_figure))
+    completed = repo.latest_completed("w", doc.document_id)
+    first = plan_document_representations(repo, completed, evidence_representation=TEXT_ONLY_POLICY_VERSION)
+    second = plan_document_representations(repo, completed, evidence_representation=TEXT_ONLY_POLICY_VERSION)
+    assert first == second
+    assert all(item.embedding_input.image_path is None and item.embedding_input.image_sha256 is None
+        for item in first.items)
+    by_id = {item.embedding_input.evidence_id: item for item in first.items}
+    assert by_id[table.evidence_id].provenance.representation_kind == "table_cells_only"
+    assert "[r1,c1,rs=1,cs=1,header=0] 91.2%" in by_id[table.evidence_id].embedding_input.text
+    assert by_id[caption.evidence_id].provenance.representation_kind == "text_caption"
+    assert crop_only_table.evidence_id not in by_id and figure.evidence_id not in by_id
+    reasons = {entry.evidence_id: entry.reason for entry in first.coverage.excluded}
+    assert reasons[crop_only_table.evidence_id] == "no_eligible_textual_table_cells"
+    assert reasons[figure.evidence_id] == "visual_representation_excluded_text_only_policy"
+
+
+def test_text_only_indexes_coexist_and_reject_incompatible_vectors_and_provenance(env):
+    repo, retriever, _, _ = env
+    doc = repo.register_pdf("w", paper_id="policy-index", source_filename="policy-index.pdf",
+        pdf_bytes=make_pdf("policy-index"))
+    snap = begin(repo, doc)
+    staged, crop = stage_crop(repo, "w", snap.snapshot_id, make_png())
+    text_item = text_evidence(doc, snap, text="The study reports accuracy under fixed conditions.")
+    table_caption = text_evidence(doc, snap, text="Table 1: Evaluation results.")
+    table = make_table(doc, snap, crop=crop, cells=(TableCell(row=0, column=0, text="Accuracy"),))
+    figure = make_figure(doc, snap, crop=crop)
+    repo.publish_snapshot("w", snap.snapshot_id, EvidenceCollection(evidence=(text_item, table_caption, table, figure),
+        relationships=(CaptionRelationship(source_evidence_id=table_caption.evidence_id,
+            target_evidence_id=table.evidence_id, origin="parser", validation="accepted",
+            application_confirmed=True, caption_label="Table 1"),)),
+        staged_assets=(staged,))
+    embedder = FakeMultimodalEmbedder()
+    multimodal = LocalEmbeddingService(repo, retriever, embedder)
+    text_only = LocalEmbeddingService(repo, retriever, embedder,
+        evidence_representation=TEXT_ONLY_POLICY_VERSION)
+    assert multimodal.configuration_identity != text_only.configuration_identity
+    multi_result = multimodal.index_document("w", doc.document_id, index_id="coexisting-multimodal")
+    text_result = text_only.index_document("w", doc.document_id, index_id="coexisting-text-only")
+    assert multi_result.config.evidence_representation == "canonical-multimodal-v1"
+    assert text_result.config.evidence_representation == TEXT_ONLY_POLICY_VERSION
+    assert all(item.image_path is None for item in embedder.embed_calls[-1])
+    multi_vector = multimodal.embed_query_vector("accuracy table")
+    with pytest.raises(EmbeddingRuntimeError, match="different embedding configuration"):
+        text_only.query_with_vector("w", "accuracy table", multi_vector, index_id=text_result.index_id)
+    hits = text_only.query("w", "accuracy", index_id=text_result.index_id)
+    assert figure.evidence_id not in {hit.evidence.evidence_id for hit in hits}
+    with repo.database.connection() as db:
+        rows = db.execute("SELECT config_id FROM retrieval_indexes WHERE workspace_id='w' AND document_id=? AND state='ready'",
+            (doc.document_id,)).fetchall()
+    assert {row["config_id"] for row in rows} == {multi_result.config.identity, text_result.config.identity}
+
+    # The authoritative manifest and typed request retain table cells without any image parts.
+    table_hit = next(hit for hit in hits if hit.evidence.evidence_id == table.evidence_id)
+    candidate = EvidenceCandidate(paper_id=doc.paper_id, document_id=doc.document_id,
+        snapshot_id=snap.snapshot_id, evidence_id=table.evidence_id, pdf_sha256=doc.pdf_sha256,
+        extraction_revision=snap.extraction_revision, pipeline_version=snap.pipeline_version,
+        schema_version=snap.schema_version)
+    scope = ResearchScope(workspace_id="w", paper_ids=(doc.paper_id,))
+    resolved = resolve_candidates(repo, scope, (candidate,))
+    assembly = assemble_representations(repo, resolved, TEXT_ONLY_ASSEMBLY_REQUIREMENTS,
+        include_figure_crop=False)
+    manifest = prepare_manifest(repo, scope, resolved, assembly, TEXT_ONLY_ASSEMBLY_REQUIREMENTS,
+        CapacityLimits(max_evidence_objects=5, max_representations=8, max_content_bytes=100_000),
+        include_figure_crop=False)
+    assert len(manifest.caption_links) == 1
+    assert len([item for item in manifest.sources if item.evidence.evidence_id == table_caption.evidence_id]) == 1
+    request = serialize_text_only_manifest_request(manifest,
+        selected_aliases=tuple(item.alias for item in manifest.aliases),
+        prompt="Summarize the table findings.", settings=InferenceSettings(model_id="model-x",
+            temperature=0, max_completion_tokens=50, reasoning_effort="low"))
+    assert any(isinstance(part, EvidenceTable) for message in request.messages for part in message.content)
+    assert any(isinstance(part, CaptionContext) for message in request.messages for part in message.content)
+    assert not any(isinstance(part, EvidenceImage) for message in request.messages for part in message.content)
+
+    figure_candidate = EvidenceCandidate(paper_id=doc.paper_id, document_id=doc.document_id,
+        snapshot_id=snap.snapshot_id, evidence_id=figure.evidence_id, pdf_sha256=doc.pdf_sha256,
+        extraction_revision=snap.extraction_revision, pipeline_version=snap.pipeline_version,
+        schema_version=snap.schema_version)
+    figure_resolved = resolve_candidates(repo, scope, (figure_candidate,))
+    figure_assembly = assemble_representations(repo, figure_resolved)
+    figure_manifest = prepare_manifest(repo, scope, figure_resolved, figure_assembly,
+        AssemblyRequirements(), CapacityLimits(max_evidence_objects=5, max_representations=8,
+            max_content_bytes=100_000))
+    with pytest.raises(ValueError, match="figure evidence"):
+        serialize_text_only_manifest_request(figure_manifest,
+            selected_aliases=tuple(item.alias for item in figure_manifest.aliases),
+            prompt="Describe the figure.", settings=InferenceSettings(model_id="model-x",
+                temperature=0, max_completion_tokens=50, reasoning_effort="low"))
+
+    multimodal_plan = plan_document_representations(repo, repo.latest_completed("w", doc.document_id))
+    with pytest.raises(PersistenceValidationError, match="text-only"):
+        retriever.index("w", doc.document_id, snap.snapshot_id, text_result.config,
+            tuple((item.embedding_input.evidence_id, item.embedding_input.representation_id,
+                (1.0, 0.0, 0.0, 0.0)) for item in multimodal_plan.items), coverage=multimodal_plan.coverage,
+            provenance=tuple(item.provenance for item in multimodal_plan.items),
+            runtime_manifest=embedder.runtime_manifest, index_id="forged-text-only")
+
+    rebuilt = text_only.index_document("w", doc.document_id, index_id="rebuilt-text-only")
+    assert rebuilt.config.identity == text_result.config.identity
+    with repo.database.connection() as db:
+        remaining = db.execute("SELECT index_id,config_id FROM retrieval_indexes WHERE workspace_id='w' "
+            "AND document_id=? AND state='ready'", (doc.document_id,)).fetchall()
+    assert {row["config_id"] for row in remaining} == {multi_result.config.identity, text_result.config.identity}
+    assert "coexisting-multimodal" in {row["index_id"] for row in remaining}
+    assert "rebuilt-text-only" in {row["index_id"] for row in remaining}
+    assert "coexisting-text-only" not in {row["index_id"] for row in remaining}

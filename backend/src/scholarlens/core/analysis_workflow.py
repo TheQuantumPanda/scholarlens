@@ -94,6 +94,7 @@ class AnalysisBatchPlan(StrictRecord):
     planned_reservation: int = Field(ge=0)
     uncached_reservation: int = Field(ge=0)
     authorization_expires_at: float = Field(gt=0, allow_inf_nan=False)
+    execution_binding: str | None = None
     plan_identity: str = Field(pattern=r"^[0-9a-f]{64}$")
 
     @model_validator(mode="after")
@@ -134,6 +135,7 @@ def _plan_payload(plan: AnalysisBatchPlan) -> dict[str, object]:
             "payload_identity": None if group.payload is None else group.payload.payload_identity,
             "accounting": None if group.accounting is None else group.accounting.model_dump(mode="json"),
         } for group in paper.groups]} for paper in plan.papers],
+        "execution_binding": plan.execution_binding,
     }
 
 
@@ -224,13 +226,33 @@ class StructuredAnalysisWorkflow:
 
     def plan(self, retrieval: ResearchOrchestrationResult, *, paper_ids: tuple[str, ...],
              configuration_identity: str, aggregate_budget: int, authorization_expires_at: float,
-             requirements, limits) -> AnalysisBatchPlan:
+             requirements, limits, text_only: bool = False,
+             execution_binding: str | None = None) -> AnalysisBatchPlan:
+        return self._plan(retrieval, paper_ids=paper_ids, configuration_identity=configuration_identity,
+            aggregate_budget=aggregate_budget, authorization_expires_at=authorization_expires_at,
+            requirements=requirements, limits=limits, text_only=text_only,
+            execution_binding=execution_binding, recovery_only=False)
+
+    def plan_for_recovery(self, retrieval: ResearchOrchestrationResult, *, paper_ids: tuple[str, ...],
+             configuration_identity: str, aggregate_budget: int, authorization_expires_at: float,
+             requirements, limits, text_only: bool = False,
+             execution_binding: str | None = None) -> AnalysisBatchPlan:
+        """Rebuild exact analysis request bindings for non-dispatching reconciliation."""
+        return self._plan(retrieval, paper_ids=paper_ids, configuration_identity=configuration_identity,
+            aggregate_budget=aggregate_budget, authorization_expires_at=authorization_expires_at,
+            requirements=requirements, limits=limits, text_only=text_only,
+            execution_binding=execution_binding, recovery_only=True)
+
+    def _plan(self, retrieval: ResearchOrchestrationResult, *, paper_ids: tuple[str, ...],
+             configuration_identity: str, aggregate_budget: int, authorization_expires_at: float,
+             requirements, limits, text_only: bool, execution_binding: str | None,
+             recovery_only: bool) -> AnalysisBatchPlan:
         retrieval = ResearchOrchestrationResult.model_validate(retrieval.model_dump(mode="python"))
         if retrieval.task_kind != "structured_analysis" or retrieval.scope.paper_ids != paper_ids:
             raise AnalysisPlanningError("retrieval scope must exactly match selected paper order")
         if not paper_ids or len(paper_ids) > 5 or len(set(paper_ids)) != len(paper_ids):
             raise AnalysisPlanningError("analysis requires one to five unique papers")
-        if aggregate_budget < 1 or authorization_expires_at <= self.monotonic():
+        if aggregate_budget < 1 or (not recovery_only and authorization_expires_at <= self.monotonic()):
             raise AnalysisPlanningError("aggregate budget and future authorization expiry are required")
         registration = self.scheduler.registered_client(configuration_identity)
         papers: list[PlannedPaper] = []
@@ -254,7 +276,7 @@ class StructuredAnalysisWorkflow:
                         group, requirements, limits)
                     prepared = prepare_analysis_group(manifest, group, registration.inference_settings,
                         retrieval_identity=retrieval_identity,
-                        source_identity=self._source_identity(manifest))
+                        source_identity=self._source_identity(manifest), text_only=text_only)
                 except NoRetrievedEvidenceError as exc:
                     groups.append(PlannedGroup(paper_id=paper_id, group_name=group.name,
                         status="insufficient_evidence", reason=str(exc)))
@@ -326,7 +348,7 @@ class StructuredAnalysisWorkflow:
         provisional = AnalysisBatchPlan.model_construct(workspace_id=retrieval.scope.workspace_id,
             paper_ids=paper_ids, papers=tuple(papers), aggregate_budget=aggregate_budget,
             planned_reservation=total_request_reservation, uncached_reservation=total_uncached_reservation,
-            authorization_expires_at=authorization_expires_at,
+            authorization_expires_at=authorization_expires_at, execution_binding=execution_binding,
             plan_identity="0" * 64)
         return AnalysisBatchPlan.model_validate({**provisional.model_dump(mode="python"),
             "plan_identity": _plan_identity(provisional)})
@@ -497,9 +519,16 @@ class StructuredAnalysisWorkflow:
     async def execute(self, plan: AnalysisBatchPlan, *, authorization_transform=None) -> AnalysisWorkflowResult:
         """Obtain one batch confirmation, authorize paper scopes, then run sequentially."""
         async with self._execution_lock:
-            return await self._execute_locked(plan, authorization_transform=authorization_transform)
+            return await self._execute_locked(plan, authorization_transform=authorization_transform,
+                recovery_only=False)
 
-    async def _execute_locked(self, plan: AnalysisBatchPlan, *, authorization_transform=None) -> AnalysisWorkflowResult:
+    async def recover(self, plan: AnalysisBatchPlan) -> AnalysisWorkflowResult:
+        """Reopen exact durable responses without consent or provider dispatch."""
+        async with self._execution_lock:
+            return await self._execute_locked(plan, recovery_only=True)
+
+    async def _execute_locked(self, plan: AnalysisBatchPlan, *, authorization_transform=None,
+                              recovery_only: bool = False) -> AnalysisWorkflowResult:
         plan = AnalysisBatchPlan.model_validate(plan.model_dump(mode="python"))
         if _plan_identity(plan) != plan.plan_identity:
             raise AnalysisPlanningError("analysis plan changed after construction")
@@ -529,6 +558,14 @@ class StructuredAnalysisWorkflow:
                     configuration_identity=registration.configuration_identity,
                     capability_profile_identity=registration.capability_profile.identity,
                     accounting_policy_identity=registration.accounting_policy.identity)
+                bound_execution = plan.execution_binding is not None
+                purpose_identity = plan.execution_binding if bound_execution else plan.plan_identity
+                expected_purpose = f"structured_analysis:{purpose_identity}:{paper.paper_id}"
+                if bound_execution:
+                    matches = tuple(operation_id for operation_id in matches
+                        if self.scheduler.operation_authorization(operation_id).purpose == expected_purpose)
+                if len(matches) > 1:
+                    raise AnalysisPlanningError("multiple durable operations match one exact bound analysis stage")
                 if matches:
                     existing[(paper.paper_id, group_plan.group_name)] = matches[0]
                     execution_sources[(paper.paper_id, group_plan.group_name)] = "previous_authorization"
@@ -538,6 +575,9 @@ class StructuredAnalysisWorkflow:
                         stage=group_plan.group_name, request_identity=group_plan.request.request_identity,
                         payload_identity=group_plan.payload.payload_identity,
                         manifest_id=group_plan.manifest.manifest_id)
+                    if bound_execution:
+                        historical = tuple(operation_id for operation_id in historical
+                            if self.scheduler.operation_authorization(operation_id).purpose == expected_purpose)
                     recoverable = next((operation_id for operation_id in historical
                         if self.scheduler.completed_response(operation_id, group_plan.group_name) is not None), None)
                     attempted = next((operation_id for operation_id in historical
@@ -583,6 +623,35 @@ class StructuredAnalysisWorkflow:
                     status="execution_failed", execution_source="recovered",
                     reason=f"historical response failed local revalidation: {type(exc).__name__}")
 
+        if recovery_only:
+            # This branch is deliberately before budget, consent and authorization logic.
+            # It can only return local authoritative responses or an explicit incomplete state.
+            for key, operation_id in existing.items():
+                if key in recovered_results:
+                    continue
+                paper_id, group_name = key
+                attempts = [item for item in self.scheduler.attempts_for_operation(operation_id)
+                    if item.stage == group_name]
+                if attempts:
+                    outcome = attempts[-1].outcome
+                    status = "outcome_unknown" if outcome in {"outcome_unknown", "in_flight"} else "execution_failed"
+                    reason = "durable operation has no completed validated response; automatic replay is blocked"
+                else:
+                    status, reason = "not_attempted", "durable operation has no completed response or provider attempt"
+                recovered_results[key] = AnalysisGroupResult(paper_id=paper_id, group_name=group_name,
+                    status=status, execution_source="recovered", reason=reason)
+            recovered = self._without_dispatch(plan, "partial", "read-only recovery did not dispatch",
+                execution_sources=execution_sources, recovered_results=recovered_results)
+            states = {item.status for item in recovered.groups}
+            successful = {"cached", "extracted", "partial_evidence", "insufficient_evidence"}
+            if states and states <= successful:
+                return recovered.model_copy(update={"status": "completed"})
+            if "outcome_unknown" in states:
+                return recovered.model_copy(update={"status": "outcome_unknown"})
+            if not states or not states.intersection(successful):
+                return recovered.model_copy(update={"status": "failed"})
+            return recovered
+
         def without_dispatch(status: str, reason: str) -> AnalysisWorkflowResult:
             return self._without_dispatch(plan, status, reason, execution_sources=execution_sources,
                 recovered_results=recovered_results)
@@ -601,6 +670,7 @@ class StructuredAnalysisWorkflow:
             for operation_id in set(existing.values())))
 
         new_authorizations: dict[str, OperationAuthorization] = {}
+        purpose_identity = (plan.execution_binding if plan.execution_binding is not None else plan.plan_identity)
         for paper in plan.papers:
             pending = [group_lookup[key] for key in new_keys if key[0] == paper.paper_id]
             if not pending:
@@ -626,7 +696,7 @@ class StructuredAnalysisWorkflow:
                     initial_payload_identity=item.payload.payload_identity))
             reserved = sum(item.accounting.total_token_reservation for item in pending)
             new_authorizations[paper.paper_id] = OperationAuthorization(
-                purpose=f"structured_analysis:{plan.plan_identity}:{paper.paper_id}",
+                purpose=f"structured_analysis:{purpose_identity}:{paper.paper_id}",
                 workspace_id=plan.workspace_id, paper_ids=(paper.paper_id,),
                 permitted_evidence_ids=tuple(sorted(allowed_evidence)),
                 permitted_representations=tuple(sorted(allowed_representations)),

@@ -49,6 +49,7 @@ from scholarlens.core.verified_workflow import (
     reserve_workflow_operation, reuse_historical_result,
 )
 from scholarlens.storage.research import ResearchPersistence, ResearchResultContract
+from scholarlens.storage.repository import NotFoundError
 
 logger = logging.getLogger(__name__)
 
@@ -273,17 +274,27 @@ class VerifiedSynthesisWorkflow:
             supplementary_plan=supplementary_plan, supplementary_search=supplementary_search)
 
     def start_existing(self, workspace_id: str, result_id: str, *, token_ceiling: int,
-                       request_ceiling: int) -> VerifiedWorkflowContract:
+                       request_ceiling: int, execution_binding: str | None = None) -> VerifiedWorkflowContract:
         saved = open_saved_synthesis(self.persistence, workspace_id, result_id)
         workflow = VerifiedWorkflowContract.build(workflow_type="research_synthesis", workspace_id=workspace_id,
             paper_ids=saved.request.paper_ids, original_input={"kind": "existing_research_synthesis",
                 "result_id": result_id, "candidate_id": saved.candidate.candidate_id,
                 "paper_ids": list(saved.request.paper_ids), "aspect_ids": list(saved.request.aspect_ids),
-                "topic": saved.request.topic},
+                "topic": saved.request.topic,
+                **({"execution_binding": execution_binding} if execution_binding is not None else {})},
             contract_versions=(ContractVersionBinding(name="grounded_synthesis", version="grounded-synthesis-v1"),
                                ContractVersionBinding(name="claim_verification", version="multimodal-claim-verification-v1"),
                                ContractVersionBinding(name="relationship_verification", version="multimodal-relationship-plan-v2")),
             token_ceiling=token_ceiling, request_ceiling=request_ceiling)
+        try:
+            existing = self.persistence.workflow_record(workspace_id, workflow.workflow_id)
+        except NotFoundError:
+            existing = None
+        if existing is not None:
+            durable = VerifiedWorkflowContract.model_validate_json(json.dumps(existing["workflow_json"]))
+            if durable != workflow:
+                raise ValueError("existing synthesis workflow identity is bound to a different contract")
+            return durable
         create_verified_workflow(self.persistence, workflow)
         reuse_historical_result(self.persistence, workflow, result_id=result_id, workflow_kind="grounded_synthesis",
             role="grounded_parent", reservation_id=_digest({"workflow": workflow.workflow_id, "result": result_id}),

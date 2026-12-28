@@ -18,7 +18,8 @@ from pydantic import Field, ValidationError, model_validator
 from scholarlens.core.accounting import (PreparedOutboundPayload, RequestAccounting, account_payload,
     accounting_identity)
 from scholarlens.core.evidence import CanonicalEvidence, StrictRecord
-from scholarlens.core.inference import PreparedInferenceRequest, serialize_manifest_request
+from scholarlens.core.inference import (PreparedInferenceRequest, serialize_manifest_request,
+    serialize_text_only_manifest_request)
 from scholarlens.core.research_evidence import (AssemblyRequirements, CapacityLimits, PreparedEvidenceManifest,
     ResearchScope, assemble_representations, prepare_manifest, resolve_candidates)
 from scholarlens.core.research_retrieval import (ResearchIndexBinding, ResearchOrchestrationResult,
@@ -71,6 +72,7 @@ class GroundedSynthesisExecutionPlan(StrictRecord):
     preparation: "GroundedSynthesisPreparation"
     reservation_limit: int = Field(ge=1)
     authorization_expires_at: float
+    execution_binding: str | None = None
     plan_identity: str
 
     @model_validator(mode="after")
@@ -187,13 +189,13 @@ class GroundedSynthesisWorkflow:
         self._execution_lock = asyncio.Lock()
 
     def execution_plan(self, preparation: GroundedSynthesisPreparation, *, reservation_limit: int,
-                       authorization_expires_at: float) -> GroundedSynthesisExecutionPlan:
+                       authorization_expires_at: float, execution_binding: str | None = None) -> GroundedSynthesisExecutionPlan:
         preparation = GroundedSynthesisPreparation.model_validate(preparation.model_dump(mode="python"))
         if (preparation.status != "prepared" or reservation_limit < 1 or preparation.accounting is None or
                 reservation_limit > preparation.preparation_reservation_limit):
             raise ValueError("synthesis execution requires a prepared request and positive budget")
         body = {"preparation": preparation, "reservation_limit": reservation_limit,
-            "authorization_expires_at": authorization_expires_at}
+            "authorization_expires_at": authorization_expires_at, "execution_binding": execution_binding}
         return GroundedSynthesisExecutionPlan(**body, plan_identity=digest(body))
 
     async def execute(self, plan: GroundedSynthesisExecutionPlan, *, authorization_transform=None) -> GroundedSynthesisResult:
@@ -841,7 +843,8 @@ def _synthesis_prompt(request: SynthesisRequest, manifest: PreparedEvidenceManif
 def prepare_grounded_synthesis(repository, search, request: SynthesisRequest, *,
         index_bindings: tuple[ResearchIndexBinding, ...], registration,
         requirements: AssemblyRequirements, limits: CapacityLimits,
-        reservation_limit: int, top_k_per_paper: int = 5) -> GroundedSynthesisPreparation:
+        reservation_limit: int, top_k_per_paper: int = 5,
+        text_only: bool = False) -> GroundedSynthesisPreparation:
     """Retrieve deterministically per aspect, assemble canonical evidence, and freeze the outbound request.
 
     The `registration` is an existing ResearchClientRegistration. This function only prepares bytes;
@@ -935,7 +938,8 @@ def prepare_grounded_synthesis(repository, search, request: SynthesisRequest, *,
     if not selected_aliases:
         status = "capacity_limited" if manifest.capacity_exclusions else "representation_limited"
         return GroundedSynthesisPreparation(**base, status=status)
-    inference_request = serialize_manifest_request(manifest, selected_aliases=selected_aliases, prompt=prompt,
+    serializer = serialize_text_only_manifest_request if text_only else serialize_manifest_request
+    inference_request = serializer(manifest, selected_aliases=selected_aliases, prompt=prompt,
         settings=registration.inference_settings, response_schema=schema)
     inference_request = validate_authoritative_request(manifest, inference_request)
     payload = registration.prepare_payload(inference_request)

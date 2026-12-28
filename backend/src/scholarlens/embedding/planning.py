@@ -12,6 +12,8 @@ from scholarlens.core.evidence import (
     TextEvidence,
 )
 from scholarlens.core.retrieval import (
+    EVIDENCE_REPRESENTATION_MULTIMODAL_V1,
+    EVIDENCE_REPRESENTATION_TEXT_ONLY_V1,
     EmbeddingInput,
     ExcludedEvidence,
     ExpectedRepresentation,
@@ -21,7 +23,13 @@ from scholarlens.core.retrieval import (
 from scholarlens.embedding.errors import EmbeddingInputValidationError
 from scholarlens.storage.repository import CompletedExtraction, LocalRepository
 
-POLICY_VERSION = "canonical-multimodal-v1"
+POLICY_VERSION = EVIDENCE_REPRESENTATION_MULTIMODAL_V1
+TEXT_ONLY_POLICY_VERSION = EVIDENCE_REPRESENTATION_TEXT_ONLY_V1
+SUPPORTED_REPRESENTATION_POLICIES = frozenset({POLICY_VERSION, TEXT_ONLY_POLICY_VERSION})
+# Older persisted/test configurations use this multimodal identity. Keep its
+# planning semantics intact; only the new text-only identity changes eligibility.
+LEGACY_MULTIMODAL_POLICY_VERSION = "canonical-v1"
+SUPPORTED_REPRESENTATION_POLICIES = SUPPORTED_REPRESENTATION_POLICIES | {LEGACY_MULTIMODAL_POLICY_VERSION}
 DEFAULT_MAX_TEXT_CHARS = 32768
 
 
@@ -71,10 +79,14 @@ def plan_document_representations(
     completed: CompletedExtraction,
     *,
     max_text_chars: int = DEFAULT_MAX_TEXT_CHARS,
+    evidence_representation: str = POLICY_VERSION,
 ) -> RepresentationPlan:
     """Construct an explicit IndexCoverage and ordered EmbeddingInputs for a snapshot."""
     if max_text_chars < 1:
         raise ValueError("max_text_chars must be positive")
+    if evidence_representation not in SUPPORTED_REPRESENTATION_POLICIES:
+        raise ValueError("unsupported evidence representation policy")
+    text_only = evidence_representation == TEXT_ONLY_POLICY_VERSION
     snapshot = completed.snapshot
     collection = completed.collection
     if not collection.evidence:
@@ -82,16 +94,20 @@ def plan_document_representations(
 
     by_id = {item.evidence_id: item for item in collection.evidence}
     accepted_captions: dict[str, list[TextEvidence]] = {}
+    caption_targets_by_source: dict[str, list[str]] = {}
     for rel in collection.relationships:
         if rel.validation == "accepted" and rel.application_confirmed:
             source = by_id.get(rel.source_evidence_id)
             if isinstance(source, TextEvidence) and source.extraction.status != "failed" and source.original_text.strip():
                 accepted_captions.setdefault(rel.target_evidence_id, []).append(source)
+                caption_targets_by_source.setdefault(source.evidence_id, []).append(rel.target_evidence_id)
 
     for captions in accepted_captions.values():
         captions.sort(
             key=lambda c: (c.page_number or 0, c.reading_order if c.reading_order is not None else -1, c.evidence_id)
         )
+    for target_ids in caption_targets_by_source.values():
+        target_ids.sort()
 
     expected: list[ExpectedRepresentation] = []
     excluded: list[ExcludedEvidence] = []
@@ -114,24 +130,35 @@ def plan_document_representations(
                 excluded.append(ExcludedEvidence(item.evidence_id, "empty_text"))
                 continue
             text = item.original_text
-            representation_kind = "text_original"
+            representation_kind = "text_caption" if text_only and item.evidence_id in caption_targets_by_source else "text_original"
 
         elif isinstance(item, TableEvidence):
             has_cells = any(cell.text.strip() for cell in item.cells)
-            if item.crop is not None:
-                resolved = repository.resolve_snapshot_asset(snapshot.workspace_id, snapshot.snapshot_id, item.crop)
-                crop_path = resolved.as_posix()
-                crop_asset_id = item.crop.asset_id
-                crop_sha256 = item.crop.content_sha256
-            if not has_cells and crop_path is None:
-                excluded.append(ExcludedEvidence(item.evidence_id, "unusable_table_no_cells_or_crop"))
-                continue
-            if has_cells:
-                text = _serialize_table(item, captions)
-                representation_kind = "table_cells_and_crop" if crop_path is not None else "table_cells_only"
+            if text_only:
+                if not has_cells:
+                    excluded.append(ExcludedEvidence(item.evidence_id, "no_eligible_textual_table_cells"))
+                    continue
+                text = _serialize_table(item, ())
+                representation_kind = "table_cells_only"
             else:
-                text = "\n".join(c.original_text.strip() for c in captions) if captions else None
-                representation_kind = "table_crop_and_caption" if captions else "table_crop_only"
+                if item.crop is not None:
+                    resolved = repository.resolve_snapshot_asset(snapshot.workspace_id, snapshot.snapshot_id, item.crop)
+                    crop_path = resolved.as_posix()
+                    crop_asset_id = item.crop.asset_id
+                    crop_sha256 = item.crop.content_sha256
+                if not has_cells and crop_path is None:
+                    excluded.append(ExcludedEvidence(item.evidence_id, "unusable_table_no_cells_or_crop"))
+                    continue
+                if has_cells:
+                    text = _serialize_table(item, captions)
+                    representation_kind = "table_cells_and_crop" if crop_path is not None else "table_cells_only"
+                else:
+                    text = "\n".join(c.original_text.strip() for c in captions) if captions else None
+                    representation_kind = "table_crop_and_caption" if captions else "table_crop_only"
+
+        elif isinstance(item, FigureEvidence) and text_only:
+            excluded.append(ExcludedEvidence(item.evidence_id, "visual_representation_excluded_text_only_policy"))
+            continue
 
         elif isinstance(item, FigureEvidence):
             if item.crop is None:
@@ -157,10 +184,11 @@ def plan_document_representations(
                 f"evidence {item.evidence_id} exceeds max_text_chars={max_text_chars}"
             )
 
-        caption_ids = tuple(c.evidence_id for c in captions)
-        caption_digests = tuple(_evidence_digest(c) for c in captions)
+        caption_ids = () if text_only else tuple(c.evidence_id for c in captions)
+        caption_digests = () if text_only else tuple(_evidence_digest(c) for c in captions)
+        caption_targets = tuple(caption_targets_by_source.get(item.evidence_id, ())) if text_only else ()
         payload = {
-            "policy_version": POLICY_VERSION,
+            "policy_version": evidence_representation,
             "evidence_id": item.evidence_id,
             "modality": item.modality,
             "extraction_status": item.extraction.status,
@@ -170,6 +198,7 @@ def plan_document_representations(
             "crop_content_sha256": crop_sha256,
             "caption_evidence_ids": list(caption_ids),
             "caption_digests": list(caption_digests),
+            **({"caption_relationship_target_ids": list(caption_targets)} if text_only else {}),
         }
         input_sha256 = hashlib.sha256(
             json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
@@ -177,10 +206,12 @@ def plan_document_representations(
         representation_id = f"{representation_kind}:{input_sha256[:16]}"
 
         metadata = {
-            "policy_version": POLICY_VERSION,
+            "policy_version": evidence_representation,
             "extraction_status": item.extraction.status,
             "modality": item.modality,
         }
+        if caption_targets:
+            metadata["caption_relationship_target_ids"] = caption_targets
         if isinstance(item, TableEvidence):
             metadata["structure_state"] = item.structure_state
             metadata["parser_cells_unverified"] = True

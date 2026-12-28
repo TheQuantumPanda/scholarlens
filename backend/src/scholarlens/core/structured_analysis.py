@@ -12,7 +12,8 @@ from pydantic import Field, ValidationError, create_model, model_validator
 
 from scholarlens.core.analysis import EXTRACTION_GROUPS, ExtractionGroup
 from scholarlens.core.evidence import CanonicalEvidence, StrictRecord
-from scholarlens.core.inference import InferenceSettings, PreparedInferenceRequest, serialize_manifest_request
+from scholarlens.core.inference import (InferenceSettings, PreparedInferenceRequest,
+    serialize_manifest_request, serialize_text_only_manifest_request)
 from scholarlens.core.research_evidence import (AssemblyRequirements, CapacityLimits, EvidenceCandidate,
     PreparedEvidenceManifest, ResearchScope, assemble_representations, prepare_manifest,
     resolve_candidates, validate_prepared_manifest)
@@ -176,6 +177,7 @@ def prepare_analysis_group(
     *,
     retrieval_identity: str,
     source_identity: str,
+    text_only: bool = False,
 ) -> AnalysisPreparationOutcome:
     """Construct a typed request from an authoritative, paper-scoped manifest."""
     manifest = validate_prepared_manifest(manifest)
@@ -190,7 +192,8 @@ def prepare_analysis_group(
         return AnalysisPreparationOutcome(status="preparation_failed",
             reason="retrieved evidence could not be prepared into usable representations")
     selected = tuple(item.alias for item in manifest.aliases)
-    request = serialize_manifest_request(
+    serializer = serialize_text_only_manifest_request if text_only else serialize_manifest_request
+    request = serializer(
         manifest,
         selected_aliases=selected,
         prompt=group_prompt(group),

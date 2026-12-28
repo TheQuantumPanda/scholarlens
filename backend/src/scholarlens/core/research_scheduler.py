@@ -23,6 +23,9 @@ from scholarlens.core.inference import (CaptionContext, EvidenceImage, EvidenceT
 from scholarlens.core.research_evidence import (AliasMapping, ManifestCaptionLink, ManifestRepresentation,
     PreparedEvidenceManifest, ResearchScope,
     assemble_representations, prepare_manifest, resolve_candidates, validate_prepared_manifest)
+from scholarlens.core.evaluation_inference import (EvaluationNoEvidenceAuthorization,
+    EvaluationNoEvidenceRequest, EvaluationQAResponse, EvaluationAnalysisResponse,
+    EvaluationSynthesisResponse)
 
 def _digest(value: object) -> str:
     body = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
@@ -213,10 +216,10 @@ class ResearchClientRegistration:
     inference_settings: InferenceSettings
     capability_profile: ModelCapabilityProfile
     accounting_policy: AccountingPolicy
-    prepare_payload: Callable[[PreparedInferenceRequest], PreparedOutboundPayload]
-    verify_request_accounting: Callable[[PreparedInferenceRequest, PreparedOutboundPayload,
+    prepare_payload: Callable[[PreparedInferenceRequest | EvaluationNoEvidenceRequest], PreparedOutboundPayload]
+    verify_request_accounting: Callable[[PreparedInferenceRequest | EvaluationNoEvidenceRequest, PreparedOutboundPayload,
         RequestAccounting], RequestAccounting]
-    dispatch: Callable[[PreparedInferenceRequest, PreparedOutboundPayload, RequestAccounting,
+    dispatch: Callable[[PreparedInferenceRequest | EvaluationNoEvidenceRequest, PreparedOutboundPayload, RequestAccounting,
         "DispatchApproval"], Awaitable[ResearchInferenceResponse]]
     bind_scheduler: Callable[[str, object], None] | None = None
 
@@ -282,7 +285,8 @@ class ResearchInferenceScheduler:
                  dependent_stage_builders: tuple[TrustedStageRequestBuilder, ...] = (),
                  rate_limits: dict[str, ProviderRateLimit], dispatch_enabled: bool = False,
                  clock: Callable[[], float], sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
-                 utc_now: Callable[[], datetime] = lambda: datetime.now(timezone.utc)):
+                 utc_now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+                 evaluation_store=None):
         self._repository = repository
         self._consent_provider = consent_provider
         self._registrations = {item.configuration_identity: item for item in registrations}
@@ -308,6 +312,12 @@ class ResearchInferenceScheduler:
         self._utc_origin = utc_now().astimezone(timezone.utc)
         from scholarlens.storage.research import ResearchPersistence
         self._persistence = ResearchPersistence(repository)
+        if evaluation_store is None:
+            from scholarlens.storage.evaluation_inference import EvaluationInferenceStore
+            database_path = repository.database.path
+            evaluation_store = EvaluationInferenceStore(database_path.with_name(
+                database_path.name + ".evaluation-inference.sqlite3"))
+        self._evaluation_store = evaluation_store
         self._scheduler_id = secrets.token_hex(16)
         self._approval_seal = object()
         self._operations: dict[str, _Operation] = {}
@@ -632,6 +642,8 @@ class ResearchInferenceScheduler:
         self._persistence.claim_executor(self._scheduler_id, now_utc=self._durable_time())
         self._executor_claimed = True
         try:
+            if self._evaluation_store is not None:
+                self._evaluation_store.recover_unknown()
             self._restore_provider_limits()
             return self._restore_workspace(workspace_id)
         except BaseException:
@@ -650,12 +662,213 @@ class ResearchInferenceScheduler:
         if not self._executor_claimed:
             self.recover_operations(workspace_id)
 
+    async def authorize_no_evidence(self, *, authorization: EvaluationNoEvidenceAuthorization,
+                                    request: EvaluationNoEvidenceRequest,
+                                    expected_receipt_id: str | None = None) -> str:
+        """Persist one explicit, exact evaluation-only consent without a research manifest."""
+        if self._evaluation_store is None:
+            raise PermissionError("evaluation persistence is not configured")
+        authorization = EvaluationNoEvidenceAuthorization.model_validate(authorization.model_dump(mode="python"))
+        request = EvaluationNoEvidenceRequest.model_validate(request.model_dump(mode="python"))
+        if self._durable_time().timestamp() >= authorization.expires_at:
+            raise PermissionError("evaluation authorization expired before consent")
+        if (authorization.request_identity, authorization.payload_identity,
+            authorization.task_contract_identity, authorization.model_id) != (
+                request.request_identity, request.payload_identity, request.task_contract_identity,
+                request.settings.model_id):
+            raise PermissionError("evaluation authorization does not bind the exact task and request")
+        registration = self._registrations.get(authorization.client_configuration_identity)
+        if registration is None or (registration.provider_id, registration.model_id,
+                registration.configuration_identity, registration.accounting_policy.identity,
+                registration.capability_profile.identity) != (authorization.provider_id, authorization.model_id,
+                authorization.client_configuration_identity, authorization.accounting_policy_identity,
+                authorization.capability_profile_identity):
+            raise PermissionError("evaluation provider or accounting configuration is not registered")
+        if request.settings != registration.inference_settings:
+            raise PermissionError("evaluation generation settings differ from registered client")
+        payload = registration.prepare_payload(request)
+        if payload.payload_identity != request.payload_identity:
+            raise PermissionError("evaluation provider payload differs from request identity")
+        from scholarlens.core.accounting import account_payload
+        accounting = account_payload(request_identity=request.request_identity, payload=payload,
+            profile=registration.capability_profile, policy=registration.accounting_policy)
+        accounting = registration.verify_request_accounting(request, payload, accounting)
+        if accounting_identity(accounting) != authorization.accounting_identity:
+            raise PermissionError("evaluation accounting identity differs from authorization")
+        if accounting.capacity_exceeded or accounting.total_token_reservation > authorization.max_reserved_tokens:
+            raise CapacityError(accounting.capacity_exceeded or "evaluation request exceeds authorized token budget")
+        receipt = await self._consent_provider.obtain_consent(authorization)  # type: ignore[arg-type]
+        receipt = None if receipt is None else ConsentConfirmation.model_validate(receipt.model_dump(mode="python"))
+        if receipt is None or receipt.authorization_identity != authorization.identity:
+            raise PermissionError("explicit evaluation consent was not confirmed for this authorization")
+        if expected_receipt_id is not None and receipt.receipt_id != expected_receipt_id:
+            raise PermissionError("evaluation consent receipt identity mismatch")
+        if receipt.receipt_id in self._used_consent_receipts:
+            raise PermissionError("evaluation consent receipt was already consumed")
+        self._evaluation_store.authorize(authorization, request, accounting.model_dump(mode="json"),
+            receipt_id=receipt.receipt_id)
+        self._used_consent_receipts.add(receipt.receipt_id)
+        return authorization.operation_id
+
+    async def dispatch_no_evidence(self, *, operation_id: str,
+                                   request: EvaluationNoEvidenceRequest) -> ResearchInferenceResponse:
+        """Dispatch one authorized control request through shared quota and transport permit boundaries."""
+        if not self.dispatch_enabled or self._evaluation_store is None:
+            raise PermissionError("evaluation dispatch is disabled or persistence is unavailable")
+        initial = self._evaluation_store.get_operation(operation_id)
+        if initial is None:
+            raise PermissionError("unknown evaluation operation")
+        initial_auth = json.loads(initial["authorization_json"])["authorization"]
+        if not self._executor_claimed:
+            self._ensure_executor(initial_auth["workspace_id"])
+        self._active_dispatches += 1
+        try:
+            await self._lock.acquire()
+        except asyncio.CancelledError:
+            self._active_dispatches -= 1
+            raise
+        try:
+            stored = self._evaluation_store.get_operation(operation_id)
+            if stored is None:
+                raise PermissionError("evaluation operation is not eligible for dispatch")
+            if stored["operation_state"] == "completed":
+                saved = self._evaluation_store.load_response(operation_id)
+                if saved is None:
+                    raise PermissionError("completed evaluation response is unavailable")
+                return ResearchInferenceResponse.model_validate_json(json.dumps(saved))
+            if stored["operation_state"] != "authorized":
+                raise PermissionError("evaluation operation is not eligible for dispatch")
+            auth_doc = json.loads(stored["authorization_json"])
+            authorization = EvaluationNoEvidenceAuthorization.model_validate(auth_doc["authorization"])
+            exact = EvaluationNoEvidenceRequest.model_validate_json(stored["request_json"])
+            if authorization.identity != stored["authorization_identity"]:
+                raise PermissionError("durable evaluation authorization identity is inconsistent")
+            request = EvaluationNoEvidenceRequest.model_validate(request.model_dump(mode="python"))
+            if request.request_identity != exact.request_identity or request.payload_identity != exact.payload_identity:
+                raise PermissionError("evaluation request changed after authorization")
+            if self._durable_time().timestamp() >= authorization.expires_at:
+                raise PermissionError("evaluation authorization expired")
+            registration = self._registrations[authorization.client_configuration_identity]
+            payload = registration.prepare_payload(exact)
+            accounting = registration.verify_request_accounting(exact, payload,
+                RequestAccounting.model_validate_json(stored["accounting_json"]))
+            if (accounting_identity(accounting) != authorization.accounting_identity or
+                    exact.request_identity != authorization.request_identity or
+                    exact.payload_identity != authorization.payload_identity or
+                    exact.task_contract_identity != authorization.task_contract_identity):
+                raise PermissionError("durable evaluation request or accounting identity changed")
+            quota = self._rate_limits[authorization.provider_id]
+            if accounting.capacity_exceeded or accounting.total_token_reservation > quota.max_reserved_tokens:
+                raise CapacityError(accounting.capacity_exceeded or "request_exceeds_provider_token_window")
+            now = self._now()
+            cooldown = self._cooldown_until[authorization.provider_id] - now
+            if cooldown > 0:
+                await self._sleep(cooldown)
+                now = self._now()
+            if self._durable_time().timestamp() >= authorization.expires_at:
+                raise PermissionError("evaluation authorization expired while waiting for provider quota")
+            events = self._events[authorization.provider_id]
+            events[:] = [(at, tokens, identity) for at, tokens, identity in events
+                         if now - at < quota.window_seconds]
+            if len(events) >= quota.max_requests or sum(item[1] for item in events) + accounting.total_token_reservation > quota.max_reserved_tokens:
+                raise QuotaError("provider_quota_unavailable_for_evaluation")
+            reservation_id = secrets.token_hex(16)
+            accounting_digest = accounting_identity(accounting)
+            def consume(approval: DispatchApproval) -> bool:
+                if approval._seal is not self._approval_seal:
+                    return False
+                if self._durable_time().timestamp() >= authorization.expires_at:
+                    return False
+                try:
+                    dispatched_at = self._durable_time()
+                    self._evaluation_store.begin_attempt(operation_id=operation_id,
+                        attempt_identity=reservation_id, provider_id=authorization.provider_id,
+                        accounting_identity=accounting_digest,
+                        reserved_tokens=accounting.total_token_reservation, now_utc=dispatched_at)
+                    self._persistence.record_external_provider_event(provider_id=authorization.provider_id,
+                        attempt_identity=f"evaluation:{reservation_id}", dispatched_at_utc=dispatched_at,
+                        reserved_tokens=accounting.total_token_reservation)
+                except Exception:
+                    return False
+                events.append((self._now(), accounting.total_token_reservation, f"evaluation:{reservation_id}"))
+                return True
+            approval = DispatchApproval(self._scheduler_id, registration.configuration_identity, operation_id,
+                exact.request_identity, payload.payload_identity, accounting_digest, reservation_id,
+                consume, _seal=self._approval_seal)
+            try:
+                response = await registration.dispatch(exact, payload, accounting, approval)
+                if not approval._used or response.request_identity != exact.request_identity:
+                    raise PermissionError("evaluation transport response did not match its single-use permit")
+                response_type = {"qa": EvaluationQAResponse,
+                    "structured_analysis": EvaluationAnalysisResponse,
+                    "research_synthesis": EvaluationSynthesisResponse}[exact.task.kind]
+                try:
+                    checked_response = response_type.model_validate_json(response.content)
+                    if exact.task.kind == "research_synthesis":
+                        for aspect in checked_response.model_dump(mode="python").values():
+                            paper_ids = tuple(item["paper_id"] for item in aspect["per_paper_positions"])
+                            if paper_ids != exact.task.paper_scope:
+                                raise ValueError("synthesis positions must match exact authorized paper scope")
+                except (ValueError, TypeError):
+                    self._evaluation_store.complete_attempt(reservation_id, state="invalid_response",
+                        usage=None if response.usage is None else response.usage.model_dump(mode="json"),
+                        usage_status="provider_reported" if response.usage is not None else "unavailable",
+                        response=None, failure_category="evaluation_response_contract_invalid")
+                    raise PermissionError("provider response does not satisfy the evaluation response contract")
+                self._evaluation_store.complete_attempt(reservation_id, state="completed",
+                    usage=None if response.usage is None else response.usage.model_dump(mode="json"),
+                    usage_status="provider_reported" if response.usage is not None else "unavailable",
+                    response=response.model_dump(mode="json"), failure_category=None)
+                return response
+            except BaseException as exc:
+                if approval._used:
+                    usage = getattr(exc, "usage", None)
+                    state = "unknown" if getattr(exc, "outcome", "outcome_unknown") == "outcome_unknown" else "provider_failed"
+                    cooldown = getattr(exc, "cooldown_seconds", None)
+                    cooldown_until = None
+                    if (getattr(exc, "outcome", None) == "rate_limited" and isinstance(cooldown, (int, float))
+                            and not isinstance(cooldown, bool) and math.isfinite(cooldown) and cooldown >= 0):
+                        cooldown_until = self._durable_time() + timedelta(seconds=cooldown)
+                        self._cooldown_until[authorization.provider_id] = max(self._cooldown_until[authorization.provider_id],
+                            self._now() + cooldown)
+                    try:
+                        self._evaluation_store.complete_attempt(reservation_id, state=state,
+                            usage=(usage.model_dump(mode="json") if hasattr(usage, "model_dump") else usage),
+                            usage_status="provider_reported" if usage is not None else "unavailable",
+                            response=None, failure_category=getattr(exc, "category", type(exc).__name__),
+                            cooldown_until_utc=cooldown_until)
+                        if cooldown_until is not None:
+                            self._persistence.save_provider_cooldown(authorization.provider_id,
+                                cooldown_until, now_utc=self._durable_time())
+                    except Exception:
+                        # In-flight remains authoritative and recovery will conservatively mark it unknown.
+                        pass
+                raise
+        finally:
+            self._lock.release()
+            self._active_dispatches -= 1
+
+    def cancel_no_evidence(self, operation_id: str) -> str:
+        """Durably cancel unstarted evaluation work or request cancellation of an in-flight attempt."""
+        if self._evaluation_store is None:
+            raise PermissionError("evaluation persistence is unavailable")
+        return self._evaluation_store.cancel_operation(operation_id)
+
     def _restore_provider_limits(self) -> None:
         now_utc = self._durable_time()
         now_mono = self._now()
         for provider_id, quota in self._rate_limits.items():
             restored = []
-            for dispatched_at, tokens, identity in self._persistence.list_provider_events(provider_id):
+            persisted = list(self._persistence.list_provider_events(provider_id))
+            if self._evaluation_store is not None:
+                persisted.extend(self._evaluation_store.list_provider_events(provider_id))
+            unique: dict[str, tuple[datetime, int, str]] = {}
+            for event in persisted:
+                previous = unique.get(event[2])
+                if previous is not None and previous != event:
+                    raise PermissionError("conflicting durable provider quota event identity")
+                unique[event[2]] = event
+            for dispatched_at, tokens, identity in unique.values():
                 age = (now_utc - dispatched_at).total_seconds()
                 if age < quota.window_seconds:
                     restored.append((now_mono - age, tokens, identity))
@@ -664,6 +877,11 @@ class ResearchInferenceScheduler:
             if provider_id in self._cooldown_until:
                 remaining = max(0.0, (until - now_utc).total_seconds())
                 self._cooldown_until[provider_id] = max(self._cooldown_until[provider_id], now_mono + remaining)
+        if self._evaluation_store is not None:
+            for provider_id, until in self._evaluation_store.provider_cooldowns().items():
+                if provider_id in self._cooldown_until:
+                    remaining = max(0.0, (until - now_utc).total_seconds())
+                    self._cooldown_until[provider_id] = max(self._cooldown_until[provider_id], now_mono + remaining)
 
     def _restore_workspace(self, workspace_id: str) -> tuple[str, ...]:
         from scholarlens.storage.research import ResearchOperationState

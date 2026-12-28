@@ -2123,6 +2123,25 @@ class ResearchPersistence:
                 (provider_id,)).fetchall()
         return tuple((_parse_timestamp(row["dispatched_at_utc"]), int(row["reserved_tokens"]), row["attempt_identity"]) for row in rows)
 
+    def record_external_provider_event(self, *, provider_id: str, attempt_identity: str,
+                                       dispatched_at_utc: datetime, reserved_tokens: int) -> None:
+        """Idempotently mirror an evaluation attempt into the shared production quota ledger."""
+        _check_utc(dispatched_at_utc)
+        if not provider_id or not attempt_identity or reserved_tokens < 1:
+            raise ValueError("external quota event identity and reservation are required")
+        event_identity = _sha256(f"{provider_id}:{attempt_identity}".encode("utf-8"))
+        with self.database.transaction() as connection:
+            existing = connection.execute("SELECT event_identity,dispatched_at_utc,reserved_tokens FROM research_provider_quota_events WHERE provider_id=? AND attempt_identity=?",
+                (provider_id, attempt_identity)).fetchone()
+            expected = (event_identity, _timestamp(dispatched_at_utc), reserved_tokens)
+            if existing is not None:
+                actual = (existing["event_identity"], existing["dispatched_at_utc"], int(existing["reserved_tokens"]))
+                if actual != expected:
+                    raise PersistenceValidationError("external quota event identity has conflicting durable values")
+                return
+            connection.execute("INSERT INTO research_provider_quota_events VALUES (?,?,?,?,?)",
+                (event_identity, provider_id, attempt_identity, _timestamp(dispatched_at_utc), reserved_tokens))
+
     def save_provider_cooldown(self, provider_id: str, cooldown_until_utc: datetime, *, now_utc: datetime) -> None:
         _check_utc(cooldown_until_utc); _check_utc(now_utc)
         with self.database.transaction() as connection:
