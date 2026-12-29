@@ -11,12 +11,13 @@ import os
 import sqlite3
 import types
 from datetime import datetime, timedelta, timezone
-from typing import Annotated, Callable, Literal, Union, get_args, get_origin
+from typing import Annotated, Any, Callable, Literal, Sequence, Union, get_args, get_origin
 
 from pydantic import Field, model_validator
 from pydantic import ValidationError as PydanticValidationError
 
 from scholarlens.core.accounting import PreparedOutboundPayload, RequestAccounting, accounting_identity
+from scholarlens.core.evaluation_inference import PilotBudgetConflictError
 from scholarlens.core.evidence import AssetReference, StrictRecord
 from scholarlens.core.inference import (InferenceTransportMetadata, InferenceUsage, PreparedInferenceRequest,
     ResearchInferenceResponse)
@@ -1651,7 +1652,9 @@ class ResearchPersistence:
                                   expected_operation_version: int, expected_stage_version: int,
                                   max_attempts: int, max_reserved_tokens: int,
                                   provider_window_seconds: float, provider_max_requests: int,
-                                  provider_max_tokens: int) -> tuple[int, int]:
+                                  provider_max_tokens: int,
+                                  additional_provider_windows: Sequence[tuple[float, int, int]] = (),
+                                  pilot_ownership: tuple[str, str] | None = None) -> tuple[int, int]:
         """Atomically bind exact prepared bytes and reserve a single durable dispatch attempt."""
         manifest = validate_prepared_manifest(manifest)
         request = _revalidate_record(request, PreparedInferenceRequest)
@@ -1840,17 +1843,37 @@ class ResearchPersistence:
                 (_timestamp(now_utc), attempt.workspace_id, attempt.operation_id, attempt.stage_id, expected_stage_version))
             if cursor.rowcount != 1 or stage_cursor.rowcount != 1:
                 raise PersistenceValidationError("dispatch checkpoint lost a guarded state transition")
-            quota = connection.execute("SELECT count(*) AS n,coalesce(sum(reserved_tokens),0) AS tokens FROM research_provider_quota_events WHERE provider_id=? AND dispatched_at_utc>?",
-                (provider_id, _timestamp(now_utc - timedelta(seconds=provider_window_seconds)))).fetchone()
-            # Count the new attempt along with events already committed in this window.
-            if quota["n"] >= provider_max_requests or quota["tokens"] + attempt.estimated_reserved_tokens > provider_max_tokens:
-                raise PersistenceValidationError("durable provider window quota is exhausted")
+            for win_seconds, win_max_requests, win_max_tokens in (
+                (provider_window_seconds, provider_max_requests, provider_max_tokens),
+                *additional_provider_windows,
+            ):
+                quota = connection.execute("SELECT count(*) AS n,coalesce(sum(reserved_tokens),0) AS tokens FROM research_provider_quota_events WHERE provider_id=? AND dispatched_at_utc>?",
+                    (provider_id, _timestamp(now_utc - timedelta(seconds=win_seconds)))).fetchone()
+                # Count the new attempt along with events already committed in this window.
+                if quota["n"] >= win_max_requests or quota["tokens"] + attempt.estimated_reserved_tokens > win_max_tokens:
+                    raise PersistenceValidationError("durable provider window quota is exhausted")
             connection.execute("INSERT INTO research_provider_window_events VALUES (?,?,?,?,?)", (
                 attempt.workspace_id, provider_id, attempt.attempt_id, _timestamp(now_utc), attempt.estimated_reserved_tokens))
             event_identity = _sha256(f"{provider_id}:{attempt.attempt_id}".encode("utf-8"))
             connection.execute("INSERT INTO research_provider_quota_events VALUES (?,?,?,?,?)", (
                 event_identity, provider_id, f"{attempt.workspace_id}:{attempt.attempt_id}",
                 _timestamp(now_utc), attempt.estimated_reserved_tokens))
+            if pilot_ownership is not None:
+                exp_id, bud_id = pilot_ownership
+                paired = connection.execute(
+                    "SELECT experiment_id,budget_identity,pairing_state FROM evaluation_paired_stores WHERE singleton=1"
+                ).fetchone()
+                if (
+                    paired is None
+                    or paired["pairing_state"] != "active"
+                    or paired["experiment_id"] != exp_id
+                    or paired["budget_identity"] != bud_id
+                ):
+                    raise PilotBudgetConflictError("active paired pilot store binding is required for dispatch")
+                connection.execute(
+                    "INSERT INTO evaluation_attempt_ownership VALUES (?,?,?,?,?,?)",
+                    (attempt.workspace_id, attempt.attempt_id, attempt.operation_id, exp_id, bud_id, _timestamp(now_utc)),
+                )
         return expected_operation_version + 1, expected_stage_version + 1
 
     def checkpoint_dispatch_completion(self, *, outcome: ResearchAttemptOutcome, response: ResearchInferenceResponse | None,
@@ -2122,6 +2145,209 @@ class ResearchPersistence:
             rows = connection.execute("SELECT dispatched_at_utc,reserved_tokens,attempt_identity FROM research_provider_quota_events WHERE provider_id=? ORDER BY dispatched_at_utc,event_identity",
                 (provider_id,)).fetchall()
         return tuple((_parse_timestamp(row["dispatched_at_utc"]), int(row["reserved_tokens"]), row["attempt_identity"]) for row in rows)
+
+    def list_workspace_attempts_for_reconciliation(
+        self,
+        workspace_ids: Sequence[str],
+        *,
+        expected_experiment_id: str | None = None,
+        expected_budget_identity: str | None = None,
+    ) -> tuple[dict[str, Any], ...]:
+        """Return durable attempt and outcome rows for pilot-wide budget reconciliation."""
+        unique_workspaces = tuple(dict.fromkeys(workspace_ids))
+        if not unique_workspaces:
+            return ()
+        placeholders = ",".join("?" for _ in unique_workspaces)
+        with self.database.connection() as connection:
+            rows = connection.execute(
+                f"SELECT a.workspace_id,a.attempt_id,a.operation_id,a.stage_id,a.estimated_reserved_tokens,"
+                f"o.outcome,o.provider_usage_json,w.experiment_id,w.budget_identity "
+                f"FROM research_attempts a "
+                f"LEFT JOIN research_attempt_outcomes o USING(workspace_id,attempt_id) "
+                f"LEFT JOIN evaluation_attempt_ownership w USING(workspace_id,attempt_id) "
+                f"WHERE a.workspace_id IN ({placeholders}) ORDER BY a.started_at_utc,a.attempt_id",
+                unique_workspaces,
+            ).fetchall()
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            exp_id = None if row["experiment_id"] is None else str(row["experiment_id"])
+            bud_id = None if row["budget_identity"] is None else str(row["budget_identity"])
+            if expected_experiment_id is not None or expected_budget_identity is not None:
+                if exp_id is None or bud_id is None:
+                    raise PilotBudgetConflictError(
+                        "application workspace contains historical attempt without authoritative experiment ownership"
+                    )
+                if exp_id != expected_experiment_id or bud_id != expected_budget_identity:
+                    raise PilotBudgetConflictError(
+                        "application workspace contains attempt belonging to a different experiment or budget"
+                    )
+            usage = (
+                None if row["provider_usage_json"] is None
+                else deserialize_binary_record(row["provider_usage_json"], InferenceUsage)
+            )
+            results.append({
+                "workspace_id": str(row["workspace_id"]),
+                "attempt_id": str(row["attempt_id"]),
+                "operation_id": str(row["operation_id"]),
+                "stage_id": str(row["stage_id"]),
+                "estimated_reserved_tokens": int(row["estimated_reserved_tokens"]),
+                "outcome": None if row["outcome"] is None else str(row["outcome"]),
+                "provider_usage": usage,
+                "experiment_id": exp_id,
+                "budget_identity": bud_id,
+            })
+        return tuple(results)
+
+    def inspect_paired_store_continuity(self, workspace_ids: Sequence[str]) -> dict[str, Any]:
+        """Inspect application-side pairing metadata, Config A mirrors, and pilot workspace state."""
+        unique_workspaces = tuple(dict.fromkeys(workspace_ids))
+        with self.database.connection() as connection:
+            pairing_row = connection.execute("SELECT * FROM evaluation_paired_stores WHERE singleton=1").fetchone()
+            checkpoint_rows = connection.execute(
+                "SELECT attempt_identity,experiment_id,budget_identity,operation_id,reserved_tokens,a_sequence "
+                "FROM evaluation_sidecar_checkpoints ORDER BY a_sequence,attempt_identity"
+            ).fetchall()
+            eval_quota_rows = connection.execute(
+                "SELECT attempt_identity,reserved_tokens FROM research_provider_quota_events "
+                "WHERE attempt_identity LIKE 'evaluation:%'"
+            ).fetchall()
+            if unique_workspaces:
+                placeholders = ",".join("?" for _ in unique_workspaces)
+                ws_attempt_cnt = int(
+                    connection.execute(
+                        f"SELECT count(*) FROM research_attempts WHERE workspace_id IN ({placeholders})",
+                        unique_workspaces,
+                    ).fetchone()[0]
+                )
+            else:
+                ws_attempt_cnt = 0
+        pairing = None
+        if pairing_row is not None:
+            pairing = {
+                "experiment_id": str(pairing_row["experiment_id"]),
+                "budget_identity": str(pairing_row["budget_identity"]),
+                "sidecar_store_identity": str(pairing_row["sidecar_store_identity"]),
+                "pilot_workspaces": tuple(json.loads(pairing_row["pilot_workspaces_json"])),
+                "pairing_state": str(pairing_row["pairing_state"]),
+            }
+        return {
+            "pairing": pairing,
+            "sidecar_checkpoints": tuple(
+                {
+                    "attempt_identity": str(r["attempt_identity"]),
+                    "experiment_id": str(r["experiment_id"]),
+                    "budget_identity": str(r["budget_identity"]),
+                    "operation_id": str(r["operation_id"]),
+                    "reserved_tokens": int(r["reserved_tokens"]),
+                    "a_sequence": int(r["a_sequence"]),
+                }
+                for r in checkpoint_rows
+            ),
+            "eval_quota_attempt_identities": tuple(
+                (str(r["attempt_identity"]).removeprefix("evaluation:"), int(r["reserved_tokens"]))
+                for r in eval_quota_rows
+            ),
+            "workspace_attempt_count": ws_attempt_cnt,
+        }
+
+    def begin_paired_store_init(
+        self,
+        *,
+        experiment_id: str,
+        budget_identity: str,
+        sidecar_store_identity: str,
+        pilot_workspaces: Sequence[str],
+        now_utc: datetime,
+    ) -> None:
+        """Record paired-store initialization intent in the application DB before creating the sidecar."""
+        _check_utc(now_utc)
+        ts = _timestamp(now_utc)
+        ws_json = _canonical(sorted(set(pilot_workspaces)))
+        with self.database.transaction() as connection:
+            if connection.execute("SELECT 1 FROM evaluation_paired_stores").fetchone() is not None:
+                raise PilotBudgetConflictError("paired store continuity record already exists")
+            connection.execute(
+                "INSERT INTO evaluation_paired_stores VALUES (1,?,?,?,?,?,?,?)",
+                (experiment_id, budget_identity, sidecar_store_identity, ws_json, "initializing", ts, ts),
+            )
+
+    def activate_paired_store(
+        self,
+        *,
+        experiment_id: str,
+        budget_identity: str,
+        sidecar_store_identity: str,
+        now_utc: datetime,
+    ) -> None:
+        """Mark an initialized paired-store binding active after sidecar initialization succeeded."""
+        _check_utc(now_utc)
+        ts = _timestamp(now_utc)
+        with self.database.transaction() as connection:
+            cursor = connection.execute(
+                "UPDATE evaluation_paired_stores SET pairing_state='active',updated_at_utc=? "
+                "WHERE singleton=1 AND experiment_id=? AND budget_identity=? AND sidecar_store_identity=? AND pairing_state='initializing'",
+                (ts, experiment_id, budget_identity, sidecar_store_identity),
+            )
+            if cursor.rowcount != 1:
+                raise PilotBudgetConflictError("paired store activation lost its guarded initializing transition")
+
+    def record_sidecar_checkpoint(
+        self,
+        *,
+        attempt_identity: str,
+        experiment_id: str,
+        budget_identity: str,
+        operation_id: str,
+        reserved_tokens: int,
+        a_sequence: int,
+        now_utc: datetime,
+    ) -> None:
+        """Idempotently mirror a committed Configuration A attempt into the application DB."""
+        _check_utc(now_utc)
+        ts = _timestamp(now_utc)
+        with self.database.transaction() as connection:
+            existing = connection.execute(
+                "SELECT experiment_id,budget_identity,operation_id,reserved_tokens,a_sequence "
+                "FROM evaluation_sidecar_checkpoints WHERE attempt_identity=?",
+                (attempt_identity,),
+            ).fetchone()
+            if existing is not None:
+                if (
+                    str(existing["experiment_id"]),
+                    str(existing["budget_identity"]),
+                    str(existing["operation_id"]),
+                    int(existing["reserved_tokens"]),
+                    int(existing["a_sequence"]),
+                ) != (experiment_id, budget_identity, operation_id, reserved_tokens, a_sequence):
+                    raise PilotBudgetConflictError("sidecar checkpoint conflicts with durable application record")
+                return
+            connection.execute(
+                "INSERT INTO evaluation_sidecar_checkpoints VALUES (?,?,?,?,?,?,?)",
+                (attempt_identity, experiment_id, budget_identity, operation_id, reserved_tokens, a_sequence, ts),
+            )
+
+    def sync_sidecar_checkpoints(
+        self,
+        *,
+        experiment_id: str,
+        budget_identity: str,
+        attempts: Sequence[dict[str, Any]],
+        now_utc: datetime,
+    ) -> None:
+        """Ensure all committed sidecar Configuration A attempts are mirrored in the application DB."""
+        for item in attempts:
+            seq = item.get("a_sequence")
+            if seq is None:
+                continue
+            self.record_sidecar_checkpoint(
+                attempt_identity=str(item["attempt_identity"]),
+                experiment_id=experiment_id,
+                budget_identity=budget_identity,
+                operation_id=str(item["operation_id"]),
+                reserved_tokens=int(item["reserved_tokens"]),
+                a_sequence=int(seq),
+                now_utc=now_utc,
+            )
 
     def record_external_provider_event(self, *, provider_id: str, attempt_identity: str,
                                        dispatched_at_utc: datetime, reserved_tokens: int) -> None:

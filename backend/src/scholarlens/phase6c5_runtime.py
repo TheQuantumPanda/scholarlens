@@ -57,7 +57,10 @@ class ScholarLensRuntimeBoundary:
                  requirements: AssemblyRequirements | None = None,
                  limits: CapacityLimits | None = None, runtime_limits: RuntimeLimits = RuntimeLimits(),
                  supplementary_plan_factory: Callable[[str, TaskProjection], Any | None] | None = None,
+                 multimodal_representation_policy: str = "canonical-multimodal-v1",
                  clock=time.monotonic):
+        if multimodal_representation_policy not in {"canonical-multimodal-v1", "canonical-v1"}:
+            raise ValueError("multimodal representation policy must be canonical-multimodal-v1 or canonical-v1")
         self.workspace_id, self.experiment_id = workspace_id, experiment_id
         self.repository, self.scheduler = repository, scheduler
         self.evaluation_scheduler, self.evaluation_store = evaluation_scheduler, evaluation_store
@@ -74,6 +77,7 @@ class ScholarLensRuntimeBoundary:
             max_representations=64, max_content_bytes=2_000_000)
         self.runtime_limits, self.clock = runtime_limits, clock
         self.supplementary_plan_factory = supplementary_plan_factory
+        self.multimodal_representation_policy = multimodal_representation_policy
         self._prepared: dict[str, tuple[TaskProjection, str, Any]] = {}
 
     def _key(self, case_id: str, configuration: str) -> str:
@@ -107,6 +111,10 @@ class ScholarLensRuntimeBoundary:
                 if tuple(item.paper_id for item in selected) != projection.paper_scope:
                     raise ValueError("binding paper scope differs from task scope")
                 for binding in selected:
+                    if binding.workspace_id != self.workspace_id:
+                        result.append(Prerequisite(f"workspace:{binding.paper_id}", "incompatible",
+                            binding.workspace_id, "binding workspace differs from runtime boundary workspace"))
+                        continue
                     expected_sha = self.expected_source_fingerprints.get(binding.paper_id)
                     if expected_sha is None:
                         result.append(Prerequisite(f"benchmark-source:{binding.paper_id}", "unknown",
@@ -149,7 +157,7 @@ class ScholarLensRuntimeBoundary:
                         result.append(Prerequisite(f"index:{binding.paper_id}", state, binding.index_id,
                             type(exc).__name__))
                         continue
-                    expected_policy = "canonical-text-only-v1" if configuration == "B" else "canonical-multimodal-v1"
+                    expected_policy = "canonical-text-only-v1" if configuration == "B" else self.multimodal_representation_policy
                     actual_policy = getattr(getattr(search, "configuration", None), "evidence_representation", None)
                     if actual_policy != expected_policy:
                         result.append(Prerequisite(f"index:{binding.paper_id}", "incompatible", binding.index_id,
@@ -283,6 +291,7 @@ class ScholarLensRuntimeBoundary:
             account_payload(request_identity=request.request_identity, payload=payload,
                 profile=registration.capability_profile, policy=registration.accounting_policy))
         operation_id = "phase6c5-" + _identity(self.experiment_id, case_id, "A", request.request_identity)[:40]
+        pilot_budget = getattr(self.evaluation_scheduler, "pilot_budget", None)
         authorization = EvaluationNoEvidenceAuthorization(workspace_id=self.workspace_id, operation_id=operation_id,
             task_contract_identity=request.task_contract_identity, request_identity=request.request_identity,
             payload_identity=request.payload_identity, provider_id=registration.provider_id, model_id=request.settings.model_id,
@@ -290,7 +299,9 @@ class ScholarLensRuntimeBoundary:
             accounting_policy_identity=registration.accounting_policy.identity,
             accounting_identity=accounting_identity(accounting), capability_profile_identity=registration.capability_profile.identity,
             max_request_attempts=1, max_reserved_tokens=accounting.total_token_reservation,
-            expires_at=time.time() + self.runtime_limits.authorization_seconds)
+            expires_at=time.time() + self.runtime_limits.authorization_seconds,
+            experiment_id=self.experiment_id,
+            budget_identity=None if pilot_budget is None else pilot_budget.budget_identity)
         if self.evaluation_store.get_operation(operation_id) is None:
             await self.evaluation_scheduler.authorize_no_evidence(authorization=authorization, request=request)
         try:

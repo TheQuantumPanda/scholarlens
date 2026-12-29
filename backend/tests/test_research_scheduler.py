@@ -1112,6 +1112,8 @@ def test_v7_to_v8_migration_preserves_provider_events_and_foreign_keys(tmp_path)
             connection.execute(f"DROP TABLE {table}")
         connection.execute("DROP TABLE research_executor_lease")
         connection.execute("DROP TABLE research_provider_cooldowns")
+        for table in ("evaluation_paired_stores", "evaluation_sidecar_checkpoints", "evaluation_attempt_ownership"):
+            connection.execute(f"DROP TABLE IF EXISTS {table}")
         connection.execute("DROP TABLE research_operation_source_status")
         connection.execute("DROP TABLE research_deletion_queue")
         connection.execute("DROP TABLE research_provider_quota_events")
@@ -1120,7 +1122,7 @@ def test_v7_to_v8_migration_preserves_provider_events_and_foreign_keys(tmp_path)
     persistence = scheduler._persistence
     assert len(persistence.list_provider_events("groq")) == 1
     with repo.database.connection() as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 9
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 10
         assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
 
 

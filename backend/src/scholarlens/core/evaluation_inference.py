@@ -168,6 +168,8 @@ class EvaluationNoEvidenceAuthorization(StrictRecord):
     max_request_attempts: int = Field(ge=1, le=1)
     max_reserved_tokens: int = Field(ge=1)
     expires_at: float = Field(gt=0, allow_inf_nan=False)
+    experiment_id: str | None = Field(default=None, min_length=1)
+    budget_identity: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     @property
     def identity(self) -> str:
         return _digest(self.model_dump(mode="json"))
@@ -224,3 +226,158 @@ class EvaluationSynthesisResponse(StrictRecord):
     evaluation_results: EvaluationAspect
     limitations: EvaluationAspect
     research_gaps_future_directions: EvaluationAspect
+
+
+class PilotBudgetConflictError(ValueError):
+    """Durable cumulative pilot budget identity or configuration mismatch."""
+
+
+class QuotaError(ValueError):
+    """Provider quota window or cumulative budget limit prevents dispatch."""
+
+
+class PilotBudgetExhaustedError(QuotaError):
+    """Durable cumulative pilot request or reserved-token allowance is exhausted."""
+
+
+class PilotBudgetConfig(StrictRecord):
+    """Explicit cumulative pilot request and reserved-token ceilings."""
+
+    max_requests: int = Field(ge=1)
+    max_reserved_tokens: int = Field(ge=1)
+    synthetic: bool = False
+    label: str = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def validate_label_and_origin(self) -> "PilotBudgetConfig":
+        if not self.label.strip():
+            raise ValueError("pilot budget label must be non-empty")
+        lowered = self.label.lower()
+        if not self.synthetic and ("synthetic" in lowered or "fake" in lowered):
+            raise ValueError("synthetic pilot budget label cannot be marked non-synthetic")
+        return self
+
+
+def compute_pilot_budget_identity(
+    *,
+    experiment_id: str,
+    benchmark_version: str,
+    benchmark_fingerprints_digest: str,
+    configuration_fingerprint: str,
+    model_id: str,
+    max_requests: int,
+    max_reserved_tokens: int,
+    budget_label: str,
+    synthetic: bool,
+) -> str:
+    return _digest(
+        {
+            "schema_version": "phase6c5-pilot-budget-v1",
+            "experiment_id": experiment_id,
+            "benchmark_version": benchmark_version,
+            "benchmark_fingerprints_digest": benchmark_fingerprints_digest,
+            "configuration_fingerprint": configuration_fingerprint,
+            "model_id": model_id,
+            "max_requests": max_requests,
+            "max_reserved_tokens": max_reserved_tokens,
+            "budget_label": budget_label,
+            "synthetic": synthetic,
+        }
+    )
+
+
+class PilotBudgetBinding(StrictRecord):
+    """Immutable durable binding of a cumulative pilot budget to execution and config identities."""
+
+    experiment_id: str = Field(min_length=1)
+    benchmark_version: str = Field(min_length=1)
+    benchmark_fingerprints_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    configuration_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+    model_id: str = Field(min_length=1)
+    max_requests: int = Field(ge=1)
+    max_reserved_tokens: int = Field(ge=1)
+    budget_label: str = Field(min_length=1)
+    synthetic: bool
+    budget_identity: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def verify_identity(self) -> "PilotBudgetBinding":
+        expected = compute_pilot_budget_identity(
+            experiment_id=self.experiment_id,
+            benchmark_version=self.benchmark_version,
+            benchmark_fingerprints_digest=self.benchmark_fingerprints_digest,
+            configuration_fingerprint=self.configuration_fingerprint,
+            model_id=self.model_id,
+            max_requests=self.max_requests,
+            max_reserved_tokens=self.max_reserved_tokens,
+            budget_label=self.budget_label,
+            synthetic=self.synthetic,
+        )
+        if self.budget_identity != expected:
+            raise PilotBudgetConflictError("pilot budget identity does not match exact bound configuration")
+        return self
+
+    @classmethod
+    def build(
+        cls,
+        *,
+        experiment_id: str,
+        benchmark_version: str,
+        benchmark_fingerprints: dict[str, str],
+        configuration_fingerprint: str,
+        model_id: str,
+        config: PilotBudgetConfig,
+    ) -> "PilotBudgetBinding":
+        config = PilotBudgetConfig.model_validate(config.model_dump(mode="python"))
+        bench_digest = _digest(benchmark_fingerprints)
+        identity = compute_pilot_budget_identity(
+            experiment_id=experiment_id,
+            benchmark_version=benchmark_version,
+            benchmark_fingerprints_digest=bench_digest,
+            configuration_fingerprint=configuration_fingerprint,
+            model_id=model_id,
+            max_requests=config.max_requests,
+            max_reserved_tokens=config.max_reserved_tokens,
+            budget_label=config.label,
+            synthetic=config.synthetic,
+        )
+        return cls(
+            experiment_id=experiment_id,
+            benchmark_version=benchmark_version,
+            benchmark_fingerprints_digest=bench_digest,
+            configuration_fingerprint=configuration_fingerprint,
+            model_id=model_id,
+            max_requests=config.max_requests,
+            max_reserved_tokens=config.max_reserved_tokens,
+            budget_label=config.label,
+            synthetic=config.synthetic,
+            budget_identity=identity,
+        )
+
+
+class PilotBudgetSnapshot(StrictRecord):
+    """Durable pilot-wide cumulative expenditure and remaining allowance."""
+
+    budget_identity: str = Field(pattern=r"^[0-9a-f]{64}$")
+    experiment_id: str = Field(min_length=1)
+    benchmark_version: str = Field(min_length=1)
+    benchmark_fingerprints_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    configuration_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+    model_id: str = Field(min_length=1)
+    budget_label: str = Field(min_length=1)
+    synthetic: bool
+    max_requests: int = Field(ge=1)
+    max_reserved_tokens: int = Field(ge=1)
+    committed_requests: int = Field(ge=0)
+    committed_reserved_tokens: int = Field(ge=0)
+    remaining_requests: int = Field(ge=0)
+    remaining_reserved_tokens: int = Field(ge=0)
+    known_actual_input_tokens: int = Field(ge=0)
+    known_actual_output_tokens: int = Field(ge=0)
+    known_actual_total_tokens: int = Field(ge=0)
+    reported_usage_attempts: int = Field(ge=0)
+    unavailable_usage_attempts: int = Field(ge=0)
+    unknown_outcome_attempts: int = Field(ge=0)
+    completed_attempts: int = Field(ge=0)
+    failed_attempts: int = Field(ge=0)
+    in_flight_attempts: int = Field(ge=0)
