@@ -44,6 +44,8 @@ class IndexBuildOutcome:
     indexed_count: int
     excluded_count: int
     construction_elapsed_seconds: float = 0.0
+    embedding_elapsed_seconds: float = 0.0
+    publication_elapsed_seconds: float = 0.0
     storage_bytes: int | None = None
     embedding_usage_tokens: int | None = None
 
@@ -158,6 +160,7 @@ class LocalEmbeddingService:
 
         outputs: list[EmbeddingOutput] = []
         resolved_identity: str | None = None
+        embedding_started = time.perf_counter()
         if inputs:
             if batch_size is None:
                 outputs.extend(self.embedder.embed_inputs(inputs))
@@ -169,6 +172,7 @@ class LocalEmbeddingService:
                     if resolved_identity is not None and batch_identity != resolved_identity:
                         raise EmbeddingRuntimeError("embedding runtime identity changed across batches")
                     resolved_identity = batch_identity
+        embedding_elapsed = max(0.0, time.perf_counter() - embedding_started)
 
         config = self.configuration
         if resolved_identity != config.identity:
@@ -190,6 +194,7 @@ class LocalEmbeddingService:
             records.append((output.evidence_id, output.representation_id, vector))
 
         runtime_manifest = self.embedder.runtime_manifest
+        publication_started = time.perf_counter()
         published_id = self.retriever.index(
             workspace_id,
             document_id,
@@ -201,6 +206,7 @@ class LocalEmbeddingService:
             runtime_manifest=runtime_manifest,
             index_id=index_id,
         )
+        publication_elapsed = max(0.0, time.perf_counter() - publication_started)
         return IndexBuildOutcome(
             workspace_id=workspace_id,
             document_id=document_id,
@@ -211,6 +217,8 @@ class LocalEmbeddingService:
             indexed_count=len(records),
             excluded_count=len(plan.coverage.excluded),
             construction_elapsed_seconds=max(0.0, time.perf_counter() - started_at),
+            embedding_elapsed_seconds=embedding_elapsed,
+            publication_elapsed_seconds=publication_elapsed,
         )
 
     def query(

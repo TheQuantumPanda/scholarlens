@@ -30,6 +30,31 @@ The CLI does not configure providers or dispatch live inference. `run --syntheti
 
 The initial experiment configuration leaves live model, provider, accounting, index and snapshot identities unset instead of guessing them. It records the approved zero-temperature, top-k-five, sequential, one-repetition, no-retry/no-fallback policy, contract versions and the text-only/multimodal policies. The configuration fingerprint is immutable for a run directory; resuming with changed configuration or frozen benchmark fingerprints fails closed. Actual cases, annotations, PDFs, databases, manifests and run outputs remain local and are not copied into synthetic fixtures or reusable source.
 
+## Phase 6C.5c.1 local preparation
+
+The evaluation-only preparation entry point composes the existing schema-v9 repository, ingestion, CUDA worker, embedding, and SQLite retrieval services. The storage root, original corpus directory, extraction model directory, worker Python interpreter, and cached embedding model directory are explicit arguments. Use `--no-sync` so `uv` does not synchronize or replace either runtime:
+
+```bash
+uv run --project backend --no-sync python evaluation/scripts/prepare_phase6c5c1.py \
+  --storage-root /home/mash/.local/share/scholarlens/phase6c5c1 \
+  --corpus-root /home/mash/Projects/Scholarlens_Research \
+  --extraction-models /home/mash/Projects/scholarlens-v2/artifacts/phase4b/run-001/models \
+  --worker-python /home/mash/.local/share/scholarlens/embedding-worker/venv/bin/python \
+  --embedding-model /home/mash/.cache/huggingface/hub/models--Qwen--Qwen3-VL-Embedding-2B/snapshots/9f2f7e710d6d81056aa5c0a4f04764fec6bb7bda \
+  --paper P02
+```
+
+`--paper` can be repeated for selected approved pilot dependencies. P05 is excluded from pilot preparation. The run is sequential and records per-paper local manifests under `<storage-root>/manifests/`. It validates the exact source hash and page count, reuses a compatible completed snapshot and ready indexes, checks both configuration identities and index/source bindings, and runs local retrieval checks. `route_case` validates the frozen case scope without dispatching inference.
+
+Inspect persisted state without initializing application services or opening the database for writes:
+
+```bash
+uv run --project backend --no-sync python evaluation/scripts/prepare_phase6c5c1.py \
+  --storage-root /home/mash/.local/share/scholarlens/phase6c5c1 --status
+```
+
+The mandatory P02 gate and current partial pilot preparation are documented in the [Phase 6C.5c.1 preparation report](../docs/phase6c5c1-preparation-report.md). The run stopped on a CUDA memory allocation failure while indexing P07. Do not resume preparation with a changed model, device, pixel limit, quantization, or representation policy; the runtime capacity blocker requires owner review. P07's completed snapshot and earlier ready indexes remain local, while P07 indexes and P08 remain unready. No live inference was run.
+
 Production-backed offline integration covers A-D across Q&A, structured analysis and synthesis. It exercises B's text-only index and payload boundary, C's grounded persistence, and D's exact persisted-parent continuation and finalization. Recovery, shared accounting, bounded supplementary retrieval, scoring projection and all seven benchmark category mappings have focused synthetic coverage. These checks do not establish benchmark execution, live-provider feasibility, retrieval quality or scientific accuracy. See the [Phase 6C.5b closeout report](../docs/phase6c5b-closeout-report.md).
 
 ## Phase 6C.5b.2 Task 1: supplementary retrieval and human review

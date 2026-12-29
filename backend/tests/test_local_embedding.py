@@ -747,6 +747,8 @@ while True:
         break
     req = json.loads(raw.decode("utf-8"))
     if req["op"] == "init":
+        import os
+        (model / "hub_kernel_setting.txt").write_text(os.environ.get("USE_HUB_KERNELS", "missing"))
         if (model / "spawn_descendant.txt").exists():
             child = subprocess.Popen(
                 [sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"],
@@ -827,6 +829,13 @@ def test_verified_runtime_identity_changes_with_packages_and_processor_assets(tm
     with QwenEmbeddingAdapter(cfg, worker_script=script) as adapter:
         adapter.ensure_ready()
         assert adapter.configuration.identity not in (first, package_changed)
+
+
+def test_worker_disables_optional_hub_kernels(tmp_path):
+    cfg, script, model = _controlled_worker(tmp_path)
+    with QwenEmbeddingAdapter(cfg, worker_script=script) as adapter:
+        adapter.ensure_ready()
+        assert (model / "hub_kernel_setting.txt").read_text() == "NO"
 
 
 @pytest.mark.parametrize("mode,expected", [
