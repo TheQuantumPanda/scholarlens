@@ -170,6 +170,20 @@ class EvaluationNoEvidenceAuthorization(StrictRecord):
     expires_at: float = Field(gt=0, allow_inf_nan=False)
     experiment_id: str | None = Field(default=None, min_length=1)
     budget_identity: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    evaluation_case_id: str | None = Field(default=None, min_length=1)
+    evaluation_configuration: Literal["A"] | None = None
+    benchmark_version: str | None = Field(default=None, min_length=1)
+    benchmark_fingerprint: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    configuration_fingerprint: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def complete_evaluation_binding(self):
+        values = (self.evaluation_case_id, self.evaluation_configuration, self.benchmark_version,
+            self.benchmark_fingerprint, self.configuration_fingerprint)
+        if any(item is not None for item in values) and any(item is None for item in values):
+            raise ValueError("evaluation authorization binding must be complete")
+        return self
+
     @property
     def identity(self) -> str:
         return _digest(self.model_dump(mode="json"))

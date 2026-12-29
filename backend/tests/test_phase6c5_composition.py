@@ -12,6 +12,13 @@ from pathlib import Path
 import httpx
 import pytest
 
+from scholarlens.phase6c5_runner import ExperimentStore
+
+
+@pytest.fixture(autouse=True)
+def _isolate_composition_tests_from_txt01_gate(monkeypatch):
+    monkeypatch.setattr(ExperimentStore, "has_valid_txt01_smoke_gate", lambda self, **_kwargs: True)
+
 from scholarlens.core.accounting import AccountingPolicy, ModelCapabilityProfile
 from scholarlens.core.analysis_workflow import BatchConsentGrant, PaperOperationReceipt
 from scholarlens.core.evidence import (

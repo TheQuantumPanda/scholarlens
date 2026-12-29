@@ -603,6 +603,54 @@ class MultiWorkspaceRuntimeBoundary:
             raise ValueError("all workspace boundaries must share the same provider registration identity")
         self.workspace_boundaries = dict(workspace_boundaries)
         self._cases_by_id = {case["case_id"]: case for case in benchmark.cases}
+        self._smoke_store = None
+
+    def bind_smoke_gate(self, store) -> None:
+        """Bind the existing persisted gate and expose its check at runtime/scheduler admission."""
+        self._smoke_store = store
+
+        def eligible(case_id, configuration, workspace_id, paper_ids, parent_result_identity, stage):
+            try:
+                if case_id is None and configuration is None:
+                    return bool(store.has_valid_txt01_smoke_gate(
+                        validate_persisted_result=self.validate_persisted_smoke_result))
+                routed_workspace, routed_papers = self.resolve_case(case_id)
+                if (workspace_id != routed_workspace or tuple(paper_ids) != routed_papers or
+                        configuration not in {"A", "B", "C", "D"}):
+                    return False
+                validator = self.validate_persisted_smoke_result
+                if store.has_valid_txt01_smoke_gate(validate_persisted_result=validator):
+                    return True
+                if case_id != "TXT-01":
+                    return False
+                if configuration == "A":
+                    return stage in (None, "generation")
+                # Grounded workflow stages are named by their existing immutable
+                # StagePermission records; scheduler authorization remains the authority.
+                if stage is not None and (not isinstance(stage, str) or not stage):
+                    return False
+                previous = {"B": ("A",), "C": ("A", "B"), "D": ("A", "B", "C")}[configuration]
+                records = tuple(store.load_checkpoint("TXT-01", item) for item in previous)
+                if any(record is None or record.get("state") != "completed" or
+                       not validator(record) for record in records):
+                    return False
+                if configuration == "D":
+                    c_record = records[-1]
+                    if (not parent_result_identity or parent_result_identity != c_record.get("result_identity")):
+                        return False
+                return True
+            except Exception:
+                return False
+
+        schedulers = {id(boundary.scheduler): boundary.scheduler for boundary in self.workspace_boundaries.values()}
+        evaluation_schedulers = {id(boundary.evaluation_scheduler): boundary.evaluation_scheduler
+            for boundary in self.workspace_boundaries.values()}
+        for boundary in self.workspace_boundaries.values():
+            boundary.bind_smoke_eligibility(eligible)
+        for scheduler in schedulers.values():
+            scheduler.bind_evaluation_eligibility(eligible)
+        for scheduler in evaluation_schedulers.values():
+            scheduler.bind_evaluation_eligibility(eligible)
 
     def resolve_case(self, case_id: str) -> tuple[str, tuple[str, ...]]:
         case = self._cases_by_id.get(case_id)
@@ -662,6 +710,11 @@ class MultiWorkspaceRuntimeBoundary:
     async def reconcile(self, handle: DurableExecutionHandle, *, configuration: str) -> ExecutionOutcome:
         boundary = self._boundary_from_handle(handle)
         return await boundary.reconcile(handle, configuration=configuration)
+
+    def validate_persisted_smoke_result(self, checkpoint: dict[str, Any]) -> bool:
+        handle = DurableExecutionHandle.from_json(checkpoint["handle"])
+        boundary = self._boundary_from_handle(handle)
+        return boundary.validate_persisted_smoke_result(checkpoint)
 
     def _boundary_from_handle(self, handle: DurableExecutionHandle) -> ScholarLensRuntimeBoundary:
         metadata = dict(handle.metadata)
@@ -804,6 +857,7 @@ def compose_multi_workspace_runtime(
         evaluation_store=evaluation_store,
         binding=budget_binding,
         pilot_workspaces=tuple(group_map.values()),
+        case_bindings={case["case_id"]: route_case(case, group_map) for case in benchmark.cases},
     )
     init_now = utc_now().astimezone(timezone.utc)
     budget_enforcer.ensure_bound(persistence, now_utc=init_now)
@@ -923,6 +977,10 @@ def compose_multi_workspace_runtime(
             searches=searches,
             bindings=_make_lookup(ws_bindings),
             expected_source_fingerprints=expected_fingerprints,
+            benchmark_version=benchmark.version,
+            benchmark_fingerprint=hashlib.sha256(json.dumps(benchmark.fingerprints, sort_keys=True,
+                separators=(",", ":")).encode()).hexdigest(),
+            configuration_fingerprint=experiment_config.fingerprint,
             qa_workflow=qa_workflow,
             verified_qa=verified_qa,
             analysis_workflow=analysis_workflow,

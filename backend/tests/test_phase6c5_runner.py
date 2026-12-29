@@ -96,10 +96,15 @@ class FakeBoundary:
     async def dispatch(self, handle, *, configuration):
         self.network_calls += 0
         self.dispatched.append(configuration)
+        if handle.result_identity is None:
+            handle = DurableExecutionHandle(operation_identities=handle.operation_identities,
+                workflow_identity=handle.workflow_identity, result_identity=f"result-{configuration}",
+                parent_result_identity=handle.parent_result_identity, metadata=handle.metadata)
         outcome = ExecutionOutcome(state="completed", handle=handle,
-            accounting={"events": [{"event_identity": f"event-{configuration}", "request_count": 2,
-                "usage_status": "reported", "input_tokens": 20, "output_tokens": 8}]},
-            response={"synthetic": True})
+            accounting={"request_count": 1, "reserved_tokens": 28, "attempts": [{
+                "attempt_identity": f"attempt-{configuration}",
+                "state": "completed" if configuration == "A" else "succeeded", "reserved_tokens": 28}]},
+            response={"synthetic": True}, stage_outcomes={"generation": "completed"})
         self.durable[handle.operation_identities] = outcome
         return outcome
 
@@ -107,10 +112,19 @@ class FakeBoundary:
         self.reconciled.append(configuration)
         return self.durable[handle.operation_identities]
 
+    def validate_persisted_smoke_result(self, checkpoint):
+        handle = DurableExecutionHandle.from_json(checkpoint["handle"])
+        outcome = self.durable.get(handle.operation_identities)
+        return outcome is not None and outcome.state == "completed"
 
-def _store(tmp_path, benchmark, config=None):
-    return ExperimentStore(tmp_path / "run", benchmark=benchmark,
+
+def _store(tmp_path, benchmark, config=None, *, gate_open=True):
+    store = ExperimentStore(tmp_path / "run", benchmark=benchmark,
         configuration=config or ExperimentConfiguration(), experiment_id="exp-1")
+    if gate_open:
+        # Legacy runner tests isolate recovery/preflight behavior; gate-specific tests opt out.
+        store.has_valid_txt01_smoke_gate = lambda **_kwargs: True
+    return store
 
 
 def test_synthetic_integrity_validation_and_tamper_rejection(tmp_path):
@@ -154,6 +168,74 @@ def test_selection_and_plan_counts_for_all_and_pilot(tmp_path):
     assert initial_generation_paths(pilot) == 3
     d_only = plan_outcomes((benchmark.cases[0],), ("D",))
     assert d_only[0].dependency == "C initial candidate"
+
+
+def test_txt01_smoke_runs_in_order_and_persists_gate_for_reopen(tmp_path):
+    benchmark = synthetic_benchmark(tmp_path)
+    case = {**benchmark.cases[0], "case_id": "TXT-01", "category": "text_qa"}
+    benchmark = replace(benchmark, cases=(case,) + benchmark.cases[1:])
+    store = _store(tmp_path, benchmark, gate_open=False)
+    boundary = FakeBoundary()
+    result = asyncio.run(ExperimentRunner(benchmark, store, boundary).run((case,), ("A", "B", "C", "D")))
+    assert [item["configuration"] for item in result] == ["A", "B", "C", "D"]
+    assert result[3]["parent_result_identity"] == result[2]["result_identity"]
+    assert store.has_valid_txt01_smoke_gate(validate_persisted_result=boundary.validate_persisted_smoke_result)
+    reopened = ExperimentStore(tmp_path / "run", benchmark=benchmark,
+        configuration=ExperimentConfiguration(), experiment_id="exp-1")
+    assert reopened.has_valid_txt01_smoke_gate(validate_persisted_result=boundary.validate_persisted_smoke_result)
+    broader = asyncio.run(ExperimentRunner(benchmark, reopened, boundary).run((benchmark.cases[1],), ("A",)))
+    assert broader[0]["state"] == "completed"
+    gate_path = reopened.root / "txt01-smoke-gate.json"
+    gate = json.loads(gate_path.read_text(encoding="utf-8"))
+    gate["configuration_fingerprint"] = "0" * 64
+    gate_path.write_text(json.dumps(gate), encoding="utf-8")
+    assert not reopened.has_valid_txt01_smoke_gate(validate_persisted_result=boundary.validate_persisted_smoke_result)
+    with pytest.raises(PermissionError, match="smoke gate"):
+        asyncio.run(ExperimentRunner(benchmark, reopened, boundary).run((benchmark.cases[2],), ("A",)))
+
+
+def test_broader_execution_and_incomplete_txt01_sequence_are_blocked(tmp_path):
+    benchmark = synthetic_benchmark(tmp_path)
+    store = _store(tmp_path, benchmark, gate_open=False)
+    boundary = FakeBoundary()
+    with pytest.raises(PermissionError, match="smoke gate"):
+        asyncio.run(ExperimentRunner(benchmark, store, boundary).run((benchmark.cases[1],), ("A",)))
+    txt = {**benchmark.cases[0], "case_id": "TXT-01", "category": "text_qa"}
+    assert asyncio.run(ExperimentRunner(benchmark, store, boundary).run((txt,), ("A",)))[0]["state"] == "completed"
+    with pytest.raises(PermissionError, match="A, B, C, D"):
+        asyncio.run(ExperimentRunner(benchmark, store, boundary).run((txt,), ("B",)))
+
+
+def test_failed_or_unknown_smoke_stops_without_retry_or_gate(tmp_path):
+    benchmark = synthetic_benchmark(tmp_path)
+    case = {**benchmark.cases[0], "case_id": "TXT-01", "category": "text_qa"}
+    benchmark = replace(benchmark, cases=(case,) + benchmark.cases[1:])
+    store = _store(tmp_path, benchmark, gate_open=False)
+    boundary = FakeBoundary()
+
+    async def unknown_at_b(handle, *, configuration):
+        boundary.dispatched.append(configuration)
+        if configuration == "B":
+            outcome = ExecutionOutcome(state="unknown", handle=handle,
+                limitations=("remote outcome unknown",))
+        else:
+            outcome = ExecutionOutcome(state="completed", handle=handle,
+                accounting={"request_count": 1, "reserved_tokens": 28, "attempts": [{
+                    "attempt_identity": f"attempt-{configuration}",
+                    "state": "completed" if configuration == "A" else "succeeded", "reserved_tokens": 28}]},
+                response={"synthetic": True}, stage_outcomes={"generation": "completed"})
+        boundary.durable[handle.operation_identities] = outcome
+        return outcome
+
+    boundary.dispatch = unknown_at_b
+    runner = ExperimentRunner(benchmark, store, boundary)
+    first = asyncio.run(runner.run((case,), ("A", "B", "C", "D")))
+    assert [item["configuration"] for item in first] == ["A", "B"]
+    assert first[-1]["state"] == "unknown"
+    resumed = asyncio.run(runner.run((case,), ("A", "B", "C", "D")))
+    assert [item["configuration"] for item in resumed] == ["A", "B"]
+    assert boundary.dispatched == ["A", "B"]
+    assert not (store.root / "txt01-smoke-gate.json").exists()
 
 
 def test_full_benchmark_and_approved_pilot_counts_against_local_freeze():

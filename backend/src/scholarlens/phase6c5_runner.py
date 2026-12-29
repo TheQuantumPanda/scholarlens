@@ -356,6 +356,7 @@ class WorkflowExecutionBoundary(Protocol):
                 parent_result_identity: str | None) -> DurableExecutionHandle: ...
     async def dispatch(self, handle: DurableExecutionHandle, *, configuration: str) -> ExecutionOutcome: ...
     async def reconcile(self, handle: DurableExecutionHandle, *, configuration: str) -> ExecutionOutcome: ...
+    def validate_persisted_smoke_result(self, checkpoint: dict[str, Any]) -> bool: ...
 
 
 class ExperimentStore:
@@ -433,6 +434,86 @@ class ExperimentStore:
             results.append(value)
         return tuple(results)
 
+    def persist_txt01_smoke_gate(self, records: tuple[dict[str, Any], ...], *,
+                                 validate_persisted_result) -> dict[str, Any]:
+        """Persist a gate only after all four exact smoke checkpoints pass durable validation."""
+        if tuple((item.get("case_id"), item.get("configuration")) for item in records) != tuple(
+                ("TXT-01", configuration) for configuration in ("A", "B", "C", "D")):
+            raise ExperimentIdentityError("TXT-01 smoke gate requires A, B, C, D in order")
+        if any(item.get("state") != "completed" or not item.get("result_identity") or
+               not isinstance(item.get("response"), dict) or not item.get("handle") or
+               not self._smoke_accounting_complete(item) or
+               not validate_persisted_result(item) for item in records):
+            raise ExperimentIdentityError("TXT-01 smoke results are incomplete or not durably valid")
+        c_record, d_record = records[2], records[3]
+        if (d_record.get("parent_result_identity") != c_record.get("result_identity") or
+                d_record["handle"].get("parent_result_identity") != c_record.get("result_identity")):
+            raise ExperimentIdentityError("TXT-01 D result is not bound to the persisted C result")
+        manifest = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+        gate = {"schema_version": "phase6c5-txt01-smoke-gate-v1", "experiment_id": self.experiment_id,
+            "benchmark_version": manifest["benchmark_version"],
+            "benchmark_fingerprints": manifest["benchmark_fingerprints"],
+            "configuration_fingerprint": manifest["configuration_fingerprint"],
+            "model_identities": {"generation": manifest["configuration"].get("generation_model_identity"),
+                "verification": manifest["configuration"].get("verification_model_identity")},
+            "records": [{"configuration": item["configuration"], "result_identity": item["result_identity"],
+                "operation_identities": item["handle"]["operation_identities"]} for item in records]}
+        self._atomic_json(self.root / "txt01-smoke-gate.json", gate)
+        return gate
+
+    def has_valid_txt01_smoke_gate(self, *, validate_persisted_result) -> bool:
+        path = self.root / "txt01-smoke-gate.json"
+        if not path.is_file():
+            return False
+        try:
+            gate = json.loads(path.read_text(encoding="utf-8"))
+            manifest = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+            if (gate.get("schema_version") != "phase6c5-txt01-smoke-gate-v1" or
+                    gate.get("experiment_id") != self.experiment_id or
+                    gate.get("benchmark_version") != manifest["benchmark_version"] or
+                    gate.get("benchmark_fingerprints") != manifest["benchmark_fingerprints"] or
+                    gate.get("configuration_fingerprint") != manifest["configuration_fingerprint"] or
+                    gate.get("model_identities") != {"generation": manifest["configuration"].get("generation_model_identity"),
+                        "verification": manifest["configuration"].get("verification_model_identity")} or
+                    tuple(item.get("configuration") for item in gate.get("records", ())) != ("A", "B", "C", "D")):
+                return False
+            checkpoints = tuple(self.load_checkpoint("TXT-01", configuration)
+                for configuration in ("A", "B", "C", "D"))
+            if any(item is None or item.get("state") != "completed" or not validate_persisted_result(item)
+                   for item in checkpoints):
+                return False
+            if (checkpoints[3].get("parent_result_identity") != checkpoints[2].get("result_identity") or
+                    checkpoints[3]["handle"].get("parent_result_identity") != checkpoints[2].get("result_identity") or
+                    any(not self._smoke_accounting_complete(item) for item in checkpoints)):
+                return False
+            expected = tuple((item["configuration"], item["result_identity"],
+                item["handle"]["operation_identities"]) for item in checkpoints)
+            actual = tuple((item.get("configuration"), item.get("result_identity"),
+                item.get("operation_identities")) for item in gate["records"])
+            return actual == expected
+        except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
+            return False
+
+    @staticmethod
+    def _smoke_accounting_complete(record: dict[str, Any]) -> bool:
+        accounting = record.get("accounting")
+        if not isinstance(accounting, dict) or not isinstance(accounting.get("attempts"), list):
+            return False
+        attempts = accounting["attempts"]
+        if len(attempts) != accounting.get("request_count"):
+            return False
+        if record.get("configuration") == "D" and not attempts:
+            return accounting.get("request_count") == 0 and accounting.get("reserved_tokens") == 0
+        if not attempts:
+            return False
+        expected = "completed" if record.get("configuration") == "A" else "succeeded"
+        if any(item.get("state") != expected or not item.get("attempt_identity") or
+               isinstance(item.get("reserved_tokens"), bool) or not isinstance(item.get("reserved_tokens"), int) or
+               item["reserved_tokens"] <= 0 for item in attempts):
+            return False
+        outcomes = record.get("stage_outcomes")
+        return isinstance(outcomes, dict) and bool(outcomes)
+
     def locked(self):
         return _ExperimentLock(self.root / ".runner-lock")
 
@@ -465,8 +546,23 @@ class ExperimentRunner:
     def __init__(self, benchmark: FrozenBenchmark, store: ExperimentStore,
                  boundary: WorkflowExecutionBoundary):
         self.benchmark, self.store, self.boundary = benchmark, store, boundary
+        binder = getattr(boundary, "bind_smoke_gate", None)
+        if binder is not None:
+            binder(store)
 
     async def run(self, cases: tuple[dict[str, Any], ...], configurations: tuple[str, ...]) -> tuple[dict[str, Any], ...]:
+        selected_case_ids = tuple(case.get("case_id") for case in cases)
+        smoke_order = ("A", "B", "C", "D")
+        smoke_prefix = (selected_case_ids == ("TXT-01",) and len(configurations) <= len(smoke_order) and
+            configurations == smoke_order[:len(configurations)])
+        if selected_case_ids == ("TXT-01",) and not smoke_prefix:
+            raise PermissionError("TXT-01 smoke execution must follow configurations A, B, C, D in order")
+        is_smoke = smoke_prefix and bool(configurations)
+        complete_smoke = is_smoke and configurations == smoke_order
+        if not is_smoke and any(case.get("case_id") != "TXT-01" for case in cases):
+            validator = getattr(self.boundary, "validate_persisted_smoke_result", None)
+            if validator is None or not self.store.has_valid_txt01_smoke_gate(validate_persisted_result=validator):
+                raise PermissionError("broader pilot execution is blocked until the persisted TXT-01 smoke gate passes")
         outcomes = []
         with self.store.locked():
             for case in cases:
@@ -479,6 +575,8 @@ class ExperimentRunner:
                     if existing and (existing["state"] in TERMINAL_STATES - {"partial"} or
                                      (existing["state"] == "partial" and configuration != "D")):
                         outcomes.append(existing)
+                        if is_smoke and existing.get("state") != "completed":
+                            return tuple(outcomes)
                         continue
                     if configuration == "D":
                         parent = self.store.load_checkpoint(case["case_id"], "C")
@@ -512,6 +610,8 @@ class ExperimentRunner:
                             limitations=tuple(f"{item.name}:{item.state}" for item in prerequisites if item.state != "ready"),
                             prerequisite_records=[item.__dict__ for item in prerequisites])
                         outcomes.append(blocked)
+                        if is_smoke:
+                            return tuple(outcomes)
                         continue
                     if existing and existing.get("handle"):
                         handle = DurableExecutionHandle.from_json(existing["handle"])
@@ -544,6 +644,13 @@ class ExperimentRunner:
                         end_to_end_seconds=outcome.end_to_end_seconds, stage="finished")
                     self.store.save_checkpoint(record)
                     outcomes.append(record)
+                    if is_smoke and record["state"] != "completed":
+                        return tuple(outcomes)
+            if complete_smoke and len(outcomes) == 4:
+                validator = getattr(self.boundary, "validate_persisted_smoke_result", None)
+                if validator is None:
+                    raise ExperimentIdentityError("runtime cannot validate persisted TXT-01 smoke results")
+                self.store.persist_txt01_smoke_gate(tuple(outcomes), validate_persisted_result=validator)
         return tuple(outcomes)
 
     def _checkpoint(self, case: dict[str, Any], configuration: str, state: str, **extra) -> dict[str, Any]:

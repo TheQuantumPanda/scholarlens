@@ -9,6 +9,11 @@ from scholarlens.phase6c5_runner import (ExperimentRunner, ExperimentStore, Task
     load_frozen_benchmark, ExperimentConfiguration)
 from scholarlens.phase6c5_runner import summarize_accounting
 
+
+@pytest.fixture(autouse=True)
+def _isolate_runtime_tests_from_runner_gate(monkeypatch):
+    monkeypatch.setattr(ExperimentStore, "has_valid_txt01_smoke_gate", lambda self, **_kwargs: True)
+
 from test_evaluation_no_evidence import _setup
 from test_verified_qa import _harness
 from test_research_orchestration import FakeEmbedder, _config
@@ -41,6 +46,8 @@ def test_runtime_a_uses_evaluation_scheduler_and_reopens_durable_response(tmp_pa
     projection = TaskProjection(task_kind="qa", task_text="Answer the synthetic task.",
         paper_scope=("Paper A",), task_scope="synthetic paper scope")
     handle = boundary.prepare("QA-01", projection, "A", None)
+    with pytest.raises(PermissionError, match="case-scoped authorization"):
+        asyncio.run(boundary.dispatch(handle, configuration="B"))
     first = asyncio.run(boundary.dispatch(handle, configuration="A"))
     second = asyncio.run(boundary.reconcile(first.handle, configuration="A"))
     assert first.state == second.state == "completed"

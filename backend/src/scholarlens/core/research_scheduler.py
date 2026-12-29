@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+from contextvars import ContextVar
+from contextlib import contextmanager
 import hashlib
 import json
 import math
@@ -282,10 +284,12 @@ class PilotBudgetEnforcer:
     """Coordinates pilot-wide cumulative budget ownership, continuity, checks, charges, and recovery."""
 
     def __init__(self, *, evaluation_store, binding: PilotBudgetBinding,
-                 pilot_workspaces: Collection[str]) -> None:
+                 pilot_workspaces: Collection[str],
+                 case_bindings: dict[str, tuple[str, tuple[str, ...]]] | None = None) -> None:
         self.evaluation_store = evaluation_store
         self.binding = PilotBudgetBinding.model_validate(binding.model_dump(mode="python"))
         self.pilot_workspaces = tuple(sorted(set(pilot_workspaces)))
+        self.case_bindings = dict(case_bindings or {})
         if not self.pilot_workspaces:
             raise ValueError("pilot budget requires at least one pilot workspace")
 
@@ -295,6 +299,16 @@ class PilotBudgetEnforcer:
 
     def applies_to_workspace(self, workspace_id: str) -> bool:
         return workspace_id in self.pilot_workspaces
+
+    def validate_case_binding(self, *, case_id: str, workspace_id: str, paper_ids: tuple[str, ...],
+                              benchmark_version: str, benchmark_fingerprint: str,
+                              configuration_fingerprint: str, experiment_id: str) -> bool:
+        expected = self.case_bindings.get(case_id)
+        return (expected is not None and expected == (workspace_id, paper_ids) and
+            benchmark_version == self.binding.benchmark_version and
+            benchmark_fingerprint == self.binding.benchmark_fingerprints_digest and
+            configuration_fingerprint == self.binding.configuration_fingerprint and
+            experiment_id == self.binding.experiment_id)
 
     def ensure_bound(self, persistence, *, now_utc: datetime) -> PilotBudgetSnapshot:
         app_info = persistence.inspect_paired_store_continuity(self.pilot_workspaces)
@@ -542,6 +556,8 @@ class ResearchInferenceScheduler:
         if pilot_budget is not None and pilot_budget.evaluation_store is not self._evaluation_store:
             raise ValueError("pilot budget must share the scheduler evaluation store")
         self._pilot_budget = pilot_budget
+        self._evaluation_eligibility_check = None
+        self._evaluation_scope = ContextVar(f"evaluation_scope_{id(self)}", default=None)
         self._pilot_budget_ready: bool = (self._pilot_budget is None)
         if self._pilot_budget is not None:
             self._pilot_budget.ensure_bound(self._persistence, now_utc=self._durable_time())
@@ -562,10 +578,48 @@ class ResearchInferenceScheduler:
             if registration.bind_scheduler is not None:
                 registration.bind_scheduler(self._scheduler_id, self._approval_seal)
 
+    def bind_evaluation_eligibility(self, check) -> None:
+        """Install the runner's persisted evaluation gate at scheduler admission."""
+        self._evaluation_eligibility_check = check
+
+    @contextmanager
+    def evaluation_scope(self, *, case_id: str, configuration: str, workspace_id: str,
+                         paper_ids: tuple[str, ...], parent_result_identity: str | None):
+        token = self._evaluation_scope.set((case_id, configuration, workspace_id, tuple(paper_ids),
+            parent_result_identity))
+        try:
+            yield
+        finally:
+            self._evaluation_scope.reset(token)
+
+    def _require_evaluation_eligibility(self, *, workspace_id: str, paper_ids: tuple[str, ...],
+                                        stage: str | None = None) -> None:
+        if self._pilot_budget is None:
+            return
+        scope = self._evaluation_scope.get()
+        check = self._evaluation_eligibility_check
+        if check is None:
+            raise PermissionError("evaluation smoke eligibility is unavailable")
+        if scope is None:
+            # Once the persisted gate passes, separately authorized workflow
+            # continuations may enter the shared scheduler without runner context.
+            if check(None, None, workspace_id, tuple(paper_ids), None, stage):
+                return
+            raise PermissionError("evaluation smoke eligibility is unavailable")
+        case_id, configuration, scoped_workspace, scoped_papers, parent = scope
+        if (workspace_id != scoped_workspace or not paper_ids or
+                len(set(paper_ids)) != len(paper_ids) or not set(paper_ids).issubset(scoped_papers)):
+            raise PermissionError("evaluation scheduler request differs from its case scope")
+        if not check(case_id, configuration, workspace_id, tuple(paper_ids), parent, stage):
+            raise PermissionError("evaluation request is not eligible under the persisted TXT-01 smoke gate")
+
     async def authorize_operation(self, authorization: OperationAuthorization, *,
                                   expected_receipt_id: str | None = None) -> str:
         """Obtain backend consent for an intent; caller-supplied approval records are not accepted."""
         authorization = OperationAuthorization.model_validate(authorization.model_dump(mode="python"))
+        if self._pilot_budget is not None:
+            self._require_evaluation_eligibility(workspace_id=authorization.workspace_id,
+                paper_ids=authorization.paper_ids, stage=authorization.stages[0].stage if authorization.stages else None)
         if not authorization.purpose.startswith("structured_analysis:"):
             return await self._authorize_operation_reserved(authorization,
                 expected_receipt_id=expected_receipt_id)
@@ -607,6 +661,10 @@ class ResearchInferenceScheduler:
                 any(not item.purpose.startswith("structured_analysis:") or len(item.paper_ids) != 1
                     for item in checked) or len({item.paper_ids[0] for item in checked}) != len(checked)):
             raise PermissionError("atomic authorization requires unique exact paper operations")
+        if self._pilot_budget is not None:
+            for item in checked:
+                self._require_evaluation_eligibility(workspace_id=item.workspace_id,
+                    paper_ids=item.paper_ids, stage=item.stages[0].stage if item.stages else None)
         keys = tuple(_authorization_key(item) for item in checked)
         async with self._lock:
             if len(set(keys)) != len(keys) or any(key in self._pending_authorization_keys for key in keys):
@@ -1003,6 +1061,9 @@ class ResearchInferenceScheduler:
             raise PermissionError("evaluation persistence is not configured")
         authorization = EvaluationNoEvidenceAuthorization.model_validate(authorization.model_dump(mode="python"))
         request = EvaluationNoEvidenceRequest.model_validate(request.model_dump(mode="python"))
+        if self._pilot_budget is not None:
+            self._require_evaluation_eligibility(workspace_id=authorization.workspace_id,
+                paper_ids=request.task.paper_scope, stage="generation")
         if self._durable_time().timestamp() >= authorization.expires_at:
             raise PermissionError("evaluation authorization expired before consent")
         if (authorization.request_identity, authorization.payload_identity,
@@ -1010,6 +1071,19 @@ class ResearchInferenceScheduler:
                 request.request_identity, request.payload_identity, request.task_contract_identity,
                 request.settings.model_id):
             raise PermissionError("evaluation authorization does not bind the exact task and request")
+        if authorization.evaluation_case_id is not None:
+            if (authorization.evaluation_configuration != "A" or
+                    authorization.benchmark_version is None or authorization.benchmark_fingerprint is None or
+                    authorization.configuration_fingerprint is None or authorization.experiment_id is None or
+                    authorization.budget_identity is None):
+                raise PermissionError("case-scoped no-evidence authorization binding is incomplete")
+            if (self._pilot_budget is None or not self._pilot_budget.validate_case_binding(
+                    case_id=authorization.evaluation_case_id, workspace_id=authorization.workspace_id,
+                    paper_ids=request.task.paper_scope, benchmark_version=authorization.benchmark_version,
+                    benchmark_fingerprint=authorization.benchmark_fingerprint,
+                    configuration_fingerprint=authorization.configuration_fingerprint,
+                    experiment_id=authorization.experiment_id)):
+                raise PermissionError("no-evidence authorization is outside the authoritative frozen case scope")
         registration = self._registrations.get(authorization.client_configuration_identity)
         if registration is None or (registration.provider_id, registration.model_id,
                 registration.configuration_identity, registration.accounting_policy.identity,
@@ -1060,6 +1134,10 @@ class ResearchInferenceScheduler:
         if initial is None:
             raise PermissionError("unknown evaluation operation")
         initial_auth = json.loads(initial["authorization_json"])["authorization"]
+        if self._pilot_budget is not None:
+            initial_request = EvaluationNoEvidenceRequest.model_validate_json(initial["request_json"])
+            self._require_evaluation_eligibility(workspace_id=initial_auth["workspace_id"],
+                paper_ids=initial_request.task.paper_scope, stage="generation")
         self._ensure_executor(initial_auth["workspace_id"])
         self._active_dispatches += 1
         try:
@@ -1082,8 +1160,16 @@ class ResearchInferenceScheduler:
             auth_doc = json.loads(stored["authorization_json"])
             authorization = EvaluationNoEvidenceAuthorization.model_validate(auth_doc["authorization"])
             exact = EvaluationNoEvidenceRequest.model_validate_json(stored["request_json"])
+            if self._pilot_budget is not None:
+                self._require_evaluation_eligibility(workspace_id=authorization.workspace_id,
+                    paper_ids=exact.task.paper_scope, stage="generation")
             if authorization.identity != stored["authorization_identity"]:
                 raise PermissionError("durable evaluation authorization identity is inconsistent")
+            if authorization.evaluation_case_id is not None and (
+                    authorization.evaluation_configuration != "A" or
+                    authorization.experiment_id != stored.get("experiment_id") or
+                    authorization.budget_identity != stored.get("budget_identity")):
+                raise PermissionError("durable case-scoped evaluation authorization binding changed")
             request = EvaluationNoEvidenceRequest.model_validate(request.model_dump(mode="python"))
             if request.request_identity != exact.request_identity or request.payload_identity != exact.payload_identity:
                 raise PermissionError("evaluation request changed after authorization")
@@ -1124,6 +1210,11 @@ class ResearchInferenceScheduler:
             reservation_id = secrets.token_hex(16)
             accounting_digest = accounting_identity(accounting)
             def consume(approval: DispatchApproval) -> bool:
+                try:
+                    self._require_evaluation_eligibility(workspace_id=authorization.workspace_id,
+                        paper_ids=exact.task.paper_scope, stage="generation")
+                except PermissionError:
+                    return False
                 if approval._seal is not self._approval_seal:
                     return False
                 if self._pilot_budget is not None and not self._pilot_budget_ready:
@@ -1433,6 +1524,9 @@ class ResearchInferenceScheduler:
             return False
         try:
             self._check_active(operation, stage=stage)
+            if self._pilot_budget is not None:
+                self._require_evaluation_eligibility(workspace_id=operation.authorization.workspace_id,
+                    paper_ids=operation.authorization.paper_ids, stage=stage)
         except PermissionError:
             self._pending_approvals.pop(approval.reservation_identity, None)
             return False
@@ -1608,6 +1702,9 @@ class ResearchInferenceScheduler:
         if not self.dispatch_enabled:
             raise PermissionError("production research dispatch is disabled pending durable checkpoints")
         waiting_operation = self._operations.get(operation_id)
+        if self._pilot_budget is not None and waiting_operation is not None:
+            self._require_evaluation_eligibility(workspace_id=waiting_operation.authorization.workspace_id,
+                paper_ids=waiting_operation.authorization.paper_ids, stage=stage)
         if waiting_operation is not None:
             self._ensure_executor(waiting_operation.authorization.workspace_id)
         self._active_dispatches += 1
@@ -1626,6 +1723,9 @@ class ResearchInferenceScheduler:
             if operation is None:
                 raise PermissionError("unknown operation")
             self._check_active(operation, stage=stage)
+            if self._pilot_budget is not None:
+                self._require_evaluation_eligibility(workspace_id=operation.authorization.workspace_id,
+                    paper_ids=operation.authorization.paper_ids, stage=stage)
             if stage in operation.completed_responses:
                 if operation.reserved_tokens > operation.authorization.max_reserved_tokens:
                     raise QuotaError("operation_token_budget_exceeded")

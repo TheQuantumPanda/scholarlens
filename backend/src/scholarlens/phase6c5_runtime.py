@@ -7,6 +7,7 @@ The caller supplies synthetic stores/transports for offline integration tests.
 from __future__ import annotations
 
 import hashlib
+import base64
 import json
 import time
 from dataclasses import dataclass
@@ -58,6 +59,8 @@ class ScholarLensRuntimeBoundary:
                  limits: CapacityLimits | None = None, runtime_limits: RuntimeLimits = RuntimeLimits(),
                  supplementary_plan_factory: Callable[[str, TaskProjection], Any | None] | None = None,
                  multimodal_representation_policy: str = "canonical-multimodal-v1",
+                 benchmark_version: str | None = None, benchmark_fingerprint: str | None = None,
+                 configuration_fingerprint: str | None = None,
                  clock=time.monotonic):
         if multimodal_representation_policy not in {"canonical-multimodal-v1", "canonical-v1"}:
             raise ValueError("multimodal representation policy must be canonical-multimodal-v1 or canonical-v1")
@@ -78,7 +81,14 @@ class ScholarLensRuntimeBoundary:
         self.runtime_limits, self.clock = runtime_limits, clock
         self.supplementary_plan_factory = supplementary_plan_factory
         self.multimodal_representation_policy = multimodal_representation_policy
+        self.benchmark_version = benchmark_version
+        self.benchmark_fingerprint = benchmark_fingerprint
+        self.configuration_fingerprint = configuration_fingerprint
         self._prepared: dict[str, tuple[TaskProjection, str, Any]] = {}
+        self._smoke_eligibility_check = None
+
+    def bind_smoke_eligibility(self, check) -> None:
+        self._smoke_eligibility_check = check
 
     def _key(self, case_id: str, configuration: str) -> str:
         return f"{case_id}:{configuration}"
@@ -192,6 +202,7 @@ class ScholarLensRuntimeBoundary:
     def prepare(self, case_id: str, projection: TaskProjection, configuration: str,
                 parent_result_identity: str | None):
         metadata = (("case_id", case_id), ("task_kind", projection.task_kind),
+                    ("configuration", configuration), ("experiment_id", self.experiment_id),
                     ("task_text", projection.task_text), ("task_scope", projection.task_scope),
                     ("paper_scope", json.dumps(projection.paper_scope)),
                     ("execution_binding", _identity(self.experiment_id, case_id, configuration,
@@ -219,17 +230,46 @@ class ScholarLensRuntimeBoundary:
     async def _execute(self, handle, *, configuration, reconcile):
         meta = dict(handle.metadata)
         case_id = meta["case_id"]
+        if meta.get("configuration") != configuration or meta.get("experiment_id") != self.experiment_id:
+            raise PermissionError("case-scoped authorization does not match the prepared configuration and experiment")
+        expected_binding = _identity(self.experiment_id, case_id, configuration, meta["task_kind"],
+            tuple(json.loads(meta["paper_scope"])), handle.parent_result_identity)
+        if meta.get("execution_binding") != expected_binding:
+            raise PermissionError("case-scoped execution binding is inconsistent")
+        paper_scope = tuple(json.loads(meta["paper_scope"]))
+        check = self._smoke_eligibility_check
+        parent_result_identity = handle.parent_result_identity
+        if check is not None and not check(case_id, configuration, self.workspace_id, paper_scope,
+                                           parent_result_identity, None):
+            raise PermissionError("evaluation request is not eligible under the persisted TXT-01 smoke gate")
+        elif self.benchmark_version is not None and check is None:
+            raise PermissionError("persisted TXT-01 smoke eligibility is unavailable")
         projection = self._prepared.get(self._key(case_id, configuration), (None, None, None))[0]
         if projection is None:
             projection = TaskProjection(task_kind=meta["task_kind"], task_text=meta["task_text"],
                 paper_scope=tuple(json.loads(meta["paper_scope"])), task_scope=meta["task_scope"])
         started = time.monotonic()
-        if configuration == "A":
-            result = await self._run_a(handle, case_id, projection)
-        elif configuration in {"B", "C"}:
-            result = await self._run_grounded(handle, case_id, projection, configuration, reconcile)
+        scheduler = self.evaluation_scheduler if configuration == "A" else self.scheduler
+        scope = (scheduler.evaluation_scope(case_id=case_id, configuration=configuration,
+            workspace_id=self.workspace_id, paper_ids=paper_scope,
+            parent_result_identity=parent_result_identity) if hasattr(scheduler, "evaluation_scope") else None)
+        if scope is None:
+            if self.benchmark_version is not None:
+                raise PermissionError("scheduler evaluation eligibility boundary is unavailable")
+            if configuration == "A":
+                result = await self._run_a(handle, case_id, projection)
+            elif configuration in {"B", "C"}:
+                result = await self._run_grounded(handle, case_id, projection, configuration, reconcile)
+            else:
+                result = await self._run_verified(handle, case_id, projection, reconcile)
         else:
-            result = await self._run_verified(handle, case_id, projection, reconcile)
+            with scope:
+                if configuration == "A":
+                    result = await self._run_a(handle, case_id, projection)
+                elif configuration in {"B", "C"}:
+                    result = await self._run_grounded(handle, case_id, projection, configuration, reconcile)
+                else:
+                    result = await self._run_verified(handle, case_id, projection, reconcile)
         elapsed = max(0.0, time.monotonic() - started)
         state, result_id, operation_ids, payload, stages, limits = result
         updated = DurableExecutionHandle(operation_identities=tuple(operation_ids),
@@ -240,6 +280,105 @@ class ScholarLensRuntimeBoundary:
             accounting=self._accounting(configuration, operation_ids),
             stage_outcomes=stages, limitations=tuple(limits), active_latency_seconds=None,
             quota_wait_seconds=None, end_to_end_seconds=elapsed)
+
+    def validate_persisted_smoke_result(self, checkpoint: dict[str, Any]) -> bool:
+        """Reopen the durable operation and result behind a TXT-01 checkpoint."""
+        try:
+            if (checkpoint.get("experiment_id") != self.experiment_id or checkpoint.get("case_id") != "TXT-01" or
+                    checkpoint.get("state") != "completed"):
+                return False
+            configuration = checkpoint["configuration"]
+            if configuration not in {"A", "B", "C", "D"}:
+                return False
+            handle = DurableExecutionHandle.from_json(checkpoint["handle"])
+            if (not checkpoint.get("result_identity") or
+                    (configuration != "D" and not handle.operation_identities)):
+                return False
+            if configuration == "A":
+                if self.evaluation_store is None or len(handle.operation_identities) != 1:
+                    return False
+                operation_id = handle.operation_identities[0]
+                operation = self.evaluation_store.get_operation(operation_id)
+                attempts = self.evaluation_store.attempts_for_operation(operation_id)
+                if operation is None or operation["operation_state"] != "completed" or len(attempts) != 1 or attempts[0]["attempt_state"] != "completed":
+                    return False
+                authorization = json.loads(operation["authorization_json"])["authorization"]
+                inventory = self.evaluation_store.inspect_store_continuity()
+                charge = next((item for item in inventory["charges"]
+                    if item["attempt_identity"] == attempts[0]["attempt_identity"]), None)
+                if (authorization.get("experiment_id") != self.experiment_id or
+                        authorization.get("workspace_id") != self.workspace_id or
+                        authorization.get("evaluation_case_id") != "TXT-01" or
+                        authorization.get("evaluation_configuration") != "A" or
+                        authorization.get("benchmark_version") != self.benchmark_version or
+                        authorization.get("benchmark_fingerprint") != self.benchmark_fingerprint or
+                        authorization.get("configuration_fingerprint") != self.configuration_fingerprint or
+                        operation["experiment_id"] != self.experiment_id or
+                        operation["budget_identity"] != authorization.get("budget_identity") or
+                        charge is None or charge["budget_identity"] != authorization.get("budget_identity") or
+                        charge["workspace_id"] != self.workspace_id or charge["operation_id"] != operation_id or
+                        charge["charge_state"] != "completed" or
+                        operation_id != "phase6c5-" + _identity(self.experiment_id, "TXT-01", "A",
+                            authorization.get("request_identity"))[:40]):
+                    return False
+                task_kind = {"text_qa": "qa", "structured_analysis": "structured_analysis",
+                    "research_synthesis": "research_synthesis"}[checkpoint["category"]]
+                model = {"qa": EvaluationQAResponse, "structured_analysis": EvaluationAnalysisResponse,
+                    "research_synthesis": EvaluationSynthesisResponse}[task_kind]
+                saved = self.evaluation_store.load_response(operation_id)
+                if saved is None:
+                    return False
+                validated = model.model_validate_json(saved["content"]).model_dump(mode="json")
+                return validated == checkpoint["response"]
+
+            scope = tuple(json.loads(dict(handle.metadata)["paper_scope"]))
+            seen_attempts = 0
+            for operation_id in handle.operation_identities:
+                operation = self.scheduler._persistence.load_operation_contract(self.workspace_id, operation_id)
+                authorization = self.scheduler._persistence.load_authorization(self.workspace_id, operation.authorization_id)
+                state = self.scheduler._persistence.load_operation_state(self.workspace_id, operation_id)
+                attempts = self.scheduler._persistence.list_operation_attempts(self.workspace_id, operation_id)
+                if (authorization.workspace_id != self.workspace_id or authorization.paper_ids != scope or
+                        state.state not in {"authorized", "completed"} or
+                        any(outcome is None or outcome.outcome != "succeeded" for _attempt, outcome in attempts)):
+                    return False
+                if configuration in {"B", "C"} and checkpoint["category"] == "text_qa":
+                    prefix, token = authorization.purpose.rsplit(":", 1)
+                    if prefix != "grounded_qa:v1":
+                        return False
+                    descriptor = json.loads(base64.urlsafe_b64decode(token + "=" * (-len(token) % 4)))
+                    if descriptor.get("execution_binding") != dict(handle.metadata).get("execution_binding"):
+                        return False
+                seen_attempts += len(attempts)
+            if seen_attempts == 0 and configuration != "D":
+                return False
+
+            category = checkpoint["category"]
+            if configuration == "D":
+                if handle.parent_result_identity is None:
+                    return False
+                if category == "text_qa":
+                    snapshot = self.verified_qa.open_finalized(self.workspace_id, checkpoint["result_identity"])
+                elif category == "structured_analysis":
+                    ids = json.loads(checkpoint["result_identity"])
+                    if len(ids) != 1:
+                        return False
+                    snapshot = self.verified_analysis.open_finalized(self.workspace_id, ids[0])
+                else:
+                    snapshot = self.verified_synthesis.open_finalized(self.workspace_id, checkpoint["result_identity"])
+                return snapshot.status == "complete"
+            if category == "text_qa":
+                from scholarlens.core.grounded_qa import open_saved_answer
+                saved = open_saved_answer(self.qa_workflow.persistence, self.workspace_id, checkpoint["result_identity"])
+                return saved.result_id == checkpoint["result_identity"]
+            if category == "structured_analysis":
+                ids = json.loads(checkpoint["result_identity"])
+                return bool(ids) and all(self.analysis_workflow.open_saved_group(self.workspace_id, rid).result_id == rid for rid in ids)
+            from scholarlens.core.grounded_synthesis import open_saved_synthesis
+            saved = open_saved_synthesis(self.synthesis_workflow.persistence, self.workspace_id, checkpoint["result_identity"])
+            return saved.result_id == checkpoint["result_identity"]
+        except Exception:
+            return False
 
     def _accounting(self, configuration, operation_ids):
         attempts, events = [], []
@@ -301,7 +440,12 @@ class ScholarLensRuntimeBoundary:
             max_request_attempts=1, max_reserved_tokens=accounting.total_token_reservation,
             expires_at=time.time() + self.runtime_limits.authorization_seconds,
             experiment_id=self.experiment_id,
-            budget_identity=None if pilot_budget is None else pilot_budget.budget_identity)
+            budget_identity=None if pilot_budget is None else pilot_budget.budget_identity,
+            evaluation_case_id=case_id if self.benchmark_version is not None else None,
+            evaluation_configuration="A" if self.benchmark_version is not None else None,
+            benchmark_version=self.benchmark_version,
+            benchmark_fingerprint=self.benchmark_fingerprint,
+            configuration_fingerprint=self.configuration_fingerprint)
         if self.evaluation_store.get_operation(operation_id) is None:
             await self.evaluation_scheduler.authorize_no_evidence(authorization=authorization, request=request)
         try:

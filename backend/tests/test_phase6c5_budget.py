@@ -8,6 +8,13 @@ from datetime import datetime, timedelta, timezone
 import httpx
 import pytest
 
+from scholarlens.phase6c5_runner import ExperimentStore
+
+
+@pytest.fixture(autouse=True)
+def _isolate_budget_tests_from_txt01_gate(monkeypatch):
+    monkeypatch.setattr(ExperimentStore, "has_valid_txt01_smoke_gate", lambda self, **_kwargs: True)
+
 from scholarlens.core.accounting import (
     AccountingPolicy,
     ModelCapabilityProfile,
@@ -108,6 +115,24 @@ def test_cumulative_budget_spans_a_b_c_d_workspaces_and_supplementary_verificati
         utc_now=lambda: datetime.fromtimestamp(1_700_000_000 + clock_now[0], tz=timezone.utc),
     )
     pilot_cases = {c["case_id"]: c for c in select_pilot_cases(benchmark)}
+    binding = composed.budget_binding
+    case_auth = composed.budget_enforcer.validate_case_binding
+    assert case_auth(case_id="TXT-01", workspace_id=GROUP_WORKSPACES["A"], paper_ids=("P01",),
+        benchmark_version=binding.benchmark_version,
+        benchmark_fingerprint=binding.benchmark_fingerprints_digest,
+        configuration_fingerprint=binding.configuration_fingerprint, experiment_id=binding.experiment_id)
+    assert not case_auth(case_id="TXT-01", workspace_id=GROUP_WORKSPACES["B"], paper_ids=("P01",),
+        benchmark_version=binding.benchmark_version,
+        benchmark_fingerprint=binding.benchmark_fingerprints_digest,
+        configuration_fingerprint=binding.configuration_fingerprint, experiment_id=binding.experiment_id)
+    assert not case_auth(case_id="TXT-01", workspace_id=GROUP_WORKSPACES["A"], paper_ids=("P02",),
+        benchmark_version=binding.benchmark_version,
+        benchmark_fingerprint=binding.benchmark_fingerprints_digest,
+        configuration_fingerprint=binding.configuration_fingerprint, experiment_id=binding.experiment_id)
+    assert not case_auth(case_id="UNA-03", workspace_id=GROUP_WORKSPACES["A"], paper_ids=("P01",),
+        benchmark_version=binding.benchmark_version,
+        benchmark_fingerprint=binding.benchmark_fingerprints_digest,
+        configuration_fingerprint=binding.configuration_fingerprint, experiment_id=binding.experiment_id)
     store = ExperimentStore(
         tmp_path / "run",
         benchmark=benchmark,
@@ -279,7 +304,7 @@ def test_exact_budget_boundary_admission_and_exhaustion_rejected_before_transpor
         asyncio.run(runner.run((pilot["ANA-01"],), ("A",)))
     assert len(calls) == calls_before
     # Exhausted rejection on grounded configuration B also rejected before transport
-    b_exhausted = asyncio.run(runner.run((pilot["TXT-01"],), ("B",)))[0]
+    b_exhausted = asyncio.run(runner.run((pilot["TXT-01"],), ("A", "B")))[-1]
     assert b_exhausted["state"] == "failed"
     assert "PilotBudgetExhaustedError" in json.dumps(b_exhausted)
     assert len(calls) == calls_before
@@ -313,11 +338,11 @@ def test_exact_budget_boundary_admission_and_exhaustion_rejected_before_transpor
         experiment_id="req-limit",
     )
     runner2 = ExperimentRunner(benchmark, store2, composed2.boundary)
-    b_out = asyncio.run(runner2.run((pilot["TXT-01"],), ("B",)))[0]
+    b_out = asyncio.run(runner2.run((pilot["UNA-03"],), ("B",)))[0]
     assert b_out["state"] == "completed"
     assert composed2.budget_snapshot().remaining_requests == 0
     clock_now[0] += 61.0
-    c_exhausted = asyncio.run(runner2.run((pilot["TXT-01"],), ("C",)))[0]
+    c_exhausted = asyncio.run(runner2.run((pilot["UNA-03"],), ("C",)))[0]
     assert c_exhausted["state"] == "failed"
     assert "PilotBudgetExhaustedError" in json.dumps(c_exhausted)
     assert len(calls2) == 1
@@ -333,7 +358,7 @@ def test_exact_budget_boundary_admission_and_exhaustion_rejected_before_transpor
     try:
         composed2.scheduler._pilot_budget.check_available = lambda _ws, _tok: None  # bypass precheck to test consume lock
         clock_now[0] += 61.0
-        race_out = asyncio.run(runner2.run((pilot["UNA-03"],), ("B",)))[0]
+        race_out = asyncio.run(runner2.run((pilot["XQA-01"],), ("B",)))[0]
         assert race_out["state"] == "failed"
         assert "PilotBudgetExhaustedError" in json.dumps(race_out)
         assert len(calls2) == 1
@@ -522,7 +547,7 @@ def test_quota_windows_minute_daily_expiration_oversized_and_cumulative_non_rese
     # Wait is ~85,000s > max_quota_wait_seconds=120.0 -> fails immediately without waiting for 24h
     sleeps.clear()
     calls_before_daily_block = len(calls)
-    r91_b = asyncio.run(runner.run((pilot["TXT-01"],), ("B",)))[0]
+    r91_b = asyncio.run(runner.run((pilot["TXT-01"],), ("A", "B")))[-1]
     assert r91_b["state"] == "failed"
     assert "QuotaError" in json.dumps(r91_b)
     assert len(calls) == calls_before_daily_block
@@ -550,7 +575,7 @@ def test_quota_windows_minute_daily_expiration_oversized_and_cumulative_non_rese
     composed.scheduler.recover_operations(GROUP_WORKSPACES["A"])
     sleeps.clear()
     calls_before_tok_block = len(calls)
-    r_tok_blocked = asyncio.run(runner.run((pilot["TXT-01"],), ("C",)))[0]
+    r_tok_blocked = asyncio.run(runner.run((pilot["TBL-03"],), ("C",)))[0]
     assert r_tok_blocked["state"] == "failed"
     assert "QuotaError" in json.dumps(r_tok_blocked)
     assert len(calls) == calls_before_tok_block
@@ -671,7 +696,7 @@ def test_recovery_completed_unknown_interrupted_and_restart_without_double_charg
         experiment_id="recovery-test",
     )
     pilot = {c["case_id"]: c for c in select_pilot_cases(benchmark)}
-    out_fail = asyncio.run(ExperimentRunner(benchmark, store, comp1.boundary).run((pilot["TXT-01"],), ("B",)))[0]
+    out_fail = asyncio.run(ExperimentRunner(benchmark, store, comp1.boundary).run((pilot["UNA-03"],), ("B",)))[0]
     assert out_fail["state"] == "unknown"
     assert len(calls_fail) == 1
     snap1 = comp1.budget_snapshot()
@@ -773,10 +798,10 @@ def test_recovery_completed_unknown_interrupted_and_restart_without_double_charg
     assert snap3.committed_reserved_tokens == snap1.committed_reserved_tokens + acc.total_token_reservation
     assert snap3.remaining_requests == 8
 
-    # Complete a normal run on UNA-03 B, then restart and re-run same case -> cached, 0 new calls/charges
+    # Complete a normal run on TBL-03 B, then restart and re-run same case -> cached, 0 new calls/charges
     clock_now[0] += 61.0
     runner3 = ExperimentRunner(benchmark, store, comp3.boundary)
-    una_b = asyncio.run(runner3.run((pilot["UNA-03"],), ("B",)))[0]
+    una_b = asyncio.run(runner3.run((pilot["TBL-03"],), ("B",)))[0]
     assert una_b["state"] == "completed"
     calls_after_una = len(calls_ok)
     snap_after_una = comp3.budget_snapshot()
@@ -801,7 +826,7 @@ def test_recovery_completed_unknown_interrupted_and_restart_without_double_charg
         utc_now=lambda: datetime.fromtimestamp(1_700_000_000 + clock_now[0], tz=timezone.utc),
     )
     comp4.scheduler.recover_operations(GROUP_WORKSPACES["B"])
-    una_b_replay = asyncio.run(ExperimentRunner(benchmark, store, comp4.boundary).run((pilot["UNA-03"],), ("B",)))[0]
+    una_b_replay = asyncio.run(ExperimentRunner(benchmark, store, comp4.boundary).run((pilot["TBL-03"],), ("B",)))[0]
     assert una_b_replay["state"] == "completed"
     assert len(calls_resume) == 0
     assert calls_after_una == 1
@@ -1160,7 +1185,7 @@ def test_f02_authoritative_experiment_ownership_rejects_foreign_and_unowned_atte
         ExperimentStore(tmp_path / "run2", benchmark=benchmark, configuration=comp2.experiment_configuration, experiment_id="exp-owner-1"),
         comp2.boundary,
     )
-    assert asyncio.run(runner2.run((pilot["TXT-01"],), ("C",)))[0]["state"] == "completed"
+    assert asyncio.run(runner2.run((pilot["XQA-01"],), ("C",)))[0]["state"] == "completed"
     snap_valid = comp2.budget_snapshot()
     assert snap_valid.committed_requests == 1
     asyncio.run(comp2.aclose())
@@ -1375,7 +1400,7 @@ def test_f05_paired_store_continuity_missing_replaced_interrupted_and_stale_back
         ExperimentStore(tmp_path / "run_c", benchmark=benchmark, configuration=comp3.experiment_configuration, experiment_id="continuity-exp"),
         comp3.boundary,
     )
-    assert asyncio.run(runner3.run((pilot["TXT-01"],), ("B",)))[0]["state"] == "completed"
+    assert asyncio.run(runner3.run((pilot["UNA-03"],), ("B",)))[0]["state"] == "completed"
     asyncio.run(comp3.aclose())
 
     # Restore older App DB backup (from A#2 before TXT-01 B ran) paired with newer Sidecar (has TXT-01 B charge) -> FAILS CLOSED!
@@ -1473,7 +1498,7 @@ def test_f03_split_commit_interruption_and_rollback_failures(tmp_path, monkeypat
         experiment_id="f03-split",
     )
     runner = ExperimentRunner(benchmark, store, comp.boundary)
-    out_c = asyncio.run(runner.run((pilot["TXT-01"],), ("C",)))[0]
+    out_c = asyncio.run(runner.run((pilot["XQA-01"],), ("C",)))[0]
     assert out_c["state"] in {"failed", "unknown"}
     assert len(calls) == 0  # Transport NEVER invoked!
     # Shared dispatch readiness is immediately invalidated across ALL workspaces!
@@ -1599,7 +1624,7 @@ def test_f06_aggregate_quota_and_cooldown_wait_deadline(tmp_path):
     runner = ExperimentRunner(benchmark, store, comp.boundary)
 
     # 1. Dispatch TXT-01 B -> records event at t=100.0 (window active until t=190.0 -> 90s wait)
-    assert asyncio.run(runner.run((pilot["TXT-01"],), ("B",)))[0]["state"] == "completed"
+    assert asyncio.run(runner.run((pilot["TBL-03"],), ("B",)))[0]["state"] == "completed"
     # Set cooldown until t=175.0 (75s wait from t=100.0). Aggregate wait (75s cooldown -> t=175.0 + remaining 15s quota -> t=190.0) = 90s <= 120s -> succeeds!
     comp.scheduler._cooldown_until["groq"] = clock_now[0] + 75.0
     sleeps.clear()
@@ -1624,7 +1649,7 @@ def test_f06_aggregate_quota_and_cooldown_wait_deadline(tmp_path):
     sleeps.clear()
     snap_before_cap = comp.budget_snapshot()
     calls_before_cap = len(calls)
-    out_capped = asyncio.run(runner.run((pilot["TBL-03"],), ("B",)))[0]
+    out_capped = asyncio.run(runner.run((pilot["XQA-01"],), ("B",)))[0]
     assert out_capped["state"] == "failed"
     assert "QuotaError" in json.dumps(out_capped)
     # Cooldown slept 65s, then quota check noticed 85s > remaining 55s allowance and raised immediately without sleeping 85s!
@@ -1918,7 +1943,7 @@ def test_f01_application_completion_checkpoint_failure_invalidates_shared_readin
         experiment_id="f01-completion-fail",
     )
     runner = ExperimentRunner(benchmark, store, comp.boundary)
-    out = asyncio.run(runner.run((pilot["TXT-01"],), ("B",)))[0]
+    out = asyncio.run(runner.run((pilot["XQA-01"],), ("B",)))[0]
     assert fail_once[0] is False
     assert out["state"] == "unknown"
 
