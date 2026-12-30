@@ -723,6 +723,7 @@ def test_recovery_completed_unknown_interrupted_and_restart_without_double_charg
         clock=lambda: clock_now[0],
         utc_now=lambda: datetime.fromtimestamp(1_700_000_000 + clock_now[0], tz=timezone.utc),
     )
+    comp2.boundary.bind_smoke_gate(store)
     task = EvaluationTaskContract(
         kind="qa",
         task=pilot["UNA-03"]["model_facing_input"]["task"],
@@ -1172,6 +1173,12 @@ def test_f02_authoritative_experiment_ownership_rejects_foreign_and_unowned_atte
         http_client=httpx.AsyncClient(transport=httpx.MockTransport(_fake_qwen_handler(calls2))),
         dispatch_enabled=True,
     )
+    runner2 = ExperimentRunner(
+        benchmark,
+        ExperimentStore(tmp_path / "run2", benchmark=benchmark, configuration=comp2.experiment_configuration,
+            experiment_id="exp-owner-1"),
+        comp2.boundary,
+    )
     # Foreign Config A op rejected at scheduler & store gate
     foreign_auth = legacy_auth.model_copy(update={"operation_id": "foreign-op", "experiment_id": "exp-other"})
     with pytest.raises(PilotBudgetConflictError, match="authoritative pilot experiment"):
@@ -1180,11 +1187,6 @@ def test_f02_authoritative_experiment_ownership_rejects_foreign_and_unowned_atte
         comp2.evaluation_store.authorize(foreign_auth, req, payload.model_dump(mode="json"), receipt_id="foreign-rcpt")
 
     # Run a valid TXT-01 C attempt first, then inject a foreign ownership / unowned research_attempt in reused Group A
-    runner2 = ExperimentRunner(
-        benchmark,
-        ExperimentStore(tmp_path / "run2", benchmark=benchmark, configuration=comp2.experiment_configuration, experiment_id="exp-owner-1"),
-        comp2.boundary,
-    )
     assert asyncio.run(runner2.run((pilot["XQA-01"],), ("C",)))[0]["state"] == "completed"
     snap_valid = comp2.budget_snapshot()
     assert snap_valid.committed_requests == 1
@@ -1878,6 +1880,13 @@ def test_f01_application_completion_checkpoint_failure_invalidates_shared_readin
         sleep=fast_sleep,
         utc_now=lambda: datetime.fromtimestamp(1_700_000_000 + clock_now[0], tz=timezone.utc),
     )
+    store = ExperimentStore(
+        tmp_path / "run_f01_comp",
+        benchmark=benchmark,
+        configuration=comp.experiment_configuration,
+        experiment_id="f01-completion-fail",
+    )
+    runner = ExperimentRunner(benchmark, store, comp.boundary)
     ws_a = GROUP_WORKSPACES["A"]
     ws_b = GROUP_WORKSPACES["B"]
     pilot = {c["case_id"]: c for c in select_pilot_cases(benchmark)}
@@ -1936,13 +1945,6 @@ def test_f01_application_completion_checkpoint_failure_invalidates_shared_readin
 
     monkeypatch.setattr(comp.scheduler._persistence, "checkpoint_dispatch_completion", failing_checkpoint_completion)
 
-    store = ExperimentStore(
-        tmp_path / "run_f01_comp",
-        benchmark=benchmark,
-        configuration=comp.experiment_configuration,
-        experiment_id="f01-completion-fail",
-    )
-    runner = ExperimentRunner(benchmark, store, comp.boundary)
     out = asyncio.run(runner.run((pilot["XQA-01"],), ("B",)))[0]
     assert fail_once[0] is False
     assert out["state"] == "unknown"
