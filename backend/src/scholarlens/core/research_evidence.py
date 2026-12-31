@@ -65,6 +65,9 @@ class AssemblyRequirements(StrictRecord):
     require_figure_crop: bool = True
 
 
+TEXT_ONLY_ASSEMBLY_REQUIREMENTS = AssemblyRequirements(table_mode="cells", require_figure_crop=False)
+
+
 class EvidenceRepresentation(StrictRecord):
     modality: Literal["text", "table_cells", "image"]
     content_sha256: str
@@ -331,6 +334,26 @@ def validate_prepared_manifest(manifest: PreparedEvidenceManifest) -> PreparedEv
     return PreparedEvidenceManifest.model_validate(manifest.model_dump(mode="python"))
 
 
+def validate_text_only_manifest(manifest: PreparedEvidenceManifest) -> PreparedEvidenceManifest:
+    """Fail closed unless a prepared manifest contains only text and structured table cells."""
+    manifest = validate_prepared_manifest(manifest)
+    if any(isinstance(source.evidence, FigureEvidence) for source in manifest.sources):
+        raise ValueError("text-only manifest cannot contain figure evidence")
+    sources = {source.evidence.evidence_id: source.evidence for source in manifest.sources}
+    modalities: dict[str, set[str]] = {}
+    for representation in manifest.representations:
+        if representation.modality not in {"text", "table_cells"}:
+            raise ValueError("text-only manifest contains a visual representation")
+        source = sources[representation.evidence_id]
+        if isinstance(source, TableEvidence) and representation.modality != "table_cells":
+            raise ValueError("text-only table evidence must use structured textual cells")
+        modalities.setdefault(representation.evidence_id, set()).add(representation.modality)
+    if any(isinstance(source, TableEvidence) and modalities.get(evidence_id) != {"table_cells"}
+           for evidence_id, source in sources.items()):
+        raise ValueError("text-only manifest table is missing eligible textual cells")
+    return manifest
+
+
 def compute_manifest_identity(manifest: PreparedEvidenceManifest) -> str:
     """Independently recompute the versioned deterministic identity from manifest contents."""
     payload = manifest.model_dump(mode="python", exclude={"manifest_id"})
@@ -351,6 +374,8 @@ def prepare_manifest(
     assembly: EvidenceAssembly,
     requirements: AssemblyRequirements,
     limits: CapacityLimits,
+    *,
+    include_figure_crop: bool = True,
 ) -> PreparedEvidenceManifest:
     """Validate assembled groups and admit whole evidence/context groups within explicit limits."""
     scope = ResearchScope.model_validate(scope.model_dump(mode="python"))
@@ -360,7 +385,7 @@ def prepare_manifest(
     authoritative = resolve_candidates(repository, scope, tuple(source.candidate for source in resolved.sources))
     if authoritative != resolved:
         raise ValueError("resolved sources or caption relationships differ from persisted canonical evidence")
-    validate_assembly(authoritative, assembly, requirements)
+    validate_assembly(authoritative, assembly, requirements, include_figure_crop=include_figure_crop)
     source_map: dict[str, tuple[ResolvedSource, CanonicalEvidence]] = {}
     for source in authoritative.sources:
         source_map[source.evidence.evidence_id] = (source, source.evidence)
@@ -452,7 +477,8 @@ def prepare_manifest(
     return validate_prepared_manifest(manifest)
 
 
-def validate_assembly(resolved: ResolvedSources, assembly: EvidenceAssembly, requirements: AssemblyRequirements) -> None:
+def validate_assembly(resolved: ResolvedSources, assembly: EvidenceAssembly, requirements: AssemblyRequirements, *,
+                      include_figure_crop: bool = True) -> None:
     """Check that assembled canonical objects and required modality groups match the resolved sources."""
     resolved = ResolvedSources.model_validate(resolved.model_dump(mode="python"))
     assembly = EvidenceAssembly.model_validate(assembly.model_dump(mode="python"))
@@ -511,6 +537,8 @@ def validate_assembly(resolved: ResolvedSources, assembly: EvidenceAssembly, req
             _validate_entry_exclusions(item, entry, requirements)
             continue
         actual_modalities = set(modalities)
+        if isinstance(item, FigureEvidence) and not include_figure_crop:
+            raise ValueError("figure evidence is outside the manifest representation policy")
         if isinstance(item, FigureEvidence) and requirements.require_figure_crop and actual_modalities != {"image"}:
             raise ValueError("required figure crop is missing")
         if isinstance(item, TableEvidence):
@@ -566,6 +594,8 @@ def assemble_representations(
     repository: LocalRepository,
     resolved: ResolvedSources,
     requirements: AssemblyRequirements = AssemblyRequirements(),
+    *,
+    include_figure_crop: bool = True,
 ) -> EvidenceAssembly:
     """Assemble representations only for resolved candidates and their accepted captions."""
     resolved = ResolvedSources.model_validate(resolved.model_dump(mode="python"))
@@ -618,6 +648,8 @@ def assemble_representations(
                 if item.crop is None:
                     excluded.append("unusable_evidence:table_has_no_cells_or_crop")
         elif isinstance(item, FigureEvidence):
+            if not include_figure_crop:
+                raise ValueError("figure evidence is excluded by the selected assembly policy")
             if item.crop is not None:
                 path = repository.resolve_snapshot_asset(resolved.workspace_id, snapshot_id, item.crop)
                 data = path.read_bytes()

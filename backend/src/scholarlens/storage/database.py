@@ -11,7 +11,7 @@ from typing import Iterator
 from scholarlens.storage.vector_codec import VECTOR_FORMAT_FLOAT32_LE, encode_vector_f32le
 
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 
 class UnsupportedSchemaVersion(RuntimeError):
@@ -64,7 +64,7 @@ class SQLiteDatabase:
             tables = connection.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
             ).fetchall()
-            if version not in (0, 1, 2, 3, 4, 5, 6, 7, 8, SCHEMA_VERSION):
+            if version not in (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, SCHEMA_VERSION):
                 raise UnsupportedSchemaVersion(
                     f"database schema version {version} is not supported (expected {SCHEMA_VERSION})"
                 )
@@ -152,6 +152,10 @@ class SQLiteDatabase:
             if version == 8:
                 self._migrate_v8_to_v9(connection)
                 version = 9
+                tables = connection.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall()
+            if version == 9:
+                self._migrate_v9_to_v10(connection)
+                version = 10
                 tables = connection.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall()
             if version == SCHEMA_VERSION:
                 self._validate_schema_structure(connection, expected_vector_cols={"vector_format", "vector_blob"})
@@ -356,6 +360,12 @@ class SQLiteDatabase:
             required.update({"research_workflows", "research_workflow_reservations", "research_workflow_attempts",
                 "research_workflow_results", "research_workflow_relationship_candidates", "research_workflow_finalizations"})
             required.add("research_workflow_candidate_outcomes")
+        if int(connection.execute("PRAGMA user_version").fetchone()[0]) >= 10:
+            required.update({
+                "evaluation_paired_stores",
+                "evaluation_sidecar_checkpoints",
+                "evaluation_attempt_ownership",
+            })
         present = {row[0] for row in connection.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall()}
         if not required.issubset(present):
@@ -960,6 +970,66 @@ class SQLiteDatabase:
             connection.execute("PRAGMA user_version=9")
             if connection.execute("PRAGMA foreign_key_check").fetchall():
                 raise RuntimeError("foreign key integrity check failed after v9 migration")
+            cls._validate_research_schema_structure(connection)
+            connection.commit()
+        except BaseException:
+            if connection.in_transaction:
+                connection.rollback()
+            raise
+
+    @classmethod
+    def _migrate_v9_to_v10(cls, connection: sqlite3.Connection) -> None:
+        """Add paired-store evaluation continuity and authoritative attempt ownership tables."""
+        cls._validate_research_schema_structure(connection)
+        v10_tables = {
+            "evaluation_paired_stores",
+            "evaluation_sidecar_checkpoints",
+            "evaluation_attempt_ownership",
+        }
+        existing = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if existing.intersection(v10_tables):
+            raise UnsupportedSchemaVersion("schema-v9 migration found evaluation continuity tables before its additive step")
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            connection.execute(
+                """CREATE TABLE evaluation_paired_stores (
+                    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                    experiment_id TEXT NOT NULL CHECK(length(trim(experiment_id))>0),
+                    budget_identity TEXT NOT NULL CHECK(length(budget_identity)=64 AND budget_identity NOT GLOB '*[^0-9a-f]*'),
+                    sidecar_store_identity TEXT NOT NULL CHECK(length(sidecar_store_identity)=64 AND sidecar_store_identity NOT GLOB '*[^0-9a-f]*'),
+                    pilot_workspaces_json TEXT NOT NULL CHECK(json_valid(pilot_workspaces_json)),
+                    pairing_state TEXT NOT NULL CHECK(pairing_state IN ('initializing','active')),
+                    created_at_utc TEXT NOT NULL,
+                    updated_at_utc TEXT NOT NULL
+                )"""
+            )
+            connection.execute(
+                """CREATE TABLE evaluation_sidecar_checkpoints (
+                    attempt_identity TEXT PRIMARY KEY,
+                    experiment_id TEXT NOT NULL CHECK(length(trim(experiment_id))>0),
+                    budget_identity TEXT NOT NULL CHECK(length(budget_identity)=64 AND budget_identity NOT GLOB '*[^0-9a-f]*'),
+                    operation_id TEXT NOT NULL,
+                    reserved_tokens INTEGER NOT NULL CHECK(reserved_tokens>0),
+                    a_sequence INTEGER NOT NULL CHECK(a_sequence>0),
+                    created_at_utc TEXT NOT NULL,
+                    UNIQUE(experiment_id,budget_identity,a_sequence)
+                )"""
+            )
+            connection.execute(
+                """CREATE TABLE evaluation_attempt_ownership (
+                    workspace_id TEXT NOT NULL,
+                    attempt_id TEXT NOT NULL,
+                    operation_id TEXT NOT NULL,
+                    experiment_id TEXT NOT NULL CHECK(length(trim(experiment_id))>0),
+                    budget_identity TEXT NOT NULL CHECK(length(budget_identity)=64 AND budget_identity NOT GLOB '*[^0-9a-f]*'),
+                    created_at_utc TEXT NOT NULL,
+                    PRIMARY KEY(workspace_id,attempt_id),
+                    FOREIGN KEY(workspace_id,attempt_id) REFERENCES research_attempts(workspace_id,attempt_id) ON DELETE CASCADE
+                )"""
+            )
+            connection.execute("PRAGMA user_version=10")
+            if connection.execute("PRAGMA foreign_key_check").fetchall():
+                raise RuntimeError("foreign key integrity check failed after v10 migration")
             cls._validate_research_schema_structure(connection)
             connection.commit()
         except BaseException:

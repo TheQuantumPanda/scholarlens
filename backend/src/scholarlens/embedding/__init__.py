@@ -10,6 +10,8 @@ from scholarlens.embedding.errors import (
 from scholarlens.embedding.planning import (
     DEFAULT_MAX_TEXT_CHARS,
     POLICY_VERSION,
+    TEXT_ONLY_POLICY_VERSION,
+    SUPPORTED_REPRESENTATION_POLICIES,
     PlannedRepresentation,
     RepresentationPlan,
     plan_document_representations,
@@ -26,6 +28,8 @@ __all__ = [
     "IndexBuildOutcome",
     "LocalEmbeddingService",
     "POLICY_VERSION",
+    "TEXT_ONLY_POLICY_VERSION",
+    "SUPPORTED_REPRESENTATION_POLICIES",
     "PlannedRepresentation",
     "QwenEmbeddingAdapter",
     "QwenRuntimeConfig",

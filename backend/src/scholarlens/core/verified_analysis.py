@@ -62,6 +62,7 @@ from scholarlens.storage.research import (
     ResearchResultDependency,
     ResearchResultProvenance,
 )
+from scholarlens.storage.repository import NotFoundError
 
 logger = logging.getLogger(__name__)
 
@@ -204,6 +205,7 @@ class VerifiedAnalysisWorkflow:
         group_names: tuple[str, ...] | None = None,
         token_ceiling: int,
         request_ceiling: int,
+        execution_binding: str | None = None,
     ) -> VerifiedWorkflowContract:
         if not result_ids or len(set(result_ids)) != len(result_ids):
             raise ValueError("existing verified analysis requires unique persisted parent group identities")
@@ -254,10 +256,20 @@ class VerifiedAnalysisWorkflow:
                 "paper_ids": list(resolved_papers),
                 "group_names": list(resolved_groups),
                 "result_ids": list(ordered_result_ids),
+                **({"execution_binding": execution_binding} if execution_binding is not None else {}),
             },
             token_ceiling,
             request_ceiling,
         )
+        try:
+            existing = self.persistence.workflow_record(workspace_id, workflow.workflow_id)
+        except NotFoundError:
+            existing = None
+        if existing is not None:
+            durable = VerifiedWorkflowContract.model_validate_json(json.dumps(existing["workflow_json"]))
+            if durable != workflow:
+                raise ValueError("existing analysis workflow identity is bound to a different contract")
+            return durable
         create_verified_workflow(self.persistence, workflow)
         for saved in ordered_saved:
             reuse_id = _digest(

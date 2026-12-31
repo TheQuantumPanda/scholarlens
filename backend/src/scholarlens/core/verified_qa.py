@@ -64,6 +64,7 @@ from scholarlens.core.verified_workflow import (
     reuse_historical_result,
 )
 from scholarlens.storage.research import ResearchPersistence, ResearchResultContract
+from scholarlens.storage.repository import NotFoundError
 
 _CHECKPOINT_ORDER = {
     name: index
@@ -208,7 +209,6 @@ class VerifiedQAWorkflow:
             token_ceiling,
             request_ceiling,
         )
-        create_verified_workflow(self.persistence, workflow)
         plan = self.qa.prepare(
             search,
             retrieval_request,
@@ -222,6 +222,16 @@ class VerifiedQAWorkflow:
             authorization_expires_at=authorization_expires_at,
             response_version=QA_V2_CONTRACT_VERSION,
         )
+        try:
+            existing = self.persistence.workflow_record(workflow.workspace_id, workflow.workflow_id)
+        except NotFoundError:
+            existing = None
+        if existing is not None:
+            durable = VerifiedWorkflowContract.model_validate_json(json.dumps(existing["workflow_json"]))
+            if durable != workflow:
+                raise ValueError("existing Q&A workflow identity is bound to a different contract")
+            return VerifiedQAPreparation(workflow=durable, grounded_plan=plan)
+        create_verified_workflow(self.persistence, workflow)
         return VerifiedQAPreparation(workflow=workflow, grounded_plan=plan)
 
     def start_existing(
@@ -231,6 +241,7 @@ class VerifiedQAWorkflow:
         *,
         token_ceiling: int,
         request_ceiling: int,
+        execution_binding: str | None = None,
     ) -> VerifiedWorkflowContract:
         saved = open_saved_answer(self.persistence, workspace_id, result_id)
         if saved.answer is None:
@@ -244,6 +255,7 @@ class VerifiedQAWorkflow:
                 "result_id": result_id,
                 "question": saved.answer.question,
                 "task_kind": saved.answer.task_kind,
+                **({"execution_binding": execution_binding} if execution_binding is not None else {}),
             },
             version,
             token_ceiling,

@@ -1520,3 +1520,14 @@ def test_workflow_completion_reconciliation_is_idempotent(tmp_path):
     after = load_verified_workflow(persistence, workflow.workspace_id, workflow.workflow_id)
     assert after.budget == before.budget
     assert result[2] >= 0
+
+
+def test_f7_existing_snapshot_serialization_excludes_synthesis_payload(tmp_path):
+    from scholarlens.core.verified_workflow import build_verified_finalization, VerifiedFinalizationSnapshot, _snapshot_semantic_identity
+    persistence, workflow, *_ = _authoritative_analysis_fixture(tmp_path, selected_count=1)
+    snapshot = build_verified_finalization(persistence, workflow)
+    assert "synthesis" not in snapshot.model_dump(mode="json")
+    assert "synthesis" not in snapshot.model_dump(mode="python")
+    reopened = VerifiedFinalizationSnapshot.model_validate_json(snapshot.model_dump_json())
+    assert reopened == snapshot
+    assert _snapshot_semantic_identity(reopened) == snapshot.semantic_identity

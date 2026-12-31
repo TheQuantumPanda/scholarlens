@@ -333,6 +333,9 @@ class QwenEmbeddingAdapter:
         env["HF_HUB_OFFLINE"] = "1"
         env["TRANSFORMERS_OFFLINE"] = "1"
         env["HF_DATASETS_OFFLINE"] = "1"
+        # Transformers 5.27 may otherwise try to resolve optional Hub kernels.
+        # The approved local runtime uses the installed PyTorch implementations.
+        env["USE_HUB_KERNELS"] = "NO"
         env["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
         env["TQDM_DISABLE"] = "1"
         env["TOKENIZERS_PARALLELISM"] = "false"

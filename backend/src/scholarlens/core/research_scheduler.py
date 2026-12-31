@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import asyncio
+from contextvars import ContextVar
+from contextlib import contextmanager
 import hashlib
 import json
 import math
 import secrets
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Literal, Protocol
@@ -23,6 +25,10 @@ from scholarlens.core.inference import (CaptionContext, EvidenceImage, EvidenceT
 from scholarlens.core.research_evidence import (AliasMapping, ManifestCaptionLink, ManifestRepresentation,
     PreparedEvidenceManifest, ResearchScope,
     assemble_representations, prepare_manifest, resolve_candidates, validate_prepared_manifest)
+from scholarlens.core.evaluation_inference import (EvaluationNoEvidenceAuthorization,
+    EvaluationNoEvidenceRequest, EvaluationQAResponse, EvaluationAnalysisResponse,
+    EvaluationSynthesisResponse, PilotBudgetBinding, PilotBudgetConflictError,
+    PilotBudgetExhaustedError, PilotBudgetSnapshot, QuotaError)
 
 def _digest(value: object) -> str:
     body = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
@@ -213,10 +219,10 @@ class ResearchClientRegistration:
     inference_settings: InferenceSettings
     capability_profile: ModelCapabilityProfile
     accounting_policy: AccountingPolicy
-    prepare_payload: Callable[[PreparedInferenceRequest], PreparedOutboundPayload]
-    verify_request_accounting: Callable[[PreparedInferenceRequest, PreparedOutboundPayload,
+    prepare_payload: Callable[[PreparedInferenceRequest | EvaluationNoEvidenceRequest], PreparedOutboundPayload]
+    verify_request_accounting: Callable[[PreparedInferenceRequest | EvaluationNoEvidenceRequest, PreparedOutboundPayload,
         RequestAccounting], RequestAccounting]
-    dispatch: Callable[[PreparedInferenceRequest, PreparedOutboundPayload, RequestAccounting,
+    dispatch: Callable[[PreparedInferenceRequest | EvaluationNoEvidenceRequest, PreparedOutboundPayload, RequestAccounting,
         "DispatchApproval"], Awaitable[ResearchInferenceResponse]]
     bind_scheduler: Callable[[str, object], None] | None = None
 
@@ -274,15 +280,240 @@ class _Operation:
     durable_authorization_identity: str | None = None
 
 
+class PilotBudgetEnforcer:
+    """Coordinates pilot-wide cumulative budget ownership, continuity, checks, charges, and recovery."""
+
+    def __init__(self, *, evaluation_store, binding: PilotBudgetBinding,
+                 pilot_workspaces: Collection[str],
+                 case_bindings: dict[str, tuple[str, tuple[str, ...]]] | None = None) -> None:
+        self.evaluation_store = evaluation_store
+        self.binding = PilotBudgetBinding.model_validate(binding.model_dump(mode="python"))
+        self.pilot_workspaces = tuple(sorted(set(pilot_workspaces)))
+        self.case_bindings = dict(case_bindings or {})
+        if not self.pilot_workspaces:
+            raise ValueError("pilot budget requires at least one pilot workspace")
+
+    @property
+    def budget_identity(self) -> str:
+        return self.binding.budget_identity
+
+    def applies_to_workspace(self, workspace_id: str) -> bool:
+        return workspace_id in self.pilot_workspaces
+
+    def validate_case_binding(self, *, case_id: str, workspace_id: str, paper_ids: tuple[str, ...],
+                              benchmark_version: str, benchmark_fingerprint: str,
+                              configuration_fingerprint: str, experiment_id: str) -> bool:
+        expected = self.case_bindings.get(case_id)
+        return (expected is not None and expected == (workspace_id, paper_ids) and
+            benchmark_version == self.binding.benchmark_version and
+            benchmark_fingerprint == self.binding.benchmark_fingerprints_digest and
+            configuration_fingerprint == self.binding.configuration_fingerprint and
+            experiment_id == self.binding.experiment_id)
+
+    def ensure_bound(self, persistence, *, now_utc: datetime) -> PilotBudgetSnapshot:
+        app_info = persistence.inspect_paired_store_continuity(self.pilot_workspaces)
+        sidecar_info = self.evaluation_store.inspect_store_continuity()
+        pairing = app_info["pairing"]
+        ownership = sidecar_info["ownership"]
+        exp_id = self.binding.experiment_id
+        bud_id = self.binding.budget_identity
+
+        if pairing is None and ownership is None:
+            if (
+                sidecar_info["budgets"]
+                or sidecar_info["operations"]
+                or sidecar_info["attempts"]
+                or sidecar_info["charges"]
+                or app_info["sidecar_checkpoints"]
+                or app_info["eval_quota_attempt_identities"]
+                or app_info["workspace_attempt_count"] > 0
+            ):
+                raise PilotBudgetConflictError(
+                    "missing or ambiguous continuity metadata with existing attempts or budget records"
+                )
+            store_identity = secrets.token_hex(32)
+            persistence.begin_paired_store_init(
+                experiment_id=exp_id,
+                budget_identity=bud_id,
+                sidecar_store_identity=store_identity,
+                pilot_workspaces=self.pilot_workspaces,
+                now_utc=now_utc,
+            )
+            snapshot = self.evaluation_store.initialize_pilot_ownership_and_budget(
+                store_identity=store_identity,
+                binding=self.binding,
+            )
+            persistence.activate_paired_store(
+                experiment_id=exp_id,
+                budget_identity=bud_id,
+                sidecar_store_identity=store_identity,
+                now_utc=now_utc,
+            )
+            return snapshot
+
+        if pairing is None:
+            raise PilotBudgetConflictError(
+                "evaluation sidecar already exists while paired application continuity metadata is missing"
+            )
+        if pairing["pairing_state"] != "active":
+            raise PilotBudgetConflictError(
+                "paired-store initialization was interrupted before completion; refusing silent reset"
+            )
+        if (
+            pairing["experiment_id"] != exp_id
+            or pairing["budget_identity"] != bud_id
+            or tuple(pairing["pilot_workspaces"]) != self.pilot_workspaces
+        ):
+            raise PilotBudgetConflictError("application paired store metadata belongs to a different experiment or scope")
+
+        snapshot = self.evaluation_store.ensure_pilot_budget(
+            self.binding,
+            expected_store_identity=pairing["sidecar_store_identity"],
+        )
+
+        # Authoritative Configuration A ownership check on all sidecar operations and attempts.
+        for op in sidecar_info["operations"]:
+            if op["experiment_id"] != exp_id or op["budget_identity"] != bud_id:
+                raise PilotBudgetConflictError("evaluation sidecar contains unowned or foreign-experiment operation")
+        attempts_by_id = {item["attempt_identity"]: item for item in sidecar_info["attempts"]}
+        for item in sidecar_info["attempts"]:
+            if item["experiment_id"] != exp_id or item["budget_identity"] != bud_id:
+                raise PilotBudgetConflictError("evaluation sidecar contains unowned or foreign-experiment attempt")
+        charges_by_id = {item["attempt_identity"]: item for item in sidecar_info["charges"]}
+
+        # Sidecar rollback / deletion detection: every mirrored Config A attempt in App DB must exist in Sidecar.
+        max_ckpt_seq = 0
+        for ckpt in app_info["sidecar_checkpoints"]:
+            if ckpt["experiment_id"] != exp_id or ckpt["budget_identity"] != bud_id:
+                raise PilotBudgetConflictError("application sidecar checkpoint belongs to another experiment")
+            max_ckpt_seq = max(max_ckpt_seq, int(ckpt["a_sequence"]))
+            att = attempts_by_id.get(ckpt["attempt_identity"])
+            if (
+                att is None
+                or att["operation_id"] != ckpt["operation_id"]
+                or att["reserved_tokens"] != ckpt["reserved_tokens"]
+                or att["a_sequence"] != ckpt["a_sequence"]
+                or ckpt["attempt_identity"] not in charges_by_id
+            ):
+                raise PilotBudgetConflictError(
+                    "evaluation sidecar is missing mirrored Configuration A attempt (possible stale backup or replacement)"
+                )
+        if int(ownership["a_sequence"]) < max_ckpt_seq:
+            raise PilotBudgetConflictError("evaluation sidecar sequence is behind application checkpoint sequence")
+        for eval_att_id, res_tok in app_info["eval_quota_attempt_identities"]:
+            att = attempts_by_id.get(eval_att_id)
+            if att is None or att["reserved_tokens"] != res_tok:
+                raise PilotBudgetConflictError(
+                    "evaluation sidecar is missing Configuration A quota event record (possible stale backup or loss)"
+                )
+
+        # App DB B/C/D ownership & rollback check: every B/C/D charge in Sidecar must match owned research_attempts.
+        repo_attempts = persistence.list_workspace_attempts_for_reconciliation(
+            self.pilot_workspaces,
+            expected_experiment_id=exp_id,
+            expected_budget_identity=bud_id,
+        )
+        repo_by_id = {item["attempt_id"]: item for item in repo_attempts}
+        for charge_id, charge in charges_by_id.items():
+            if charge["budget_identity"] != bud_id:
+                raise PilotBudgetConflictError("sidecar contains budget charge for another budget identity")
+            if charge_id in attempts_by_id:
+                continue
+            repo_item = repo_by_id.get(charge_id)
+            if repo_item is None or (
+                repo_item["workspace_id"],
+                repo_item["operation_id"],
+                repo_item["stage_id"],
+                repo_item["estimated_reserved_tokens"],
+            ) != (
+                charge["workspace_id"],
+                charge["operation_id"],
+                charge["stage_id"],
+                int(charge["reserved_tokens"]),
+            ):
+                raise PilotBudgetConflictError(
+                    "application database is missing previously charged B/C/D attempt (possible stale backup or mismatch)"
+                )
+        return snapshot
+
+    def snapshot(self) -> PilotBudgetSnapshot:
+        return self.evaluation_store.pilot_budget_snapshot(self.binding.budget_identity)
+
+    def check_available(self, workspace_id: str, reserved_tokens: int) -> None:
+        if not self.applies_to_workspace(workspace_id):
+            raise PilotBudgetConflictError(f"workspace {workspace_id!r} is outside this pilot budget")
+        self.evaluation_store.check_pilot_budget_available(
+            budget_identity=self.binding.budget_identity,
+            reserved_tokens=reserved_tokens,
+        )
+
+    def reserve_charge(self, *, attempt_identity: str, workspace_id: str, operation_id: str,
+                       stage_id: str, reserved_tokens: int, now_utc: datetime) -> None:
+        if not self.applies_to_workspace(workspace_id):
+            raise PilotBudgetConflictError(f"workspace {workspace_id!r} is outside this pilot budget")
+        self.evaluation_store.reserve_pilot_budget_charge(
+            budget_identity=self.binding.budget_identity,
+            attempt_identity=attempt_identity,
+            workspace_id=workspace_id,
+            operation_id=operation_id,
+            stage_id=stage_id,
+            reserved_tokens=reserved_tokens,
+            now_utc=now_utc,
+        )
+
+    def record_outcome(self, *, attempt_identity: str, outcome: str, usage: object | None,
+                       usage_status: str, now_utc: datetime) -> None:
+        self.evaluation_store.record_pilot_budget_outcome(
+            budget_identity=self.binding.budget_identity,
+            attempt_identity=attempt_identity,
+            outcome=outcome,
+            usage=usage,
+            usage_status=usage_status,
+            now_utc=now_utc,
+        )
+
+    def reconcile(self, persistence, *, now_utc: datetime) -> PilotBudgetSnapshot:
+        self.ensure_bound(persistence, now_utc=now_utc)
+        sidecar_info = self.evaluation_store.inspect_store_continuity()
+        persistence.sync_sidecar_checkpoints(
+            experiment_id=self.binding.experiment_id,
+            budget_identity=self.binding.budget_identity,
+            attempts=sidecar_info["attempts"],
+            now_utc=now_utc,
+        )
+        attempts = persistence.list_workspace_attempts_for_reconciliation(
+            self.pilot_workspaces,
+            expected_experiment_id=self.binding.experiment_id,
+            expected_budget_identity=self.binding.budget_identity,
+        )
+        return self.evaluation_store.reconcile_pilot_budget_attempts(
+            budget_identity=self.binding.budget_identity,
+            repository_attempts=attempts,
+            now_utc=now_utc,
+        )
+
+
+def _normalize_rate_limit_windows(value: ProviderRateLimit | Sequence[ProviderRateLimit]) -> tuple[ProviderRateLimit, ...]:
+    items = (value,) if isinstance(value, ProviderRateLimit) else tuple(value)
+    if not items:
+        raise ValueError("each registered provider requires at least one rate limit window")
+    validated = tuple(ProviderRateLimit.model_validate(item.model_dump(mode="python")) for item in items)
+    return tuple(sorted(validated, key=lambda item: item.window_seconds))
+
+
 class ResearchInferenceScheduler:
     """Sequential scheduler backed by durable authorization and dispatch checkpoints."""
 
     def __init__(self, *, repository, consent_provider: ConsentProvider,
                  registrations: tuple[ResearchClientRegistration, ...],
                  dependent_stage_builders: tuple[TrustedStageRequestBuilder, ...] = (),
-                 rate_limits: dict[str, ProviderRateLimit], dispatch_enabled: bool = False,
+                 rate_limits: dict[str, ProviderRateLimit | Sequence[ProviderRateLimit]],
+                 dispatch_enabled: bool = False,
                  clock: Callable[[], float], sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
-                 utc_now: Callable[[], datetime] = lambda: datetime.now(timezone.utc)):
+                 utc_now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+                 evaluation_store=None,
+                 max_quota_wait_seconds: float | None = None,
+                 pilot_budget: PilotBudgetEnforcer | None = None):
         self._repository = repository
         self._consent_provider = consent_provider
         self._registrations = {item.configuration_identity: item for item in registrations}
@@ -295,10 +526,18 @@ class ResearchInferenceScheduler:
         self._stage_builders = {item.identity: item for item in dependent_stage_builders}
         if len(self._stage_builders) != len(dependent_stage_builders):
             raise ValueError("dependent stage builder identities must be unique")
-        self._rate_limits = {key: ProviderRateLimit.model_validate(value.model_dump(mode="python"))
-                             for key, value in rate_limits.items()}
+        self._rate_limit_windows = {key: _normalize_rate_limit_windows(value)
+                                    for key, value in rate_limits.items()}
+        self._rate_limits = {key: windows[0] for key, windows in self._rate_limit_windows.items()}
         if set(self._rate_limits) != {item.provider_id for item in registrations}:
             raise ValueError("every registered provider requires an explicit rate limit")
+        if max_quota_wait_seconds is not None and (
+            isinstance(max_quota_wait_seconds, bool)
+            or not math.isfinite(max_quota_wait_seconds)
+            or max_quota_wait_seconds < 0
+        ):
+            raise ValueError("max_quota_wait_seconds must be a finite non-negative number")
+        self._max_quota_wait_seconds = max_quota_wait_seconds
         self.dispatch_enabled = dispatch_enabled
         self._clock = clock
         self._last_clock_value: float | None = None
@@ -308,10 +547,25 @@ class ResearchInferenceScheduler:
         self._utc_origin = utc_now().astimezone(timezone.utc)
         from scholarlens.storage.research import ResearchPersistence
         self._persistence = ResearchPersistence(repository)
+        if evaluation_store is None:
+            from scholarlens.storage.evaluation_inference import EvaluationInferenceStore
+            database_path = repository.database.path
+            evaluation_store = EvaluationInferenceStore(database_path.with_name(
+                database_path.name + ".evaluation-inference.sqlite3"))
+        self._evaluation_store = evaluation_store
+        if pilot_budget is not None and pilot_budget.evaluation_store is not self._evaluation_store:
+            raise ValueError("pilot budget must share the scheduler evaluation store")
+        self._pilot_budget = pilot_budget
+        self._evaluation_eligibility_check = None
+        self._evaluation_scope = ContextVar(f"evaluation_scope_{id(self)}", default=None)
+        self._pilot_budget_ready: bool = (self._pilot_budget is None)
+        if self._pilot_budget is not None:
+            self._pilot_budget.ensure_bound(self._persistence, now_utc=self._durable_time())
         self._scheduler_id = secrets.token_hex(16)
         self._approval_seal = object()
         self._operations: dict[str, _Operation] = {}
         self._executor_claimed = False
+        self._recovered_workspaces: set[str] = set()
         self._active_dispatches = 0
         self._used_consent_receipts: set[str] = set()
         self._events: dict[str, list[tuple[float, int, str]]] = {key: [] for key in self._rate_limits}
@@ -324,10 +578,48 @@ class ResearchInferenceScheduler:
             if registration.bind_scheduler is not None:
                 registration.bind_scheduler(self._scheduler_id, self._approval_seal)
 
+    def bind_evaluation_eligibility(self, check) -> None:
+        """Install the runner's persisted evaluation gate at scheduler admission."""
+        self._evaluation_eligibility_check = check
+
+    @contextmanager
+    def evaluation_scope(self, *, case_id: str, configuration: str, workspace_id: str,
+                         paper_ids: tuple[str, ...], parent_result_identity: str | None):
+        token = self._evaluation_scope.set((case_id, configuration, workspace_id, tuple(paper_ids),
+            parent_result_identity))
+        try:
+            yield
+        finally:
+            self._evaluation_scope.reset(token)
+
+    def _require_evaluation_eligibility(self, *, workspace_id: str, paper_ids: tuple[str, ...],
+                                        stage: str | None = None) -> None:
+        if self._pilot_budget is None:
+            return
+        scope = self._evaluation_scope.get()
+        check = self._evaluation_eligibility_check
+        if check is None:
+            raise PermissionError("evaluation smoke eligibility is unavailable")
+        if scope is None:
+            # Once the persisted gate passes, separately authorized workflow
+            # continuations may enter the shared scheduler without runner context.
+            if check(None, None, workspace_id, tuple(paper_ids), None, stage):
+                return
+            raise PermissionError("evaluation smoke eligibility is unavailable")
+        case_id, configuration, scoped_workspace, scoped_papers, parent = scope
+        if (workspace_id != scoped_workspace or not paper_ids or
+                len(set(paper_ids)) != len(paper_ids) or not set(paper_ids).issubset(scoped_papers)):
+            raise PermissionError("evaluation scheduler request differs from its case scope")
+        if not check(case_id, configuration, workspace_id, tuple(paper_ids), parent, stage):
+            raise PermissionError("evaluation request is not eligible under the persisted TXT-01 smoke gate")
+
     async def authorize_operation(self, authorization: OperationAuthorization, *,
                                   expected_receipt_id: str | None = None) -> str:
         """Obtain backend consent for an intent; caller-supplied approval records are not accepted."""
         authorization = OperationAuthorization.model_validate(authorization.model_dump(mode="python"))
+        if self._pilot_budget is not None:
+            self._require_evaluation_eligibility(workspace_id=authorization.workspace_id,
+                paper_ids=authorization.paper_ids, stage=authorization.stages[0].stage if authorization.stages else None)
         if not authorization.purpose.startswith("structured_analysis:"):
             return await self._authorize_operation_reserved(authorization,
                 expected_receipt_id=expected_receipt_id)
@@ -369,6 +661,10 @@ class ResearchInferenceScheduler:
                 any(not item.purpose.startswith("structured_analysis:") or len(item.paper_ids) != 1
                     for item in checked) or len({item.paper_ids[0] for item in checked}) != len(checked)):
             raise PermissionError("atomic authorization requires unique exact paper operations")
+        if self._pilot_budget is not None:
+            for item in checked:
+                self._require_evaluation_eligibility(workspace_id=item.workspace_id,
+                    paper_ids=item.paper_ids, stage=item.stages[0].stage if item.stages else None)
         keys = tuple(_authorization_key(item) for item in checked)
         async with self._lock:
             if len(set(keys)) != len(keys) or any(key in self._pending_authorization_keys for key in keys):
@@ -622,21 +918,122 @@ class ResearchInferenceScheduler:
             latest_attempt_outcome=operation.latest_attempt_outcome,
             remote_outcome_unknown=operation.remote_outcome_unknown)
 
+    def provider_rate_limits(self, provider_id: str) -> tuple[ProviderRateLimit, ...]:
+        """Return all configured quota windows for a registered provider."""
+        return self._rate_limit_windows[provider_id]
+
+    @property
+    def pilot_budget(self) -> PilotBudgetEnforcer | None:
+        return self._pilot_budget
+
+    @staticmethod
+    def _wait_until_expired(now: float, at: float, window_seconds: float) -> float:
+        expires_at = at + window_seconds
+        wait = max(0.0, expires_at - now)
+        while (now + wait) - at < window_seconds:
+            bumped_target = math.nextafter(now + wait, math.inf)
+            next_wait = bumped_target - now
+            if next_wait <= wait:
+                next_wait = math.nextafter(wait, math.inf)
+            wait = next_wait
+        return wait
+
+    def _window_wait_seconds(self, provider_id: str, reserved_tokens: int, now: float) -> float | None:
+        windows = self._rate_limit_windows[provider_id]
+        max_window = max(window.window_seconds for window in windows)
+        events = self._events[provider_id]
+        events[:] = sorted(
+            ((at, tokens, identity) for at, tokens, identity in events if now - at < max_window),
+            key=lambda item: item[0],
+        )
+        required_wait: float | None = None
+        for window in windows:
+            if reserved_tokens > window.max_reserved_tokens or window.max_requests < 1:
+                raise QuotaError("request_exceeds_provider_token_window")
+            win_events = [item for item in events if now - item[0] < window.window_seconds]
+            wait_for_window = 0.0
+            if len(win_events) >= window.max_requests:
+                idx = len(win_events) - window.max_requests
+                wait_for_window = max(
+                    wait_for_window,
+                    self._wait_until_expired(now, win_events[idx][0], window.window_seconds),
+                )
+            total_tokens = sum(item[1] for item in win_events)
+            if total_tokens + reserved_tokens > window.max_reserved_tokens:
+                remaining = total_tokens
+                token_wait = 0.0
+                for at, tokens, _identity in win_events:
+                    remaining -= tokens
+                    token_wait = max(token_wait, self._wait_until_expired(now, at, window.window_seconds))
+                    if remaining + reserved_tokens <= window.max_reserved_tokens:
+                        break
+                wait_for_window = max(wait_for_window, token_wait)
+            if len(win_events) >= window.max_requests or total_tokens + reserved_tokens > window.max_reserved_tokens:
+                required_wait = wait_for_window if required_wait is None else max(required_wait, wait_for_window)
+        return required_wait
+
+    def _require_pilot_budget_ready(self, workspace_id: str) -> None:
+        if (
+            not self._executor_claimed
+            or workspace_id not in self._recovered_workspaces
+            or (self._pilot_budget is not None and not self._pilot_budget_ready)
+        ):
+            raise PermissionError("workspace executor recovery and budget reconciliation required before dispatch")
+
     def recover_operations(self, workspace_id: str) -> tuple[str, ...]:
         """Claim the single local executor and reconstruct persisted operations without dispatching."""
         if self._active_dispatches or self._pending_approvals:
             raise PermissionError("cannot recover while a dispatch, permit, or provider attempt is active")
         if self._executor_claimed:
+            if workspace_id not in self._recovered_workspaces or (
+                self._pilot_budget is not None and not self._pilot_budget_ready
+            ):
+                if self._pilot_budget is not None:
+                    self._pilot_budget_ready = False
+                try:
+                    restored_ids: list[str] = []
+                    restored_ops: dict[str, _Operation] = {}
+                    if workspace_id not in self._recovered_workspaces:
+                        restored_ids, restored_ops = self._prepare_workspace_recovery(workspace_id)
+                    if self._evaluation_store is not None:
+                        self._evaluation_store.recover_unknown()
+                    if self._pilot_budget is not None:
+                        self._pilot_budget.reconcile(self._persistence, now_utc=self._durable_time())
+                        self._pilot_budget_ready = True
+                    if restored_ops:
+                        self._operations.update(restored_ops)
+                    self._recovered_workspaces.add(workspace_id)
+                    if not restored_ids:
+                        return tuple(operation_id for operation_id, operation in self._operations.items()
+                                     if operation.authorization.workspace_id == workspace_id)
+                    return tuple(restored_ids)
+                except BaseException:
+                    self._pilot_budget_ready = (self._pilot_budget is None)
+                    if self._pilot_budget is not None:
+                        self._recovered_workspaces.clear()
+                    raise
             return tuple(operation_id for operation_id, operation in self._operations.items()
                          if operation.authorization.workspace_id == workspace_id)
+        if self._pilot_budget is not None:
+            self._pilot_budget_ready = False
         self._persistence.claim_executor(self._scheduler_id, now_utc=self._durable_time())
         self._executor_claimed = True
         try:
+            if self._evaluation_store is not None:
+                self._evaluation_store.recover_unknown()
             self._restore_provider_limits()
-            return self._restore_workspace(workspace_id)
+            restored_ids, restored_ops = self._prepare_workspace_recovery(workspace_id)
+            if self._pilot_budget is not None:
+                self._pilot_budget.reconcile(self._persistence, now_utc=self._durable_time())
+                self._pilot_budget_ready = True
+            self._operations.update(restored_ops)
+            self._recovered_workspaces.add(workspace_id)
+            return tuple(restored_ids)
         except BaseException:
+            self._pilot_budget_ready = (self._pilot_budget is None)
             self._persistence.release_executor(self._scheduler_id)
             self._executor_claimed = False
+            self._recovered_workspaces.clear()
             raise
 
     def release_executor(self) -> None:
@@ -645,31 +1042,329 @@ class ResearchInferenceScheduler:
             raise PermissionError("cannot release executor ownership while dispatch work is active")
         self._persistence.release_executor(self._scheduler_id)
         self._executor_claimed = False
+        self._recovered_workspaces.clear()
+        self._pilot_budget_ready = (self._pilot_budget is None)
 
     def _ensure_executor(self, workspace_id: str) -> None:
-        if not self._executor_claimed:
+        if (
+            not self._executor_claimed
+            or workspace_id not in self._recovered_workspaces
+            or (self._pilot_budget is not None and not self._pilot_budget_ready)
+        ):
             self.recover_operations(workspace_id)
+
+    async def authorize_no_evidence(self, *, authorization: EvaluationNoEvidenceAuthorization,
+                                    request: EvaluationNoEvidenceRequest,
+                                    expected_receipt_id: str | None = None) -> str:
+        """Persist one explicit, exact evaluation-only consent without a research manifest."""
+        if self._evaluation_store is None:
+            raise PermissionError("evaluation persistence is not configured")
+        authorization = EvaluationNoEvidenceAuthorization.model_validate(authorization.model_dump(mode="python"))
+        request = EvaluationNoEvidenceRequest.model_validate(request.model_dump(mode="python"))
+        if self._pilot_budget is not None:
+            self._require_evaluation_eligibility(workspace_id=authorization.workspace_id,
+                paper_ids=request.task.paper_scope, stage="generation")
+        if self._durable_time().timestamp() >= authorization.expires_at:
+            raise PermissionError("evaluation authorization expired before consent")
+        if (authorization.request_identity, authorization.payload_identity,
+            authorization.task_contract_identity, authorization.model_id) != (
+                request.request_identity, request.payload_identity, request.task_contract_identity,
+                request.settings.model_id):
+            raise PermissionError("evaluation authorization does not bind the exact task and request")
+        if authorization.evaluation_case_id is not None:
+            if (authorization.evaluation_configuration != "A" or
+                    authorization.benchmark_version is None or authorization.benchmark_fingerprint is None or
+                    authorization.configuration_fingerprint is None or authorization.experiment_id is None or
+                    authorization.budget_identity is None):
+                raise PermissionError("case-scoped no-evidence authorization binding is incomplete")
+            if (self._pilot_budget is None or not self._pilot_budget.validate_case_binding(
+                    case_id=authorization.evaluation_case_id, workspace_id=authorization.workspace_id,
+                    paper_ids=request.task.paper_scope, benchmark_version=authorization.benchmark_version,
+                    benchmark_fingerprint=authorization.benchmark_fingerprint,
+                    configuration_fingerprint=authorization.configuration_fingerprint,
+                    experiment_id=authorization.experiment_id)):
+                raise PermissionError("no-evidence authorization is outside the authoritative frozen case scope")
+        registration = self._registrations.get(authorization.client_configuration_identity)
+        if registration is None or (registration.provider_id, registration.model_id,
+                registration.configuration_identity, registration.accounting_policy.identity,
+                registration.capability_profile.identity) != (authorization.provider_id, authorization.model_id,
+                authorization.client_configuration_identity, authorization.accounting_policy_identity,
+                authorization.capability_profile_identity):
+            raise PermissionError("evaluation provider or accounting configuration is not registered")
+        if request.settings != registration.inference_settings:
+            raise PermissionError("evaluation generation settings differ from registered client")
+        payload = registration.prepare_payload(request)
+        if payload.payload_identity != request.payload_identity:
+            raise PermissionError("evaluation provider payload differs from request identity")
+        from scholarlens.core.accounting import account_payload
+        accounting = account_payload(request_identity=request.request_identity, payload=payload,
+            profile=registration.capability_profile, policy=registration.accounting_policy)
+        accounting = registration.verify_request_accounting(request, payload, accounting)
+        if accounting_identity(accounting) != authorization.accounting_identity:
+            raise PermissionError("evaluation accounting identity differs from authorization")
+        if accounting.capacity_exceeded or accounting.total_token_reservation > authorization.max_reserved_tokens:
+            raise CapacityError(accounting.capacity_exceeded or "evaluation request exceeds authorized token budget")
+        receipt = await self._consent_provider.obtain_consent(authorization)  # type: ignore[arg-type]
+        receipt = None if receipt is None else ConsentConfirmation.model_validate(receipt.model_dump(mode="python"))
+        if receipt is None or receipt.authorization_identity != authorization.identity:
+            raise PermissionError("explicit evaluation consent was not confirmed for this authorization")
+        if expected_receipt_id is not None and receipt.receipt_id != expected_receipt_id:
+            raise PermissionError("evaluation consent receipt identity mismatch")
+        if receipt.receipt_id in self._used_consent_receipts:
+            raise PermissionError("evaluation consent receipt was already consumed")
+        if self._pilot_budget is not None:
+            if (
+                authorization.experiment_id != self._pilot_budget.binding.experiment_id
+                or authorization.budget_identity != self._pilot_budget.budget_identity
+            ):
+                raise PilotBudgetConflictError("evaluation authorization does not bind the authoritative pilot experiment")
+            if not self._pilot_budget.applies_to_workspace(authorization.workspace_id):
+                raise PilotBudgetConflictError("evaluation authorization workspace is outside pilot scope")
+        self._evaluation_store.authorize(authorization, request, accounting.model_dump(mode="json"),
+            receipt_id=receipt.receipt_id)
+        self._used_consent_receipts.add(receipt.receipt_id)
+        return authorization.operation_id
+
+    async def dispatch_no_evidence(self, *, operation_id: str,
+                                   request: EvaluationNoEvidenceRequest) -> ResearchInferenceResponse:
+        """Dispatch one authorized control request through shared quota and transport permit boundaries."""
+        if not self.dispatch_enabled or self._evaluation_store is None:
+            raise PermissionError("evaluation dispatch is disabled or persistence is unavailable")
+        initial = self._evaluation_store.get_operation(operation_id)
+        if initial is None:
+            raise PermissionError("unknown evaluation operation")
+        initial_auth = json.loads(initial["authorization_json"])["authorization"]
+        if self._pilot_budget is not None:
+            initial_request = EvaluationNoEvidenceRequest.model_validate_json(initial["request_json"])
+            self._require_evaluation_eligibility(workspace_id=initial_auth["workspace_id"],
+                paper_ids=initial_request.task.paper_scope, stage="generation")
+        self._ensure_executor(initial_auth["workspace_id"])
+        self._active_dispatches += 1
+        try:
+            await self._lock.acquire()
+        except asyncio.CancelledError:
+            self._active_dispatches -= 1
+            raise
+        try:
+            self._require_pilot_budget_ready(initial_auth["workspace_id"])
+            stored = self._evaluation_store.get_operation(operation_id)
+            if stored is None:
+                raise PermissionError("evaluation operation is not eligible for dispatch")
+            if stored["operation_state"] == "completed":
+                saved = self._evaluation_store.load_response(operation_id)
+                if saved is None:
+                    raise PermissionError("completed evaluation response is unavailable")
+                return ResearchInferenceResponse.model_validate_json(json.dumps(saved))
+            if stored["operation_state"] != "authorized":
+                raise PermissionError("evaluation operation is not eligible for dispatch")
+            auth_doc = json.loads(stored["authorization_json"])
+            authorization = EvaluationNoEvidenceAuthorization.model_validate(auth_doc["authorization"])
+            exact = EvaluationNoEvidenceRequest.model_validate_json(stored["request_json"])
+            if self._pilot_budget is not None:
+                self._require_evaluation_eligibility(workspace_id=authorization.workspace_id,
+                    paper_ids=exact.task.paper_scope, stage="generation")
+            if authorization.identity != stored["authorization_identity"]:
+                raise PermissionError("durable evaluation authorization identity is inconsistent")
+            if authorization.evaluation_case_id is not None and (
+                    authorization.evaluation_configuration != "A" or
+                    authorization.experiment_id != stored.get("experiment_id") or
+                    authorization.budget_identity != stored.get("budget_identity")):
+                raise PermissionError("durable case-scoped evaluation authorization binding changed")
+            request = EvaluationNoEvidenceRequest.model_validate(request.model_dump(mode="python"))
+            if request.request_identity != exact.request_identity or request.payload_identity != exact.payload_identity:
+                raise PermissionError("evaluation request changed after authorization")
+            if self._durable_time().timestamp() >= authorization.expires_at:
+                raise PermissionError("evaluation authorization expired")
+            registration = self._registrations[authorization.client_configuration_identity]
+            payload = registration.prepare_payload(exact)
+            accounting = registration.verify_request_accounting(exact, payload,
+                RequestAccounting.model_validate_json(stored["accounting_json"]))
+            if (accounting_identity(accounting) != authorization.accounting_identity or
+                    exact.request_identity != authorization.request_identity or
+                    exact.payload_identity != authorization.payload_identity or
+                    exact.task_contract_identity != authorization.task_contract_identity):
+                raise PermissionError("durable evaluation request or accounting identity changed")
+            windows = self._rate_limit_windows[authorization.provider_id]
+            if accounting.capacity_exceeded or any(
+                accounting.total_token_reservation > window.max_reserved_tokens or window.max_requests < 1
+                for window in windows
+            ):
+                raise CapacityError(accounting.capacity_exceeded or "request_exceeds_provider_token_window")
+            if self._pilot_budget is not None:
+                self._pilot_budget.check_available(authorization.workspace_id, accounting.total_token_reservation)
+            now = self._now()
+            cooldown = self._cooldown_until[authorization.provider_id] - now
+            if cooldown > 0:
+                if self._max_quota_wait_seconds is not None and cooldown > self._max_quota_wait_seconds:
+                    raise QuotaError("provider_cooldown_wait_exceeds_limit")
+                await self._sleep(cooldown)
+                now = self._now()
+            if self._durable_time().timestamp() >= authorization.expires_at:
+                raise PermissionError("evaluation authorization expired while waiting for provider quota")
+            try:
+                wait_needed = self._window_wait_seconds(authorization.provider_id, accounting.total_token_reservation, now)
+            except QuotaError:
+                raise QuotaError("provider_quota_unavailable_for_evaluation")
+            if wait_needed is not None:
+                raise QuotaError("provider_quota_unavailable_for_evaluation")
+            reservation_id = secrets.token_hex(16)
+            accounting_digest = accounting_identity(accounting)
+            def consume(approval: DispatchApproval) -> bool:
+                try:
+                    self._require_evaluation_eligibility(workspace_id=authorization.workspace_id,
+                        paper_ids=exact.task.paper_scope, stage="generation")
+                except PermissionError:
+                    return False
+                if approval._seal is not self._approval_seal:
+                    return False
+                if self._pilot_budget is not None and not self._pilot_budget_ready:
+                    return False
+                if self._durable_time().timestamp() >= authorization.expires_at:
+                    return False
+                if self._window_wait_seconds(authorization.provider_id, accounting.total_token_reservation, self._now()) is not None:
+                    return False
+                dispatched_at = self._durable_time()
+                a_sequence = self._evaluation_store.begin_attempt(
+                    operation_id=operation_id,
+                    attempt_identity=reservation_id,
+                    provider_id=authorization.provider_id,
+                    accounting_identity=accounting_digest,
+                    reserved_tokens=accounting.total_token_reservation,
+                    now_utc=dispatched_at,
+                    budget_identity=None if self._pilot_budget is None else self._pilot_budget.budget_identity,
+                    workspace_id=authorization.workspace_id,
+                )
+                try:
+                    self._persistence.record_external_provider_event(
+                        provider_id=authorization.provider_id,
+                        attempt_identity=f"evaluation:{reservation_id}",
+                        dispatched_at_utc=dispatched_at,
+                        reserved_tokens=accounting.total_token_reservation,
+                    )
+                    if self._pilot_budget is not None:
+                        if a_sequence is None:
+                            raise PilotBudgetConflictError("missing Configuration A sequence counter")
+                        self._persistence.record_sidecar_checkpoint(
+                            attempt_identity=reservation_id,
+                            experiment_id=self._pilot_budget.binding.experiment_id,
+                            budget_identity=self._pilot_budget.budget_identity,
+                            operation_id=operation_id,
+                            reserved_tokens=accounting.total_token_reservation,
+                            a_sequence=a_sequence,
+                            now_utc=dispatched_at,
+                        )
+                except Exception:
+                    if self._pilot_budget is not None:
+                        self._pilot_budget_ready = False
+                        self._recovered_workspaces.clear()
+                    return False
+                events = self._events[authorization.provider_id]
+                events.append((self._now(), accounting.total_token_reservation, f"evaluation:{reservation_id}"))
+                return True
+            approval = DispatchApproval(self._scheduler_id, registration.configuration_identity, operation_id,
+                exact.request_identity, payload.payload_identity, accounting_digest, reservation_id,
+                consume, _seal=self._approval_seal)
+            try:
+                response = await registration.dispatch(exact, payload, accounting, approval)
+                if not approval._used or response.request_identity != exact.request_identity:
+                    raise PermissionError("evaluation transport response did not match its single-use permit")
+                response_type = {"qa": EvaluationQAResponse,
+                    "structured_analysis": EvaluationAnalysisResponse,
+                    "research_synthesis": EvaluationSynthesisResponse}[exact.task.kind]
+                try:
+                    checked_response = response_type.model_validate_json(response.content)
+                    if exact.task.kind == "research_synthesis":
+                        for aspect in checked_response.model_dump(mode="python").values():
+                            paper_ids = tuple(item["paper_id"] for item in aspect["per_paper_positions"])
+                            if paper_ids != exact.task.paper_scope:
+                                raise ValueError("synthesis positions must match exact authorized paper scope")
+                except (ValueError, TypeError):
+                    self._evaluation_store.complete_attempt(reservation_id, state="invalid_response",
+                        usage=None if response.usage is None else response.usage.model_dump(mode="json"),
+                        usage_status="provider_reported" if response.usage is not None else "unavailable",
+                        response=None, failure_category="evaluation_response_contract_invalid")
+                    raise PermissionError("provider response does not satisfy the evaluation response contract")
+                self._evaluation_store.complete_attempt(reservation_id, state="completed",
+                    usage=None if response.usage is None else response.usage.model_dump(mode="json"),
+                    usage_status="provider_reported" if response.usage is not None else "unavailable",
+                    response=response.model_dump(mode="json"), failure_category=None)
+                return response
+            except BaseException as exc:
+                if approval._used:
+                    usage = getattr(exc, "usage", None)
+                    state = "unknown" if getattr(exc, "outcome", "outcome_unknown") == "outcome_unknown" else "provider_failed"
+                    cooldown = getattr(exc, "cooldown_seconds", None)
+                    cooldown_until = None
+                    if (getattr(exc, "outcome", None) == "rate_limited" and isinstance(cooldown, (int, float))
+                            and not isinstance(cooldown, bool) and math.isfinite(cooldown) and cooldown >= 0):
+                        cooldown_until = self._durable_time() + timedelta(seconds=cooldown)
+                        self._cooldown_until[authorization.provider_id] = max(self._cooldown_until[authorization.provider_id],
+                            self._now() + cooldown)
+                    try:
+                        self._evaluation_store.complete_attempt(reservation_id, state=state,
+                            usage=(usage.model_dump(mode="json") if hasattr(usage, "model_dump") else usage),
+                            usage_status="provider_reported" if usage is not None else "unavailable",
+                            response=None, failure_category=getattr(exc, "category", type(exc).__name__),
+                            cooldown_until_utc=cooldown_until)
+                        if cooldown_until is not None:
+                            self._persistence.save_provider_cooldown(authorization.provider_id,
+                                cooldown_until, now_utc=self._durable_time())
+                    except Exception:
+                        # In-flight remains authoritative and recovery will conservatively mark it unknown.
+                        pass
+                raise
+        finally:
+            self._lock.release()
+            self._active_dispatches -= 1
+
+    def cancel_no_evidence(self, operation_id: str) -> str:
+        """Durably cancel unstarted evaluation work or request cancellation of an in-flight attempt."""
+        if self._evaluation_store is None:
+            raise PermissionError("evaluation persistence is unavailable")
+        return self._evaluation_store.cancel_operation(operation_id)
 
     def _restore_provider_limits(self) -> None:
         now_utc = self._durable_time()
         now_mono = self._now()
-        for provider_id, quota in self._rate_limits.items():
+        for provider_id, windows in self._rate_limit_windows.items():
+            max_window_seconds = max(window.window_seconds for window in windows)
             restored = []
-            for dispatched_at, tokens, identity in self._persistence.list_provider_events(provider_id):
+            persisted = list(self._persistence.list_provider_events(provider_id))
+            if self._evaluation_store is not None:
+                persisted.extend(self._evaluation_store.list_provider_events(provider_id))
+            unique: dict[str, tuple[datetime, int, str]] = {}
+            for event in persisted:
+                previous = unique.get(event[2])
+                if previous is not None and previous != event:
+                    raise PermissionError("conflicting durable provider quota event identity")
+                unique[event[2]] = event
+            for dispatched_at, tokens, identity in unique.values():
                 age = (now_utc - dispatched_at).total_seconds()
-                if age < quota.window_seconds:
+                if age < max_window_seconds:
                     restored.append((now_mono - age, tokens, identity))
+            restored.sort(key=lambda item: item[0])
             self._events[provider_id] = restored
         for provider_id, until in self._persistence.load_provider_cooldowns().items():
             if provider_id in self._cooldown_until:
                 remaining = max(0.0, (until - now_utc).total_seconds())
                 self._cooldown_until[provider_id] = max(self._cooldown_until[provider_id], now_mono + remaining)
+        if self._evaluation_store is not None:
+            for provider_id, until in self._evaluation_store.provider_cooldowns().items():
+                if provider_id in self._cooldown_until:
+                    remaining = max(0.0, (until - now_utc).total_seconds())
+                    self._cooldown_until[provider_id] = max(self._cooldown_until[provider_id], now_mono + remaining)
 
     def _restore_workspace(self, workspace_id: str) -> tuple[str, ...]:
+        restored_ids, restored_ops = self._prepare_workspace_recovery(workspace_id)
+        self._operations.update(restored_ops)
+        return tuple(restored_ids)
+
+    def _prepare_workspace_recovery(self, workspace_id: str) -> tuple[list[str], dict[str, _Operation]]:
         from scholarlens.storage.research import ResearchOperationState
         now_utc = self._durable_time()
         now_mono = self._now()
-        restored_ids = []
+        restored_ops: dict[str, _Operation] = {}
+        restored_ids: list[str] = []
         for operation_id in self._persistence.list_operation_ids(workspace_id):
             durable_operation = self._persistence.load_operation_contract(workspace_id, operation_id)
             durable_auth = self._persistence.load_authorization(workspace_id, durable_operation.authorization_id)
@@ -730,9 +1425,9 @@ class ResearchInferenceScheduler:
             except Exception:
                 source_status = "invalidated"
             self._persistence.set_operation_source_status(workspace_id, operation_id, source_status, now_utc=now_utc)
-            self._operations[operation_id] = operation
+            restored_ops[operation_id] = operation
             restored_ids.append(operation_id)
-        return tuple(restored_ids)
+        return restored_ids, restored_ops
 
     def attempts_for_operation(self, operation_id: str) -> tuple[ResearchAttempt, ...]:
         operation = self._operations.get(operation_id)
@@ -829,6 +1524,9 @@ class ResearchInferenceScheduler:
             return False
         try:
             self._check_active(operation, stage=stage)
+            if self._pilot_budget is not None:
+                self._require_evaluation_eligibility(workspace_id=operation.authorization.workspace_id,
+                    paper_ids=operation.authorization.paper_ids, stage=stage)
         except PermissionError:
             self._pending_approvals.pop(approval.reservation_identity, None)
             return False
@@ -882,13 +1580,23 @@ class ResearchInferenceScheduler:
         if now < self._cooldown_until[provider_id]:
             self._pending_approvals.pop(approval.reservation_identity, None)
             return False
-        events = self._events[provider_id]
-        events[:] = [(at, tokens, identity) for at, tokens, identity in events
-                     if now - at < quota.window_seconds]
-        if (len(events) >= quota.max_requests or
-                sum(tokens for _, tokens, _ in events) + reserved_tokens > quota.max_reserved_tokens):
+        if (
+            not self._executor_claimed
+            or operation.authorization.workspace_id not in self._recovered_workspaces
+            or (self._pilot_budget is not None and not self._pilot_budget_ready)
+        ):
             self._pending_approvals.pop(approval.reservation_identity, None)
             return False
+        if self._window_wait_seconds(provider_id, reserved_tokens, now) is not None:
+            self._pending_approvals.pop(approval.reservation_identity, None)
+            return False
+        windows = self._rate_limit_windows[provider_id]
+        quota = self._rate_limits[provider_id]
+        additional_windows = tuple(
+            (window.window_seconds, window.max_requests, window.max_reserved_tokens)
+            for window in windows[1:]
+        )
+        events = self._events[provider_id]
         from scholarlens.storage.research import ResearchAttemptContract
         now_utc = self._durable_time()
         attempt = ResearchAttemptContract(workspace_id=operation.authorization.workspace_id,
@@ -905,7 +1613,10 @@ class ResearchInferenceScheduler:
                 max_attempts=operation.authorization.max_request_attempts,
                 max_reserved_tokens=operation.authorization.max_reserved_tokens,
                 provider_window_seconds=quota.window_seconds, provider_max_requests=quota.max_requests,
-                provider_max_tokens=quota.max_reserved_tokens)
+                provider_max_tokens=quota.max_reserved_tokens,
+                additional_provider_windows=additional_windows,
+                pilot_ownership=(None if self._pilot_budget is None else (
+                    self._pilot_budget.binding.experiment_id, self._pilot_budget.budget_identity)))
         except Exception:
             self._pending_approvals.pop(approval.reservation_identity, None)
             return False
@@ -931,6 +1642,9 @@ class ResearchInferenceScheduler:
                     "operation_version": operation_version, "stage_version": stage_version,
                 }
                 events.append((now, reserved_tokens, approval.reservation_identity))
+                if self._pilot_budget is not None:
+                    self._pilot_budget_ready = False
+                    self._recovered_workspaces.clear()
                 self._pending_approvals.pop(approval.reservation_identity, None)
                 return False
             operation.attempts -= 1
@@ -939,6 +1653,40 @@ class ResearchInferenceScheduler:
             operation.state = terminal
             self._pending_approvals.pop(approval.reservation_identity, None)
             return False
+        if self._pilot_budget is not None:
+            try:
+                self._pilot_budget.reserve_charge(
+                    attempt_identity=approval.reservation_identity,
+                    workspace_id=operation.authorization.workspace_id,
+                    operation_id=operation.operation_id,
+                    stage_id=stage,
+                    reserved_tokens=reserved_tokens,
+                    now_utc=now_utc,
+                )
+            except Exception as exc:
+                try:
+                    operation.durable_state_version, operation.durable_stage_versions[stage] = self._persistence.abort_unattempted_dispatch(
+                        workspace_id=operation.authorization.workspace_id, operation_id=operation.operation_id,
+                        stage_id=stage, attempt_id=approval.reservation_identity,
+                        expected_operation_version=operation_version, expected_stage_version=stage_version,
+                        now_utc=self._durable_time(), terminal_state="authorized")
+                except Exception:
+                    operation.state = "outcome_unknown"
+                    operation.remote_outcome_unknown = True
+                    operation.last_attempt_id = approval.reservation_identity
+                    self._durable_attempts[approval.reservation_identity] = {
+                        "workspace_id": operation.authorization.workspace_id,
+                        "operation_version": operation_version, "stage_version": stage_version,
+                    }
+                    events.append((now, reserved_tokens, approval.reservation_identity))
+                    self._pilot_budget_ready = False
+                    self._recovered_workspaces.clear()
+                    self._pending_approvals.pop(approval.reservation_identity, None)
+                    return False
+                self._pending_approvals.pop(approval.reservation_identity, None)
+                if isinstance(exc, (PilotBudgetExhaustedError, PilotBudgetConflictError)):
+                    raise
+                return False
         operation.last_attempt_id = approval.reservation_identity
         self._durable_attempts[approval.reservation_identity] = {
             "workspace_id": operation.authorization.workspace_id, "operation_version": operation_version,
@@ -954,7 +1702,10 @@ class ResearchInferenceScheduler:
         if not self.dispatch_enabled:
             raise PermissionError("production research dispatch is disabled pending durable checkpoints")
         waiting_operation = self._operations.get(operation_id)
-        if waiting_operation is not None and not self._executor_claimed:
+        if self._pilot_budget is not None and waiting_operation is not None:
+            self._require_evaluation_eligibility(workspace_id=waiting_operation.authorization.workspace_id,
+                paper_ids=waiting_operation.authorization.paper_ids, stage=stage)
+        if waiting_operation is not None:
             self._ensure_executor(waiting_operation.authorization.workspace_id)
         self._active_dispatches += 1
         try:
@@ -967,12 +1718,14 @@ class ResearchInferenceScheduler:
             operation = self._operations.get(operation_id)
             if operation is None:
                 raise PermissionError("unknown operation")
-            if not self._executor_claimed:
-                self._ensure_executor(operation.authorization.workspace_id)
+            self._require_pilot_budget_ready(operation.authorization.workspace_id)
             operation = self._operations.get(operation_id)
             if operation is None:
                 raise PermissionError("unknown operation")
             self._check_active(operation, stage=stage)
+            if self._pilot_budget is not None:
+                self._require_evaluation_eligibility(workspace_id=operation.authorization.workspace_id,
+                    paper_ids=operation.authorization.paper_ids, stage=stage)
             if stage in operation.completed_responses:
                 if operation.reserved_tokens > operation.authorization.max_reserved_tokens:
                     raise QuotaError("operation_token_budget_exceeded")
@@ -984,39 +1737,54 @@ class ResearchInferenceScheduler:
             registration = self._registrations.get(permission.model_configuration_identity)
             if registration is None:
                 raise PermissionError("authorized model configuration is not registered for recovery")
-            quota = self._rate_limits[permission.provider_id]
+            windows = self._rate_limit_windows[permission.provider_id]
             prepared = self._prepare_authorized_stage(operation, permission, registration, manifest, request)
             baseline_identity = (prepared[1].request_identity, prepared[3].payload_identity,
                                  accounting_identity(prepared[4]))
-            if prepared[4].total_token_reservation > quota.max_reserved_tokens:
+            if any(prepared[4].total_token_reservation > window.max_reserved_tokens or window.max_requests < 1
+                   for window in windows):
                 raise QuotaError("request_exceeds_provider_token_window")
+            wait_started = self._now()
+            accumulated_wait = 0.0
             while True:
+                self._require_pilot_budget_ready(operation.authorization.workspace_id)
                 self._check_active(operation, stage=stage)
                 self._check_budgets(operation, authorization, prepared[4])
+                if self._pilot_budget is not None:
+                    self._pilot_budget.check_available(
+                        operation.authorization.workspace_id,
+                        prepared[4].total_token_reservation,
+                    )
                 now = self._now()
+                elapsed_wait = max(0.0, now - wait_started, accumulated_wait)
+                remaining_wait_budget = (
+                    None if self._max_quota_wait_seconds is None
+                    else max(0.0, self._max_quota_wait_seconds - elapsed_wait)
+                )
                 cooldown_wait = max(0.0, self._cooldown_until[permission.provider_id] - now)
                 if cooldown_wait:
+                    if remaining_wait_budget is not None and cooldown_wait > remaining_wait_budget:
+                        raise QuotaError("provider_cooldown_wait_exceeds_limit")
+                    accumulated_wait += cooldown_wait
                     try:
                         await self._sleep(cooldown_wait)
                     except asyncio.CancelledError:
                         self._record_task_cancellation(operation)
                         raise
                     continue
-                events = self._events[permission.provider_id]
-                events[:] = [(at, tokens, identity) for at, tokens, identity in events
-                             if now - at < quota.window_seconds]
-                if (len(events) < quota.max_requests and
-                        sum(tokens for _, tokens, _ in events) + prepared[4].total_token_reservation <= quota.max_reserved_tokens):
+                wait = self._window_wait_seconds(permission.provider_id, prepared[4].total_token_reservation, now)
+                if wait is None:
                     break
-                if not events:
-                    raise QuotaError("request_exceeds_provider_window")
-                wait = max(0.0, events[0][0] + quota.window_seconds - now)
+                if remaining_wait_budget is not None and wait > remaining_wait_budget:
+                    raise QuotaError("provider_quota_wait_exceeds_limit")
+                accumulated_wait += wait
                 try:
                     await self._sleep(wait)
                 except asyncio.CancelledError:
                     self._record_task_cancellation(operation)
                     raise
             # Source, request, provider bytes and accounting may have changed during quota waiting.
+            self._require_pilot_budget_ready(operation.authorization.workspace_id)
             self._check_active(operation, stage=stage)
             prepared = self._prepare_authorized_stage(operation, permission, registration, manifest, request)
             payload, accounting = prepared[3], prepared[4]
@@ -1024,16 +1792,18 @@ class ResearchInferenceScheduler:
                 raise PermissionError("prepared stage inputs changed during quota wait")
             if accounting.capacity_exceeded:
                 raise CapacityError(accounting.capacity_exceeded)
-            if accounting.total_token_reservation > quota.max_reserved_tokens:
+            if any(accounting.total_token_reservation > window.max_reserved_tokens or window.max_requests < 1
+                   for window in windows):
                 raise QuotaError("request_exceeds_provider_token_window")
             self._check_budgets(operation, authorization, accounting)
+            if self._pilot_budget is not None:
+                self._pilot_budget.check_available(
+                    operation.authorization.workspace_id,
+                    accounting.total_token_reservation,
+                )
             # Re-evaluate the provider window after the asynchronous delay and fresh payload preparation.
             now = self._now()
-            events = self._events[permission.provider_id]
-            events[:] = [(at, tokens, identity) for at, tokens, identity in events
-                         if now - at < quota.window_seconds]
-            if (len(events) >= quota.max_requests or
-                    sum(tokens for _, tokens, _ in events) + accounting.total_token_reservation > quota.max_reserved_tokens):
+            if self._window_wait_seconds(permission.provider_id, accounting.total_token_reservation, now) is not None:
                 raise QuotaError("provider_quota_changed_during_preflight")
             reservation_id = secrets.token_hex(16)
             operation.attempts += 1
@@ -1163,6 +1933,9 @@ class ResearchInferenceScheduler:
             operation.state = "outcome_unknown"
             operation.remote_outcome_unknown = True
             self._durable_attempts.pop(reservation_id, None)
+            if self._pilot_budget is not None:
+                self._pilot_budget_ready = False
+                self._recovered_workspaces.clear()
             raise RuntimeError("durable completion checkpoint failed; response withheld and retry blocked") from None
         durable_state = self._persistence.load_operation_state(durable["workspace_id"], operation.operation_id)
         operation.state = durable_state.state
@@ -1172,6 +1945,19 @@ class ResearchInferenceScheduler:
         operation.latest_attempt_outcome = outcome
         operation.remote_outcome_unknown = outcome == "outcome_unknown"
         operation.attempt_history.append(attempt)
+        if self._pilot_budget is not None:
+            try:
+                self._pilot_budget.record_outcome(
+                    attempt_identity=reservation_id,
+                    outcome=outcome,
+                    usage=checked_usage,
+                    usage_status="provider_reported" if reliable and checked_usage is not None else "unavailable",
+                    now_utc=now_utc,
+                )
+            except BaseException:
+                self._pilot_budget_ready = False
+                self._recovered_workspaces.clear()
+                raise
         if cooldown_until_utc is not None and provider_id in self._cooldown_until:
             self._cooldown_until[provider_id] = max(self._cooldown_until[provider_id],
                 self._now() + (cooldown_until_utc - self._durable_time()).total_seconds())
@@ -1264,10 +2050,6 @@ class CapacityError(ValueError):
     def __init__(self, reasons: tuple[str, ...]):
         self.reasons = reasons
         super().__init__("request capacity exceeded: " + ",".join(reasons))
-
-
-class QuotaError(ValueError):
-    pass
 
 
 def account_request(request: PreparedInferenceRequest, payload: PreparedOutboundPayload,

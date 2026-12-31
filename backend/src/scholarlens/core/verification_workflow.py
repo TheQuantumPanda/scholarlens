@@ -17,6 +17,7 @@ from scholarlens.core.claim_verification import (
     VERIFICATION_SUPPLEMENTARY_PROMPT_VERSION,
     CandidatePlanningStatus,
     ClaimEvidencePermission,
+    ParentWorkflowKind,
     PreparedVerificationBatch,
     ValidatedVerificationDecision,
     VerificationBatchPlan,
@@ -165,7 +166,7 @@ class VerificationConsentBoundary(Protocol):
 class VerificationContinuationCandidateRef(StrictRecord):
     candidate_id: str = Field(pattern=r"^[0-9a-f]{64}$")
     parent_result_id: str = Field(pattern=r"^[0-9a-f]{64}$")
-    workflow: Literal["structured_analysis", "grounded_qa"]
+    workflow: ParentWorkflowKind
     finding_location: str = Field(min_length=1)
     claim_alias: str = Field(min_length=1)
 
@@ -191,7 +192,7 @@ class VerificationContinuationBatchRef(StrictRecord):
 class VerificationContinuationOutcomeRef(StrictRecord):
     candidate_id: str = Field(pattern=r"^[0-9a-f]{64}$")
     parent_result_id: str = Field(pattern=r"^[0-9a-f]{64}$")
-    workflow: Literal["structured_analysis", "grounded_qa"]
+    workflow: ParentWorkflowKind
     finding_location: str = Field(min_length=1)
     status: CandidatePlanningStatus
     batch_index: int | None = Field(default=None, ge=0)
@@ -830,7 +831,7 @@ def _reopen_parent_cached(
     persistence: ResearchPersistence,
     workspace_id: str,
     parent_result_id: str,
-    workflow: Literal["structured_analysis", "grounded_qa"],
+    workflow: ParentWorkflowKind,
     reopened_cache: dict[tuple[str, str], _ReopenedParentEntry],
 ) -> _ReopenedParentEntry:
     key = (parent_result_id, workflow)

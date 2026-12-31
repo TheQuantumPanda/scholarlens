@@ -10,12 +10,15 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Any
 
-from scholarlens.core.evidence import CanonicalEvidence
+from scholarlens.core.evidence import CanonicalEvidence, FigureEvidence, TableEvidence, TextEvidence
 from scholarlens.core.models import EvidenceRetrievalHit, ResolvedEvidenceHit
 from scholarlens.core.retrieval import (
     MODALITY_CUE_BOOST,
     PAPER_SCOPED_ROUNDS,
     EmbeddingConfiguration,
+    EVIDENCE_REPRESENTATION_TEXT_ONLY_V1,
+    ExcludedEvidence,
+    ExpectedRepresentation,
     IndexCoverage,
     RankingPolicy,
     RepresentationProvenance,
@@ -39,6 +42,103 @@ from scholarlens.storage.vector_codec import (
 def _digest(evidence: CanonicalEvidence) -> str:
     raw = json.dumps(evidence.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def _text_only_table_text(item: TableEvidence) -> str:
+    lines = [f"Table (extraction={item.extraction.status}, structure={item.structure_state}, unverified_parser_cells)",
+             "Cells:"]
+    ordered_cells = sorted(item.cells,
+        key=lambda cell: (cell.row, cell.column, cell.row_span, cell.column_span, cell.is_header, cell.text))
+    lines.extend(f"[r{cell.row},c{cell.column},rs={cell.row_span},cs={cell.column_span},header={int(cell.is_header)}] {cell.text}"
+        for cell in ordered_cells)
+    return "\n".join(lines)
+
+
+def _validate_text_only_inventory(config: EmbeddingConfiguration, completed: CompletedExtraction,
+                                  coverage: IndexCoverage,
+                                  provenance: Sequence[RepresentationProvenance]) -> None:
+    """Re-derive the text-only representation identities from canonical snapshot data."""
+    if config.evidence_representation != EVIDENCE_REPRESENTATION_TEXT_ONLY_V1:
+        return
+    items = {item.evidence_id: item for item in completed.collection.evidence}
+    accepted_targets: dict[str, list[str]] = defaultdict(list)
+    for relationship in completed.collection.relationships:
+        source = items.get(relationship.source_evidence_id)
+        if (relationship.validation == "accepted" and relationship.application_confirmed and
+                isinstance(source, TextEvidence) and source.extraction.status != "failed" and
+                source.original_text.strip()):
+            accepted_targets[source.evidence_id].append(relationship.target_evidence_id)
+    for targets in accepted_targets.values():
+        targets.sort()
+
+    expected: list[ExpectedRepresentation] = []
+    excluded: list[ExcludedEvidence] = []
+    payloads: dict[str, tuple[str, str, dict[str, object]]] = {}
+    for item in completed.collection.evidence:
+        if item.extraction.status == "failed":
+            excluded.append(ExcludedEvidence(item.evidence_id, "failed_extraction"))
+            continue
+        targets: tuple[str, ...] = ()
+        if isinstance(item, TextEvidence):
+            if not item.original_text.strip():
+                excluded.append(ExcludedEvidence(item.evidence_id, "empty_text"))
+                continue
+            targets = tuple(accepted_targets.get(item.evidence_id, ()))
+            kind = "text_caption" if targets else "text_original"
+            text = item.original_text
+        elif isinstance(item, TableEvidence):
+            if not any(cell.text.strip() for cell in item.cells):
+                excluded.append(ExcludedEvidence(item.evidence_id, "no_eligible_textual_table_cells"))
+                continue
+            kind, text = "table_cells_only", _text_only_table_text(item)
+        elif isinstance(item, FigureEvidence):
+            excluded.append(ExcludedEvidence(item.evidence_id,
+                "visual_representation_excluded_text_only_policy"))
+            continue
+        else:  # pragma: no cover - canonical evidence union is exhaustive
+            raise PersistenceValidationError("unsupported canonical evidence in text-only inventory")
+
+        body = {"policy_version": EVIDENCE_REPRESENTATION_TEXT_ONLY_V1,
+            "evidence_id": item.evidence_id, "modality": item.modality,
+            "extraction_status": item.extraction.status, "representation_kind": kind,
+            "text": text, "crop_asset_id": None, "crop_content_sha256": None,
+            "caption_evidence_ids": [], "caption_digests": [],
+            "caption_relationship_target_ids": list(targets)}
+        input_sha = hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":"),
+            ensure_ascii=False).encode("utf-8")).hexdigest()
+        representation_id = f"{kind}:{input_sha[:16]}"
+        metadata: dict[str, object] = {"policy_version": EVIDENCE_REPRESENTATION_TEXT_ONLY_V1,
+            "extraction_status": item.extraction.status, "modality": item.modality}
+        if isinstance(item, TableEvidence):
+            metadata["structure_state"] = item.structure_state
+            metadata["parser_cells_unverified"] = True
+        if targets:
+            metadata["caption_relationship_target_ids"] = list(targets)
+        expected.append(ExpectedRepresentation(item.evidence_id, representation_id))
+        payloads[item.evidence_id] = (representation_id, input_sha, metadata)
+
+    if {(item.evidence_id, item.representation_id) for item in coverage.expected} != {
+            (item.evidence_id, item.representation_id) for item in expected}:
+        raise PersistenceValidationError("text-only expected representation inventory is incompatible with canonical sources")
+    if {(item.evidence_id, item.representation_id, item.reason) for item in coverage.excluded} != {
+            (item.evidence_id, item.representation_id, item.reason) for item in excluded}:
+        raise PersistenceValidationError("text-only exclusion inventory is incompatible with canonical sources")
+    if len(provenance) != len(expected):
+        raise PersistenceValidationError("text-only index requires complete representation provenance")
+    by_pair = {(item.evidence_id, item.representation_id): item for item in provenance}
+    if len(by_pair) != len(provenance) or set(by_pair) != {
+            (item.evidence_id, item.representation_id) for item in expected}:
+        raise PersistenceValidationError("text-only provenance does not exactly cover eligible representations")
+    for evidence_id, (representation_id, input_sha, metadata) in payloads.items():
+        item = by_pair[(evidence_id, representation_id)]
+        try:
+            supplied_metadata = json.loads(item.metadata_json)
+        except (TypeError, json.JSONDecodeError):
+            raise PersistenceValidationError("text-only representation metadata is invalid") from None
+        if (item.input_sha256, item.representation_kind, item.crop_asset_id, item.crop_content_sha256,
+                item.caption_evidence_ids,
+                supplied_metadata) != (input_sha, representation_id.split(":", 1)[0], None, None, (), metadata):
+            raise PersistenceValidationError("text-only representation provenance failed canonical validation")
 
 
 def _rank_candidates(
@@ -146,6 +246,34 @@ class SQLiteEvidenceRetriever:
                 ).fetchone()
                 if missing is not None:
                     raise PersistenceValidationError("index representation runtime binding is incomplete")
+            if config.evidence_representation == EVIDENCE_REPRESENTATION_TEXT_ONLY_V1:
+                representation_rows = db.execute(
+                    "SELECT evidence_id,representation_id,representation_kind,input_sha256,crop_asset_id,"
+                    "crop_content_sha256,caption_evidence_ids_json,metadata_json FROM retrieval_representations "
+                    "WHERE workspace_id=? AND index_id=? ORDER BY evidence_id,representation_id",
+                    (workspace_id, index_id)).fetchall()
+                exclusion_rows = db.execute(
+                    "SELECT evidence_id,representation_id,reason FROM retrieval_exclusions "
+                    "WHERE workspace_id=? AND index_id=? ORDER BY evidence_id,representation_id",
+                    (workspace_id, index_id)).fetchall()
+                vector_rows = db.execute(
+                    "SELECT evidence_id,representation_id FROM retrieval_vectors WHERE workspace_id=? AND index_id=?",
+                    (workspace_id, index_id)).fetchall()
+                provenance = tuple(RepresentationProvenance(evidence_id=row["evidence_id"],
+                    representation_id=row["representation_id"], representation_kind=row["representation_kind"],
+                    input_sha256=row["input_sha256"], crop_asset_id=row["crop_asset_id"],
+                    crop_content_sha256=row["crop_content_sha256"],
+                    caption_evidence_ids=tuple(json.loads(row["caption_evidence_ids_json"])),
+                    metadata_json=row["metadata_json"]) for row in representation_rows)
+                expected = tuple(ExpectedRepresentation(item.evidence_id, item.representation_id)
+                    for item in provenance)
+                excluded = tuple(ExcludedEvidence(row["evidence_id"], row["reason"],
+                    row["representation_id"] or None) for row in exclusion_rows)
+                coverage = IndexCoverage(expected=expected, excluded=excluded)
+                if {(row["evidence_id"], row["representation_id"]) for row in vector_rows} != {
+                        (item.evidence_id, item.representation_id) for item in expected}:
+                    raise PersistenceValidationError("text-only vector and provenance inventories differ")
+                _validate_text_only_inventory(config, latest, coverage, provenance)
 
     def query_indexes(
         self, workspace_id: str, query_vector: Sequence[float], config: EmbeddingConfiguration, *,
@@ -260,6 +388,8 @@ class SQLiteEvidenceRetriever:
                     )
                     for p in provenance
                 )
+            if config.evidence_representation == EVIDENCE_REPRESENTATION_TEXT_ONLY_V1:
+                _validate_text_only_inventory(config, completed, coverage, tuple(provenance))
 
             existing = db.execute(
                 "SELECT * FROM retrieval_indexes WHERE workspace_id=? AND index_id=?",

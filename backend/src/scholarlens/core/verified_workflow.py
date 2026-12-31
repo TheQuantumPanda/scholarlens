@@ -6,15 +6,21 @@ import json
 from datetime import datetime, timezone
 from typing import Any, Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, model_validator, model_serializer
 
 from scholarlens.core.evidence import StrictRecord
+from scholarlens.core.grounded_synthesis import SynthesisPosition
 from scholarlens.core.research_scheduler import OperationAuthorization
-from scholarlens.core.claim_verification import VerificationCandidate, candidates_from_persisted_result
+from scholarlens.core.claim_verification import (
+    ParentWorkflowKind,
+    VerificationCandidate,
+    candidates_from_persisted_result,
+)
 from scholarlens.core.verification_workflow import (
     SavedVerificationClaim,
     open_saved_verification_claim,
     open_supported_verification_premise,
+    open_supported_verification_premise_context,
 )
 from scholarlens.core.relationship_workflow import (
     SavedRelationshipAssessment,
@@ -40,6 +46,7 @@ WORKFLOW_CONTRACT_VERSION = "verified-workflow-v1"
 LEGACY_FINALIZATION_CONTRACT_VERSION = "verified-finalization-v1"
 FINALIZATION_CONTRACT_VERSION = "verified-finalization-v2"
 QA_FINALIZATION_CONTRACT_VERSION = "verified-finalization-v3"
+SYNTHESIS_FINALIZATION_CONTRACT_VERSION = "verified-finalization-synthesis-v1"
 ANALYSIS_FINALIZATION_CONTRACT_VERSION = "verified-finalization-analysis-v1"
 
 
@@ -131,6 +138,9 @@ def _snapshot_semantic_identity(snapshot: "VerifiedFinalizationSnapshot") -> str
             "analysis_field_coverage": snapshot.analysis_field_coverage,
             "exclusion_reasons": snapshot.exclusion_reasons,
         })
+    if snapshot.contract_version == SYNTHESIS_FINALIZATION_CONTRACT_VERSION:
+        body.update(synthesis=snapshot.synthesis, proposition_coverage=snapshot.proposition_coverage,
+            exclusion_reasons=snapshot.exclusion_reasons, semantic_status=snapshot.semantic_status, status=snapshot.status)
     return _digest(body)
 
 
@@ -146,6 +156,8 @@ def finalization_dependencies(snapshot: "VerifiedFinalizationSnapshot", result_i
         for item in snapshot.relationship_coverage if item.result_id)
     references.extend((premise_id, "required_premise") for item in snapshot.relationships
         for premise_id in item.premise_claim_result_ids)
+    if snapshot.contract_version == SYNTHESIS_FINALIZATION_CONTRACT_VERSION:
+        references.extend((rid, "coverage_record") for item in snapshot.synthesis.pending_work for rid in item.result_ids)
     for target_id, role in references:
         key = (target_id, role)
         if key in seen:
@@ -251,7 +263,7 @@ class WorkflowExecutionState(StrictRecord):
 
 class WorkflowParentRef(StrictRecord):
     result_id: str = Field(pattern=r"^[0-9a-f]{64}$")
-    workflow: Literal["grounded_qa", "structured_analysis"]
+    workflow: ParentWorkflowKind
 
 
 class ExecutionAttemptEvidence(StrictRecord):
@@ -535,9 +547,42 @@ class AnalysisFieldFinalizationCoverage(StrictRecord):
         return self
 
 
+class SynthesisConclusion(StrictRecord):
+    source_id: str
+    aspect_id: str
+    finding_ids: tuple[str, ...]
+    paper_ids: tuple[str, ...]
+    classification: Literal["consensus", "potential_disagreement", "insufficient_evidence"]
+    scientific_scope: str
+    verification_result_id: str
+    relationship_kind: Literal["agreement", "disagreement", "contradiction", "superiority", "contextual_difference"] | None = None
+
+
+class SynthesisPendingWork(StrictRecord):
+    candidate_id: str
+    state: Literal["pending", "awaiting_persistence", "awaiting_association"]
+    result_ids: tuple[str, ...] = ()
+
+
+class SynthesisFinalizationData(StrictRecord):
+    parent_candidate_id: str
+    aspect_ids: tuple[str, ...]
+    topic: str | None
+    positions: tuple["SynthesisPosition", ...]
+    limitations: tuple[str, ...]
+    capacity_exclusions: tuple[str, ...]
+    representation_exclusions: tuple[str, ...]
+    retrieval_gaps: tuple[str, ...]
+    conclusions: tuple[SynthesisConclusion, ...]
+    pending_work: tuple[SynthesisPendingWork, ...] = ()
+
+
+SynthesisFinalizationData.model_rebuild()
+
+
 class VerifiedFinalizationSnapshot(StrictRecord):
     contract_version: Literal["verified-finalization-v1", "verified-finalization-v2",
-        "verified-finalization-v3", "verified-finalization-analysis-v1"] = FINALIZATION_CONTRACT_VERSION
+        "verified-finalization-v3", "verified-finalization-analysis-v1", "verified-finalization-synthesis-v1"] = FINALIZATION_CONTRACT_VERSION
     semantic_identity: str = Field(pattern=r"^[0-9a-f]{64}$")
     workflow_id: str = Field(pattern=r"^[0-9a-f]{64}$")
     workflow_type: Literal["verified_qa", "verified_analysis", "research_synthesis"]
@@ -561,7 +606,15 @@ class VerifiedFinalizationSnapshot(StrictRecord):
     analysis_field_coverage: tuple[AnalysisFieldFinalizationCoverage, ...] = ()
     exclusion_reasons: tuple[str, ...] = ()
     status: Literal["complete", "partial", "abstained"]
-    semantic_status: Literal["supported", "insufficient"]
+    semantic_status: Literal["supported", "insufficient", "unverified"]
+    synthesis: SynthesisFinalizationData | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize_version(self, handler):
+        result = handler(self)
+        if self.contract_version != SYNTHESIS_FINALIZATION_CONTRACT_VERSION:
+            result.pop("synthesis", None)
+        return result
 
     @model_validator(mode="after")
     def validate_coverage(self):
@@ -572,10 +625,17 @@ class VerifiedFinalizationSnapshot(StrictRecord):
             raise ValueError("finalized findings disagree with full candidate coverage")
         if (not self.findings and not self.relationships) != (self.status == "abstained"):
             raise ValueError("finalization abstention must match eligible conclusion presence")
-        if self.semantic_status != ("supported" if self.findings or self.relationships else "insufficient"):
+        if (self.contract_version == SYNTHESIS_FINALIZATION_CONTRACT_VERSION) != (self.workflow_type == "research_synthesis") or (self.workflow_type == "research_synthesis" and self.synthesis is None):
+            raise ValueError("synthesis finalization contract and payload must match workflow type")
+        if self.contract_version != SYNTHESIS_FINALIZATION_CONTRACT_VERSION and self.synthesis is not None:
+            raise ValueError("synthesis fields cannot alter existing finalization contracts")
+        expected_semantic = ("supported" if self.findings or self.relationships else
+            "insufficient" if self.contract_version != SYNTHESIS_FINALIZATION_CONTRACT_VERSION or
+            any(c.classification == "insufficient_evidence" for c in self.synthesis.conclusions) else "unverified")
+        if self.semantic_status != expected_semantic:
             raise ValueError("finalized semantic status disagrees with eligible conclusions")
         if self.contract_version in {FINALIZATION_CONTRACT_VERSION, QA_FINALIZATION_CONTRACT_VERSION,
-                ANALYSIS_FINALIZATION_CONTRACT_VERSION}:
+                ANALYSIS_FINALIZATION_CONTRACT_VERSION, SYNTHESIS_FINALIZATION_CONTRACT_VERSION}:
             if any(item.claim_result_id is None and item.execution_evidence is None
                     for item in self.finding_coverage):
                 raise ValueError("missing-claim coverage requires revision-specific execution evidence")
@@ -636,10 +696,63 @@ def reserve_workflow_operation(persistence: ResearchPersistence, authorization: 
         "workflow_id": workflow_id, "workflow_reservation_id": reservation_id, "workflow_role": role})
 
 
+def _is_hex64(value: object) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(ch in "0123456789abcdef" for ch in value)
+
+
+def _validate_synthesis_original_input(workflow: VerifiedWorkflowContract) -> str:
+    from scholarlens.core.grounded_synthesis import ASPECT_IDS
+    original = workflow.original_input
+    if not isinstance(original, dict):
+        raise ValueError("research synthesis workflow lacks structured original input")
+    contract_versions = {item.name: item.version for item in workflow.contract_versions}
+    if (
+        contract_versions.get("grounded_synthesis") != "grounded-synthesis-v1"
+        or contract_versions.get("claim_verification") != "multimodal-claim-verification-v1"
+        or contract_versions.get("relationship_verification") != "multimodal-relationship-plan-v2"
+    ):
+        raise ValueError("research synthesis contract versions differ from workflow identity")
+    if not (2 <= len(workflow.paper_ids) <= 5):
+        raise ValueError("research synthesis workflow requires two to five unique papers")
+    raw_papers = original.get("paper_ids")
+    if not isinstance(raw_papers, (list, tuple)) or tuple(raw_papers) != workflow.paper_ids:
+        raise ValueError("research synthesis original input must bind exact ordered paper scope")
+    raw_aspects = original.get("aspect_ids")
+    if (
+        not isinstance(raw_aspects, (list, tuple))
+        or not (1 <= len(raw_aspects) <= 5)
+        or len(set(raw_aspects)) != len(raw_aspects)
+        or any(not isinstance(item, str) or item not in ASPECT_IDS for item in raw_aspects)
+    ):
+        raise ValueError("research synthesis original input must bind valid unique aspect identities")
+    if "topic" not in original:
+        raise ValueError("research synthesis original input must explicitly bind topic (including None)")
+    topic = original.get("topic")
+    if topic is not None and (not isinstance(topic, str) or not topic.strip() or len(topic) > 1000):
+        raise ValueError("research synthesis topic must be None or a nonblank string up to 1000 characters")
+    input_kind = original.get("kind")
+    if input_kind == "new_research_synthesis":
+        if not _is_hex64(original.get("input_identity")) or not _is_hex64(original.get("plan_identity")):
+            raise ValueError("new research synthesis requires exact input and plan identities")
+        return input_kind
+    if input_kind == "existing_research_synthesis":
+        if not _is_hex64(original.get("result_id")) or not _is_hex64(original.get("candidate_id")):
+            raise ValueError("existing research synthesis requires exact result and candidate identities")
+        return input_kind
+    raise ValueError("unsupported research synthesis workflow input kind")
+
+
 def reuse_historical_result(persistence: ResearchPersistence, workflow: VerifiedWorkflowContract,
-        *, result_id: str, workflow_kind: Literal["grounded_qa", "structured_analysis"],
+        *, result_id: str, workflow_kind: ParentWorkflowKind,
         role: str, reservation_id: str, reopen) -> Any:
     """Associate an explicitly reopened history item without charging current-workflow inference budget."""
+    expected_kind = {
+        "verified_qa": "grounded_qa",
+        "verified_analysis": "structured_analysis",
+        "research_synthesis": "grounded_synthesis",
+    }[workflow.workflow_type]
+    if role in {"grounded_parent", "analysis_group"} and workflow_kind != expected_kind:
+        raise ValueError("historical parent workflow kind disagrees with verified workflow type")
     reopened = reopen(workflow.workspace_id, result_id)
     if getattr(reopened, "result_id", None) != result_id:
         raise ValueError("historical workflow result did not authoritatively reopen under the requested identity")
@@ -649,9 +762,80 @@ def reuse_historical_result(persistence: ResearchPersistence, workflow: Verified
     return reopened
 
 
+def validate_synthesis_relationship_candidate(persistence: ResearchPersistence,
+        workflow: VerifiedWorkflowContract, candidate: RelationshipCandidate) -> RelationshipCandidate:
+    """Authoritatively validate a synthesis relationship candidate against the persisted parent and supported claims."""
+    from scholarlens.core.claim_verification import _digest as _claim_digest
+    if workflow.workflow_type != "research_synthesis":
+        raise ValueError("synthesis relationship validation requires a research synthesis workflow")
+    candidate = RelationshipCandidate.model_validate(candidate.model_dump(mode="python"))
+    if candidate.workspace_id != workflow.workspace_id or not set(candidate.paper_ids).issubset(workflow.paper_ids):
+        raise ValueError("relationship proposition is outside the verified workflow scope")
+    if len({item.paper_id for item in candidate.premises}) != len(candidate.premises):
+        raise ValueError("relationship propositions require distinct-paper premises")
+    associated_claims = {
+        row["result_id"]
+        for row in persistence.workflow_results(workflow.workspace_id, workflow.workflow_id, role="claim_verification")
+    }
+    for premise in candidate.premises:
+        if premise.result_id not in associated_claims:
+            raise ValueError("relationship premise is not associated with this workflow")
+        ctx = open_supported_verification_premise_context(persistence, workflow.workspace_id, premise.result_id)
+        claim = ctx.claim
+        bindings = {item.candidate.evidence_id: item.candidate for item in ctx.batch.manifest.candidate_bindings}
+        if (
+            claim.candidate.candidate_id,
+            claim.decision.decision_id,
+            claim.candidate.paper_id,
+            claim.candidate.original_text,
+            claim.candidate.scientific_conditions,
+            claim.candidate.relevant_limitations,
+            ctx.batch.batch_identity,
+            ctx.batch.manifest.manifest_id,
+            claim.decision.evidence_basis,
+            claim.decision.original_citation_sufficiency,
+            _claim_digest(ctx.permission),
+            tuple(bindings[eid] for eid in ctx.permission.cited_evidence_ids),
+            tuple(bindings[eid] for eid in ctx.permission.supplementary_evidence_ids),
+            tuple(bindings[eid] for eid in ctx.permission.accepted_caption_ids),
+            ctx.permission.caption_relationships,
+        ) != (
+            premise.candidate_id,
+            premise.decision_id,
+            premise.paper_id,
+            premise.finding,
+            premise.conditions,
+            premise.limitations,
+            premise.parent_batch_identity,
+            premise.parent_manifest_id,
+            premise.evidence_basis,
+            premise.original_citation_sufficiency,
+            premise.permission_identity,
+            premise.original_bindings,
+            premise.supplementary_bindings,
+            premise.caption_bindings,
+            premise.caption_relationships,
+        ):
+            raise ValueError("relationship premise differs from its authoritative supported claim")
+    _parents, candidates, parent_data = _authoritative_inventory(persistence, workflow)
+    valid_ids = _authoritative_proposition_request_ids(persistence, workflow, candidates, parent_data)
+    req = RelationshipCandidateInput(
+        premise_result_ids=tuple(item.result_id for item in candidate.premises),
+        proposition=candidate.proposition,
+    )
+    if _digest(req) not in valid_ids:
+        raise ValueError("relationship proposition does not match an authoritative synthesis proposition")
+    return candidate
+
+
 def register_relationship_proposition(persistence: ResearchPersistence, workflow: VerifiedWorkflowContract,
         candidate: RelationshipCandidate) -> None:
     """Register one explicit Phase 6C.2 proposition after authoritatively reopening every premise."""
+    if workflow.workflow_type == "research_synthesis":
+        candidate = validate_synthesis_relationship_candidate(persistence, workflow, candidate)
+        persistence.register_workflow_relationship_candidate(workspace_id=workflow.workspace_id,
+            workflow_id=workflow.workflow_id, candidate=candidate)
+        return
     if candidate.workspace_id != workflow.workspace_id or not set(candidate.paper_ids).issubset(workflow.paper_ids):
         raise ValueError("relationship proposition is outside the verified workflow scope")
     if len({item.paper_id for item in candidate.premises}) != len(candidate.premises):
@@ -669,26 +853,86 @@ def register_relationship_proposition(persistence: ResearchPersistence, workflow
         workflow_id=workflow.workflow_id, candidate=candidate)
 
 
-def _authoritative_qa_proposition_request_ids(persistence: ResearchPersistence,
+def _authoritative_proposition_request_ids(persistence: ResearchPersistence,
         workflow: VerifiedWorkflowContract, candidates: tuple[VerificationCandidate, ...],
         parent_data: dict[str, Any]) -> set[str]:
-    if workflow.workflow_type != "verified_qa":
+    if workflow.workflow_type == "verified_qa":
+        v2_answers = [ans for ans in parent_data.values() if getattr(ans, "contract_version", None) == "grounded-qa-v2"
+            and getattr(ans, "relationships", ())]
+        if not v2_answers:
+            return set()
+        cand_by_finding = {item.finding_location.removeprefix("findings_by_id."): item.candidate_id for item in candidates}
+        supported_claims: dict[str, str] = {}
+        for row in persistence.workflow_results(workflow.workspace_id, workflow.workflow_id, role="claim_verification"):
+            claim = open_saved_verification_claim(persistence, workflow.workspace_id, row["result_id"])
+            if claim.decision.verdict == "supported":
+                open_supported_verification_premise(persistence, workflow.workspace_id, row["result_id"])
+                supported_claims[claim.candidate.candidate_id] = row["result_id"]
+        valid_ids: set[str] = set()
+        for ans in v2_answers:
+            for prop in ans.relationships:
+                prem_rids = [supported_claims.get(cand_by_finding.get(fid, "")) for fid in prop.premise_finding_ids]
+                if any(rid is None for rid in prem_rids):
+                    continue
+                req = RelationshipCandidateInput(
+                    premise_result_ids=tuple(rid for rid in prem_rids if rid is not None),
+                    proposition=RelationshipProposition(
+                        kind=prop.kind, text=prop.text, scientific_scope=prop.scientific_scope,
+                        material_dimensions=prop.material_dimensions, target_dimensions=prop.target_dimensions,
+                    ),
+                )
+                valid_ids.add(_digest(req))
+        return valid_ids
+    if workflow.workflow_type != "research_synthesis":
         return set()
-    v2_answers = [ans for ans in parent_data.values() if getattr(ans, "contract_version", None) == "grounded-qa-v2"
-        and getattr(ans, "relationships", ())]
-    if not v2_answers:
+    synthesis_parents = [
+        cand for cand in parent_data.values()
+        if getattr(cand, "contract_version", None) == "grounded-synthesis-v1" and getattr(cand, "relationships", ())
+    ]
+    if not synthesis_parents:
         return set()
-    cand_by_finding = {item.finding_location.removeprefix("findings_by_id."): item.candidate_id for item in candidates}
+    cand_by_finding: dict[str, VerificationCandidate] = {}
+    for item in candidates:
+        if item.workflow != "grounded_synthesis" or ".findings_by_id." not in item.finding_location:
+            raise ValueError("synthesis verification candidate has invalid location format")
+        _prefix, finding_id = item.finding_location.split(".findings_by_id.", 1)
+        if finding_id in cand_by_finding:
+            raise ValueError("duplicate synthesis finding identity in authoritative candidates")
+        cand_by_finding[finding_id] = item
+    parent_findings = {
+        finding.finding_id: finding
+        for parent in synthesis_parents
+        for finding in parent.findings
+    }
+    expected_by_cid = {item.candidate_id: item for item in candidates}
     supported_claims: dict[str, str] = {}
     for row in persistence.workflow_results(workflow.workspace_id, workflow.workflow_id, role="claim_verification"):
         claim = open_saved_verification_claim(persistence, workflow.workspace_id, row["result_id"])
+        expected_cand = expected_by_cid.get(claim.candidate.candidate_id)
+        if expected_cand is None or claim.candidate != expected_cand:
+            raise ValueError("persisted claim verification does not match synthesis parent candidate inventory")
         if claim.decision.verdict == "supported":
             open_supported_verification_premise(persistence, workflow.workspace_id, row["result_id"])
             supported_claims[claim.candidate.candidate_id] = row["result_id"]
     valid_ids: set[str] = set()
-    for ans in v2_answers:
-        for prop in ans.relationships:
-            prem_rids = [supported_claims.get(cand_by_finding.get(fid, "")) for fid in prop.premise_finding_ids]
+    for parent in synthesis_parents:
+        for prop in parent.relationships:
+            if not (2 <= len(prop.premise_finding_ids) <= 5):
+                raise ValueError("synthesis proposition must reference two to five premises")
+            if any(fid not in parent_findings or fid not in cand_by_finding for fid in prop.premise_finding_ids):
+                raise ValueError("synthesis proposition references an unknown finding")
+            premise_findings = [parent_findings[fid] for fid in prop.premise_finding_ids]
+            if (
+                len({item.paper_id for item in premise_findings}) != len(premise_findings)
+                or any(item.paper_id not in workflow.paper_ids for item in premise_findings)
+                or any(item.aspect_id != prop.aspect_id for item in premise_findings)
+                or any(
+                    cand_by_finding[fid].finding_location != f"aspects.{prop.aspect_id}.findings_by_id.{fid}"
+                    for fid in prop.premise_finding_ids
+                )
+            ):
+                raise ValueError("synthesis proposition requires distinct-paper premises within the same aspect")
+            prem_rids = [supported_claims.get(cand_by_finding[fid].candidate_id) for fid in prop.premise_finding_ids]
             if any(rid is None for rid in prem_rids):
                 continue
             req = RelationshipCandidateInput(
@@ -702,6 +946,9 @@ def _authoritative_qa_proposition_request_ids(persistence: ResearchPersistence,
     return valid_ids
 
 
+_authoritative_qa_proposition_request_ids = _authoritative_proposition_request_ids
+
+
 def record_candidate_execution_outcome(persistence: ResearchPersistence, workflow: VerifiedWorkflowContract,
         candidate_id: str, execution_state: Literal["not_attempted", "capacity_limited",
             "authorization_denied_or_unavailable", "cancelled", "operational_failure", "unknown_remote_outcome"],
@@ -712,7 +959,7 @@ def record_candidate_execution_outcome(persistence: ResearchPersistence, workflo
     relationship_ids = {item["candidate_id"] for item in
         persistence.workflow_relationship_candidate_records(workflow.workspace_id, workflow.workflow_id)}
     if candidate_id not in original_ids | relationship_ids:
-        prop_req_ids = _authoritative_qa_proposition_request_ids(persistence, workflow, candidates, parent_data)
+        prop_req_ids = _authoritative_proposition_request_ids(persistence, workflow, candidates, parent_data)
         if candidate_id not in prop_req_ids:
             raise ValueError("candidate execution outcome is outside the authoritative workflow inventory")
         if operation_id is not None or stage_id is not None or execution_state not in {
@@ -745,11 +992,12 @@ def load_verified_workflow(persistence: ResearchPersistence, workspace_id: str, 
 
 
 def _authoritative_inventory(persistence: ResearchPersistence, workflow: VerifiedWorkflowContract,
-        *, qa_workflow=None, analysis_workflow=None,
+        *, qa_workflow=None, analysis_workflow=None, synthesis_workflow=None,
         parent_result_ids: tuple[str, ...] | None = None,
         validate_current_execution_outcomes: bool = True) -> tuple[tuple[str, ...], tuple[VerificationCandidate, ...], dict[str, Any]]:
     parent_ids, candidates, parent_data, _meta = _authoritative_inventory_with_meta(
         persistence, workflow, qa_workflow=qa_workflow, analysis_workflow=analysis_workflow,
+        synthesis_workflow=synthesis_workflow,
         parent_result_ids=parent_result_ids,
         validate_current_execution_outcomes=validate_current_execution_outcomes)
     return parent_ids, candidates, parent_data
@@ -832,11 +1080,16 @@ def _validate_analysis_parents_compatible(persistence: ResearchPersistence, work
 
 
 def _authoritative_inventory_with_meta(persistence: ResearchPersistence, workflow: VerifiedWorkflowContract,
-        *, qa_workflow=None, analysis_workflow=None,
+        *, qa_workflow=None, analysis_workflow=None, synthesis_workflow=None,
         parent_result_ids: tuple[str, ...] | None = None,
         validate_current_execution_outcomes: bool = True
         ) -> tuple[tuple[str, ...], tuple[VerificationCandidate, ...], dict[str, Any], dict[str, tuple[str, ...]]]:
-    role = "grounded_parent" if workflow.workflow_type == "verified_qa" else "analysis_group"
+    if workflow.workflow_type in {"verified_qa", "research_synthesis"}:
+        role = "grounded_parent"
+    elif workflow.workflow_type == "verified_analysis":
+        role = "analysis_group"
+    else:
+        raise ValueError("unsupported verified workflow type")
     associated_rows = persistence.workflow_results(workflow.workspace_id, workflow.workflow_id, role=role)
     if parent_result_ids is None:
         parent_rows = associated_rows
@@ -847,8 +1100,8 @@ def _authoritative_inventory_with_meta(persistence: ResearchPersistence, workflo
         parent_rows = tuple(by_id[item] for item in parent_result_ids)
     if not parent_rows:
         raise ValueError("verified workflow has no durably associated grounded parent results")
-    if workflow.workflow_type == "verified_qa" and len(parent_rows) != 1:
-        raise ValueError("verified Q&A workflow requires exactly one authoritative grounded parent")
+    if workflow.workflow_type in {"verified_qa", "research_synthesis"} and len(parent_rows) != 1:
+        raise ValueError("verified workflow requires exactly one authoritative grounded parent")
     parent_ids = tuple(row["result_id"] for row in parent_rows)
     contract_versions = {item.name: item.version for item in workflow.contract_versions}
     if workflow.original_input is None or not isinstance(workflow.original_input, dict):
@@ -864,7 +1117,11 @@ def _authoritative_inventory_with_meta(persistence: ResearchPersistence, workflo
                 raise ValueError("verified Q&A parent differs from the workflow original result identity")
         elif input_kind == "new_grounded_qa_v2" and contract_versions.get("grounded_qa") != "grounded-qa-v2":
             raise ValueError("new verified Q&A workflow requires grounded-qa-v2 contract version")
-    else:
+    elif workflow.workflow_type == "research_synthesis":
+        input_kind = _validate_synthesis_original_input(workflow)
+        if input_kind == "existing_research_synthesis" and parent_ids[0] != workflow.original_input.get("result_id"):
+            raise ValueError("research synthesis parent differs from the workflow original result identity")
+    elif workflow.workflow_type == "verified_analysis":
         if contract_versions.get("structured_analysis") != "structured-paper-analysis-v1":
             raise ValueError("analysis parent contract version differs from workflow identity")
         if (tuple(workflow.original_input.get("paper_ids", ())) != workflow.paper_ids or
@@ -909,8 +1166,14 @@ def _authoritative_inventory_with_meta(persistence: ResearchPersistence, workflo
         elif assoc["association_kind"] == "historical_reuse":
             if assoc["operation_id"] is not None or reservation["association_kind"] != "historical_reuse":
                 raise ValueError("historical parent association has an incompatible operation binding")
-            if workflow.workflow_type == "verified_qa" and workflow.original_input.get("kind") == "new_grounded_qa_v2":
-                raise ValueError("new grounded Q&A workflow cannot use historical parent association")
+            if (
+                (workflow.workflow_type == "verified_qa" and workflow.original_input.get("kind") == "new_grounded_qa_v2")
+                or (
+                    workflow.workflow_type == "research_synthesis"
+                    and workflow.original_input.get("kind") == "new_research_synthesis"
+                )
+            ):
+                raise ValueError("new verified workflow cannot use historical parent association")
         else:
             raise ValueError("parent result association kind is unsupported")
         if workflow.workflow_type == "verified_qa":
@@ -938,7 +1201,66 @@ def _authoritative_inventory_with_meta(persistence: ResearchPersistence, workflo
                 continue
             candidates.extend(candidates_from_persisted_result(persistence, workflow.workspace_id,
                 result_id, "grounded_qa", qa_workflow=qa_workflow))
-        else:
+        elif workflow.workflow_type == "research_synthesis":
+            syn_kind = workflow.original_input.get("kind")
+            if syn_kind == "existing_research_synthesis" and assoc["association_kind"] != "historical_reuse":
+                raise ValueError("existing research synthesis workflow requires historical parent association")
+            if syn_kind == "new_research_synthesis" and assoc["association_kind"] != "new_execution":
+                raise ValueError("new research synthesis workflow requires new execution parent association")
+            from scholarlens.core.grounded_synthesis import (
+                GroundedSynthesisWorkflow,
+                _load_synthesis_continuation,
+                open_saved_synthesis,
+            )
+            if synthesis_workflow is not None:
+                if (
+                    not isinstance(synthesis_workflow, GroundedSynthesisWorkflow)
+                    or synthesis_workflow.persistence.repository is not persistence.repository
+                    or synthesis_workflow.persistence.database is not persistence.database
+                ):
+                    raise ValueError("synthesis workflow must share the authoritative persistence repository")
+                saved = open_saved_synthesis(synthesis_workflow.persistence, workflow.workspace_id, result_id)
+            else:
+                saved = open_saved_synthesis(persistence, workflow.workspace_id, result_id)
+            if saved.status != "synthesized" or saved.candidate is None or saved.manifest_id is None:
+                raise ValueError("grounded synthesis parent did not reopen as a valid candidate")
+            cand = saved.candidate
+            if (
+                not isinstance(result.result, dict)
+                or result.result.get("contract_version") != cand.contract_version
+                or cand.contract_version != contract_versions.get("grounded_synthesis")
+                or cand.workspace_id != workflow.workspace_id
+                or cand.paper_ids != workflow.paper_ids
+                or cand.aspect_ids != tuple(workflow.original_input["aspect_ids"])
+                or cand.topic != workflow.original_input["topic"]
+                or saved.request.workspace_id != workflow.workspace_id
+                or saved.request.paper_ids != workflow.paper_ids
+                or saved.request.aspect_ids != tuple(workflow.original_input["aspect_ids"])
+                or saved.request.topic != workflow.original_input["topic"]
+            ):
+                raise ValueError("grounded synthesis parent is incompatible with the workflow input or scope")
+            if syn_kind == "new_research_synthesis":
+                continuation = _load_synthesis_continuation(persistence, workflow.workspace_id, result.operation_id)
+                if (
+                    result.result.get("input_identity") != workflow.original_input["input_identity"]
+                    or continuation.descriptor.input_identity != workflow.original_input["input_identity"]
+                    or continuation.descriptor.plan_identity != workflow.original_input["plan_identity"]
+                    or continuation.request_input != saved.request
+                ):
+                    raise ValueError("new research synthesis parent disagrees with workflow input or plan identity")
+            elif (
+                result_id != workflow.original_input["result_id"]
+                or cand.candidate_id != workflow.original_input["candidate_id"]
+            ):
+                raise ValueError("existing research synthesis parent disagrees with workflow result or candidate identity")
+            parent_data[result_id] = cand
+            raw_cap_excl = result.result.get("capacity_exclusions", ())
+            parent_capacity_exclusions[result_id] = tuple(raw_cap_excl) if isinstance(raw_cap_excl, (list, tuple)) else ()
+            if not cand.findings:
+                continue
+            candidates.extend(candidates_from_persisted_result(persistence, workflow.workspace_id,
+                result_id, "grounded_synthesis", synthesis_workflow=synthesis_workflow))
+        elif workflow.workflow_type == "verified_analysis":
             from scholarlens.core.analysis_workflow import open_saved_analysis_group
             saved = (analysis_workflow.open_saved_group(workflow.workspace_id, result_id) if analysis_workflow is not None
                 else open_saved_analysis_group(persistence, workflow.workspace_id, result_id))
@@ -971,7 +1293,7 @@ def _authoritative_inventory_with_meta(persistence: ResearchPersistence, workflo
         outcome_records = persistence.workflow_candidate_outcomes(workflow.workspace_id, workflow.workflow_id)
         extra_outcome_ids = {item["candidate_id"] for item in outcome_records} - (candidate_ids | relationship_ids)
         if extra_outcome_ids:
-            prop_req_ids = _authoritative_qa_proposition_request_ids(persistence, workflow, tuple(candidates), parent_data)
+            prop_req_ids = _authoritative_proposition_request_ids(persistence, workflow, tuple(candidates), parent_data)
             if extra_outcome_ids - prop_req_ids:
                 raise ValueError("workflow execution coverage contains a candidate outside its reopened parent results")
             for item in outcome_records:
@@ -1199,7 +1521,7 @@ def _build_qa_proposition_coverage(
             raise ValueError("grounded Q&A v1 workflow cannot include relationship propositions or assessments")
         return (), final_relationships
 
-    candidate_by_finding = {item.finding_location.removeprefix("findings_by_id."): item for item in candidates}
+    candidate_by_finding = {(item.finding_location.rsplit("findings_by_id.", 1)[-1] if workflow.workflow_type == "research_synthesis" else item.finding_location.removeprefix("findings_by_id.")): item for item in candidates}
     finding_cov_by_cid = {item.candidate.candidate_id: item for item in claim_coverage}
     registered_by_input: dict[str, RelationshipCandidate] = {}
     for reg in registered_relationships:
@@ -1252,7 +1574,7 @@ def _build_qa_proposition_coverage(
             reason_cat = _blocked_premise_reason_category(prem_covs)
             proposition_coverage.append(PropositionFinalizationCoverage(
                 proposition_id=prop.relationship_id,
-                provider_ref=prop.provider_ref,
+                provider_ref=prop.relationship_ref if workflow.workflow_type == "research_synthesis" else prop.provider_ref,
                 kind=prop.kind,
                 text=prop.text,
                 scientific_scope=prop.scientific_scope,
@@ -1301,7 +1623,7 @@ def _build_qa_proposition_coverage(
                 )
             proposition_coverage.append(PropositionFinalizationCoverage(
                 proposition_id=prop.relationship_id,
-                provider_ref=prop.provider_ref,
+                provider_ref=prop.relationship_ref if workflow.workflow_type == "research_synthesis" else prop.provider_ref,
                 kind=prop.kind,
                 text=prop.text,
                 scientific_scope=prop.scientific_scope,
@@ -1337,7 +1659,7 @@ def _build_qa_proposition_coverage(
             excl_reason = None if rcov.execution_evidence is None else rcov.execution_evidence.explicit_reason
         proposition_coverage.append(PropositionFinalizationCoverage(
             proposition_id=prop.relationship_id,
-            provider_ref=prop.provider_ref,
+            provider_ref=prop.relationship_ref if workflow.workflow_type == "research_synthesis" else prop.provider_ref,
             kind=prop.kind,
             text=prop.text,
             scientific_scope=prop.scientific_scope,
@@ -1945,6 +2267,75 @@ def _build_analysis_finalization_coverage(
     )
 
 
+def _synthesis_pending_work(persistence, workspace_id, coverage, captured=None):
+    result = []
+    captured_by_id = None if captured is None else {item.candidate_id: item for item in captured}
+    for item in coverage:
+        ev = item.execution_evidence
+        if ev is None or ev.operation_id is None:
+            continue
+        if (ev.execution_state == "not_attempted" and ev.stage_state_at_finalization == "pending"
+                and ev.operation_state_at_finalization in {"authorized", "queued", "in_flight"}):
+            pending = SynthesisPendingWork(candidate_id=ev.candidate_id, state="pending")
+        elif (ev.stage_state_at_finalization == "completed" and ev.diagnostic_result_id is None
+                and any(a.durable_outcome == "succeeded" for a in ev.attempts)):
+            if captured_by_id is None:
+                ids = tuple(rid for rid in persistence.result_ids_for_stage(workspace_id, ev.operation_id, ev.stage_id)
+                    if persistence.load_result(workspace_id, rid)[0].application_validation == "valid")
+            else:
+                old = captured_by_id.get(ev.candidate_id)
+                if old is None:
+                    raise PersistenceValidationError("historical synthesis omits pending persistence coverage")
+                ids = old.result_ids
+            for rid in ids:
+                saved, provenance = persistence.load_result(workspace_id, rid)
+                if (saved.operation_id != ev.operation_id or saved.stage_id != ev.stage_id or
+                        saved.application_validation != "valid" or provenance.attempt_id not in
+                        {a.attempt_id for a in ev.attempts if a.durable_outcome == "succeeded"}):
+                    raise PersistenceValidationError("pending synthesis result is outside captured execution")
+            pending = SynthesisPendingWork(candidate_id=ev.candidate_id,
+                state="awaiting_association" if ids else "awaiting_persistence", result_ids=ids)
+        else:
+            continue
+        result.append(pending)
+    if captured is not None and tuple(result) != captured:
+        raise PersistenceValidationError("historical synthesis pending coverage is inconsistent")
+    return tuple(result)
+
+
+def _synthesis_finalization_data(parent, capacity_exclusions, claim_coverage, proposition_coverage, parent_payload):
+    by_fid = {item.finding_location.rsplit("findings_by_id.", 1)[-1]: item for item in
+        (coverage.candidate for coverage in claim_coverage)}
+    coverage_by_id = {item.candidate.candidate_id: item for item in claim_coverage}
+    findings = {item.finding_id: item for item in parent.findings}
+    conclusions = []
+    for finding in parent.findings:
+        coverage = coverage_by_id[by_fid[finding.finding_id].candidate_id]
+        if coverage.scientific_outcome == "insufficient_evidence":
+            conclusions.append(SynthesisConclusion(source_id=finding.finding_id, aspect_id=finding.aspect_id,
+                finding_ids=(finding.finding_id,), paper_ids=(finding.paper_id,),
+                classification="insufficient_evidence", scientific_scope=finding.text,
+                verification_result_id=coverage.claim_result_id))
+    for original, coverage in zip(parent.relationships, proposition_coverage, strict=True):
+        classification = None
+        if coverage.scientific_outcome == "insufficient_evidence":
+            classification = "insufficient_evidence"
+        elif coverage.eligible_for_conclusion:
+            classification = {"agreement": "consensus", "disagreement": "potential_disagreement",
+                "contradiction": "potential_disagreement"}.get(original.kind)
+        if classification is not None:
+            conclusions.append(SynthesisConclusion(source_id=original.relationship_id, aspect_id=original.aspect_id,
+                finding_ids=original.premise_finding_ids,
+                paper_ids=tuple(findings[fid].paper_id for fid in original.premise_finding_ids),
+                classification=classification, scientific_scope=original.scientific_scope,
+                verification_result_id=coverage.relationship_result_id, relationship_kind=original.kind))
+    return SynthesisFinalizationData(parent_candidate_id=parent.candidate_id, aspect_ids=parent.aspect_ids,
+        topic=parent.topic, positions=parent.positions, limitations=parent.limitations,
+        capacity_exclusions=capacity_exclusions,
+        representation_exclusions=tuple(parent_payload["representation_exclusions"]),
+        retrieval_gaps=tuple(parent_payload["retrieval_gaps"]), conclusions=tuple(conclusions))
+
+
 def build_verified_finalization(persistence: ResearchPersistence, workflow: VerifiedWorkflowContract,
         *, qa_workflow=None, analysis_workflow=None) -> VerifiedFinalizationSnapshot:
     """Reopen the full ledger inventory and deterministically assemble eligible supported results."""
@@ -2085,7 +2476,31 @@ def build_verified_finalization(persistence: ResearchPersistence, workflow: Veri
     candidate_ids = tuple(item.candidate_id for item in candidates)
     coverage_by_id = {item.candidate.candidate_id: item for item in claim_coverage}
     claim_coverage = [coverage_by_id[item] for item in candidate_ids]
-    if workflow.workflow_type == "verified_qa":
+    if workflow.workflow_type == "research_synthesis":
+        parent = parent_data[parent_ids[0]]
+        outcomes = {row["candidate_id"]: CandidateExecutionEvidence(candidate_id=row["candidate_id"],
+            execution_state=row["execution_state"], source="explicit_outcome", explicit_reason=row["reason"])
+            for row in persistence.workflow_candidate_outcomes(workflow.workspace_id, workflow.workflow_id)
+            if row["operation_id"] is None and row["stage_id"] is None}
+        props, rels = _build_qa_proposition_coverage(persistence, workflow, parent_answer=parent,
+            candidates=candidates, claim_coverage=tuple(claim_coverage), registered_relationships=registered_relationships,
+            relationship_coverage=tuple(relationship_coverage), final_relationships=tuple(final_relationships),
+            assessments_by_cid=relationships_by_candidate, unregistered_outcomes=outcomes)
+        data = _synthesis_finalization_data(parent, parent_capacity[parent_ids[0]], tuple(claim_coverage), props, persistence.load_result(workflow.workspace_id, parent_ids[0])[0].result)
+        data = data.model_copy(update={"pending_work": _synthesis_pending_work(persistence, workflow.workspace_id,
+            (*claim_coverage, *relationship_coverage))})
+        status = "abstained" if not findings and not rels else "complete" if (
+            all(c.eligible_for_conclusion for c in claim_coverage) and all(c.eligible_for_conclusion for c in props)
+            and all(p.finding_ids for p in parent.positions)) else "partial"
+        provisional = VerifiedFinalizationSnapshot(contract_version=SYNTHESIS_FINALIZATION_CONTRACT_VERSION,
+            semantic_identity="0" * 64, workflow_id=workflow.workflow_id, workflow_type=workflow.workflow_type,
+            workspace_id=workflow.workspace_id, paper_ids=workflow.paper_ids, parent_result_ids=parent_ids,
+            candidates=candidates, findings=tuple(findings), relationships=rels, finding_coverage=tuple(claim_coverage),
+            relationship_coverage=tuple(relationship_coverage), proposition_coverage=props, synthesis=data,
+            verification_scope="complete_parent_inventory", requested_operation_coverage=("unverified" if not claim_rows else status),
+            status=status, semantic_status="supported" if findings or rels else
+                "insufficient" if data.conclusions else "unverified")
+    elif workflow.workflow_type == "verified_qa":
         parent_answer = parent_data[parent_ids[0]]
         cap_exclusions = parent_capacity.get(parent_ids[0], ())
         budget_exhausted = (
@@ -2201,6 +2616,23 @@ def build_verified_finalization(persistence: ResearchPersistence, workflow: Veri
     return provisional.model_copy(update={"semantic_identity": semantic_identity})
 
 
+def finalization_workflow_state(snapshot: VerifiedFinalizationSnapshot) -> str:
+    # An abstaining QA snapshot may still have an explicitly reserved, unattached
+    # claim stage that can be authorized later. Preserve operational continuation
+    # only when the revision captured that exact durable state.
+    if snapshot.workflow_type == "verified_qa" and snapshot.status == "abstained" and any(
+            item.execution_state == "not_attempted" and item.execution_evidence is not None and
+            item.execution_evidence.source == "reservation" and
+            item.execution_evidence.reservation_state_at_finalization == "reserved" and
+            item.execution_evidence.operation_id is None
+            for item in snapshot.finding_coverage):
+        return "partial"
+    # A synthesis snapshot may abstain while verification remains available.
+    if snapshot.contract_version == SYNTHESIS_FINALIZATION_CONTRACT_VERSION and snapshot.status != "complete":
+        return "partial"
+    return {"complete": "finalized", "partial": "partial", "abstained": "abstained"}[snapshot.status]
+
+
 def persist_verified_finalization(persistence: ResearchPersistence, workflow: VerifiedWorkflowContract,
         snapshot: VerifiedFinalizationSnapshot | None = None, *, now_utc: datetime | None = None,
         qa_workflow=None, analysis_workflow=None) -> ResearchResultContract:
@@ -2218,7 +2650,7 @@ def persist_verified_finalization(persistence: ResearchPersistence, workflow: Ve
     result = ResearchResultContract.build(workspace_id=workflow.workspace_id,
         operation_id=parent.operation_id, stage_id=parent.stage_id, manifest_id=parent.manifest_id,
         transport_outcome="not_dispatched", application_validation="valid",
-        semantic_verification="supported" if snapshot.semantic_status == "supported" else "insufficient",
+        semantic_verification=snapshot.semantic_status,
         result={"contract_version": snapshot.contract_version,
             "semantic_identity": snapshot.semantic_identity,
             "snapshot": snapshot.model_dump(mode="json")},
@@ -2231,7 +2663,7 @@ def persist_verified_finalization(persistence: ResearchPersistence, workflow: Ve
         workflow_id=workflow.workflow_id, workflow=workflow, snapshot=snapshot,
         expected_state_version=expected_state_version, result=result, dependencies=dependencies,
         provenance=local_provenance, semantic_identity=snapshot.semantic_identity,
-        final_state={"complete": "finalized", "partial": "partial", "abstained": "abstained"}[snapshot.status],
+        final_state=finalization_workflow_state(snapshot),
         now_utc=now_utc)
 
 
@@ -2374,6 +2806,7 @@ def open_finalized_workflow_result(persistence: ResearchPersistence, workspace_i
         LEGACY_FINALIZATION_CONTRACT_VERSION,
         QA_FINALIZATION_CONTRACT_VERSION,
         ANALYSIS_FINALIZATION_CONTRACT_VERSION,
+        SYNTHESIS_FINALIZATION_CONTRACT_VERSION,
     }
     if (result.workspace_id != workspace_id or result.result_id != result_id or
             result.transport_outcome != "not_dispatched" or result.application_validation != "valid" or
@@ -2384,7 +2817,7 @@ def open_finalized_workflow_result(persistence: ResearchPersistence, workspace_i
     if (snapshot.contract_version != result.result.get("contract_version") or
             snapshot.semantic_identity != row["semantic_identity"] or snapshot.workflow_id != row["workflow_id"] or
             snapshot.workspace_id != workspace_id or _snapshot_semantic_identity(snapshot) != snapshot.semantic_identity or
-            result.semantic_verification != ("supported" if snapshot.semantic_status == "supported" else "insufficient")):
+            result.semantic_verification != (snapshot.semantic_status)):
         raise PersistenceValidationError("finalization result and revision ledger identity disagree")
     workflow_record = persistence.workflow_record(workspace_id, row["workflow_id"])
     workflow = VerifiedWorkflowContract.model_validate_json(json.dumps(workflow_record["workflow_json"]))
@@ -2416,7 +2849,7 @@ def open_finalized_workflow_result(persistence: ResearchPersistence, workspace_i
                     coverage.execution_state == "completed"):
                 raise PersistenceValidationError("missing claim verification is misrepresented in historical coverage")
             if snapshot.contract_version in {FINALIZATION_CONTRACT_VERSION, QA_FINALIZATION_CONTRACT_VERSION,
-                    ANALYSIS_FINALIZATION_CONTRACT_VERSION}:
+                    ANALYSIS_FINALIZATION_CONTRACT_VERSION, SYNTHESIS_FINALIZATION_CONTRACT_VERSION}:
                 _validate_revision_execution_evidence(persistence, workflow.workflow_id, workspace_id,
                     candidate, coverage.execution_state, coverage.execution_evidence, "claim_verification")
             continue
@@ -2472,7 +2905,7 @@ def open_finalized_workflow_result(persistence: ResearchPersistence, workspace_i
         if coverage.result_id is None:
             if coverage.eligible_for_conclusion or coverage.scientific_outcome != "unverified" or coverage.execution_state == "completed":
                 raise PersistenceValidationError("missing relationship assessment is misrepresented in coverage")
-            if snapshot.contract_version in {FINALIZATION_CONTRACT_VERSION, QA_FINALIZATION_CONTRACT_VERSION}:
+            if snapshot.contract_version in {FINALIZATION_CONTRACT_VERSION, QA_FINALIZATION_CONTRACT_VERSION, SYNTHESIS_FINALIZATION_CONTRACT_VERSION}:
                 _validate_revision_execution_evidence(persistence, workflow.workflow_id, workspace_id,
                     coverage.candidate, coverage.execution_state, coverage.execution_evidence,
                     "relationship_verification")
@@ -2500,7 +2933,34 @@ def open_finalized_workflow_result(persistence: ResearchPersistence, workspace_i
             expected_relationships.append(FinalizedRelationship(candidate=saved.candidate,
                 result_id=coverage.result_id, assessment=supported,
                 premise_claim_result_ids=premise_ids))
-    if snapshot.contract_version == QA_FINALIZATION_CONTRACT_VERSION:
+    if snapshot.contract_version == SYNTHESIS_FINALIZATION_CONTRACT_VERSION:
+        parent = parent_data[parent_ids[0]]
+        outcomes = {}
+        for prop in snapshot.proposition_coverage:
+            ev = prop.execution_evidence
+            if prop.canonical_candidate_id is None and ev is not None:
+                rows = persistence.workflow_candidate_outcomes(workspace_id, workflow.workflow_id)
+                if not any(row["candidate_id"] == ev.candidate_id and row["execution_state"] == ev.execution_state
+                        and row["reason"] == ev.explicit_reason and row["operation_id"] is None and row["stage_id"] is None for row in rows):
+                    raise PersistenceValidationError("historical synthesis proposition execution evidence changed")
+                outcomes[prop.canonical_request_identity] = ev
+        props, rels = _build_qa_proposition_coverage(persistence, workflow, parent_answer=parent,
+            candidates=authoritative_candidates, claim_coverage=snapshot.finding_coverage,
+            registered_relationships=relationship_candidates, relationship_coverage=snapshot.relationship_coverage,
+            final_relationships=tuple(expected_relationships), assessments_by_cid=assessments_by_cid,
+            unregistered_outcomes=outcomes)
+        data = _synthesis_finalization_data(parent, parent_capacity[parent_ids[0]], snapshot.finding_coverage, props, persistence.load_result(workspace_id, parent_ids[0])[0].result)
+        data = data.model_copy(update={"pending_work": _synthesis_pending_work(persistence, workspace_id,
+            (*snapshot.finding_coverage, *snapshot.relationship_coverage), snapshot.synthesis.pending_work)})
+        status = "abstained" if not expected_findings and not rels else "complete" if (
+            all(c.eligible_for_conclusion for c in snapshot.finding_coverage) and all(c.eligible_for_conclusion for c in props)
+            and all(p.finding_ids for p in parent.positions)) else "partial"
+        requested = "unverified" if not any(c.claim_result_id for c in snapshot.finding_coverage) else status
+        if (snapshot.synthesis != data or snapshot.proposition_coverage != props or snapshot.relationships != rels
+                or snapshot.status != status or snapshot.requested_operation_coverage != requested
+                or snapshot.verification_scope != "complete_parent_inventory"):
+            raise PersistenceValidationError("historical synthesis differs from authoritative inventory or classification")
+    elif snapshot.contract_version == QA_FINALIZATION_CONTRACT_VERSION:
         parent_answer = parent_data[parent_ids[0]]
         cap_exclusions = parent_capacity.get(parent_ids[0], ())
         if (snapshot.answer_completeness != parent_answer.completeness or

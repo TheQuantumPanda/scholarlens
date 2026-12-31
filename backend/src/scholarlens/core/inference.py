@@ -2,14 +2,63 @@
 from __future__ import annotations
 
 import base64
+import copy
 import hashlib
 import json
+from collections.abc import Iterable, Mapping
 from typing import Annotated, Literal, Union
 
 from pydantic import Field, TypeAdapter, model_validator
 
 from scholarlens.core.evidence import StrictRecord, TableCell
-from scholarlens.core.research_evidence import PreparedEvidenceManifest, validate_prepared_manifest
+from scholarlens.core.research_evidence import (PreparedEvidenceManifest, validate_prepared_manifest,
+    validate_text_only_manifest)
+
+
+def constrain_schema_string_enums(
+    schema: dict[str, object],
+    constraints: Mapping[tuple[str, ...], Iterable[str]],
+) -> dict[str, object]:
+    """Return a deterministic request-local schema with selected string enums.
+
+    Paths address schema objects directly (including through ``items``). The
+    input schema is never mutated. Empty, duplicate-only, malformed, or
+    incompatible scopes fail closed instead of producing a permissive schema.
+    Callers should omit a constraint when a response array may legitimately be
+    empty and the request has no eligible values; local validation remains the
+    authority for any emitted items.
+    """
+    if not isinstance(schema, dict) or not isinstance(constraints, Mapping):
+        raise ValueError("response schema constraints are invalid")
+    result = copy.deepcopy(schema)
+    for path, raw_values in constraints.items():
+        if (not isinstance(path, tuple) or not path or
+                any(not isinstance(part, str) or not part for part in path)):
+            raise ValueError("response schema constraint path is invalid")
+        if isinstance(raw_values, (str, bytes)):
+            raise ValueError("response schema enum values must be a collection of strings")
+        values = tuple(raw_values)
+        if (not values or any(not isinstance(value, str) or not value.strip() for value in values) or
+                len(set(values)) != len(values)):
+            raise ValueError("response schema enum values must be nonempty, unique strings")
+        node: object = result
+        for part in path:
+            if not isinstance(node, dict) or part not in node:
+                raise ValueError("response schema constraint target is missing")
+            node = node[part]
+        if not isinstance(node, dict) or node.get("type") != "string":
+            raise ValueError("response schema constraint target is not a string")
+        existing = node.get("enum")
+        permitted = set(values)
+        if existing is not None:
+            if (not isinstance(existing, list) or
+                    any(not isinstance(value, str) for value in existing)):
+                raise ValueError("existing response schema enum is invalid")
+            permitted.intersection_update(existing)
+        if not permitted:
+            raise ValueError("response schema constraint conflicts with existing enum")
+        node["enum"] = sorted(permitted)
+    return result
 
 
 class InferenceSettings(StrictRecord):
@@ -275,3 +324,17 @@ def serialize_manifest_request(
     return PreparedInferenceRequest(manifest_id=manifest.manifest_id, selected_aliases=serialized_aliases,
         paper_attributions=paper_attributions, settings=settings, messages=messages, response_schema_json=schema_json,
         request_identity=request_identity)
+
+
+def serialize_text_only_manifest_request(
+    manifest: PreparedEvidenceManifest,
+    *,
+    selected_aliases: tuple[str, ...],
+    prompt: str,
+    settings: InferenceSettings,
+    response_schema: dict[str, object] | None = None,
+) -> PreparedInferenceRequest:
+    """Serialize a text-only experimental manifest after rejecting every visual representation."""
+    validate_text_only_manifest(manifest)
+    return serialize_manifest_request(manifest, selected_aliases=selected_aliases, prompt=prompt,
+        settings=settings, response_schema=response_schema)

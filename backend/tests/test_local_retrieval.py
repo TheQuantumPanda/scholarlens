@@ -49,6 +49,8 @@ def config():
 
 
 def _drop_research_v5_tables(connection):
+    for table in ("evaluation_paired_stores", "evaluation_sidecar_checkpoints", "evaluation_attempt_ownership"):
+        connection.execute(f"DROP TABLE IF EXISTS {table}")
     for table in ("research_workflow_finalizations", "research_workflow_results",
                   "research_workflow_attempts", "research_workflow_relationship_candidates",
                   "research_workflow_candidate_outcomes", "research_workflow_reservations",
@@ -134,7 +136,7 @@ def test_migration_from_populated_v1_and_repeated_initialization(system):
     reopened.initialize()
     assert reopened.latest_completed("w", document.document_id).collection.evidence == (evidence,)
     with reopened.database.connection() as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 9
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 10
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert {
             "retrieval_indexes",
@@ -188,7 +190,7 @@ def test_migration_from_v2_to_v3(system):
     with pytest.raises(PersistenceValidationError, match="requires rebuilding"):
         engine.query("w", (1, 0), config(), index_id="migrated-vector", require_runtime_bound=True)
     with reopened.database.connection() as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 9
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 10
         cols = {row[1] for row in db.execute("PRAGMA table_info(retrieval_indexes)").fetchall()}
         assert "runtime_manifest_json" in cols
         assert (
