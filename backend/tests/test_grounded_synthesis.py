@@ -4,7 +4,7 @@ import httpx
 from pydantic import ValidationError
 
 from scholarlens.core.grounded_synthesis import (ASPECT_IDS, SynthesisRequest, SynthesisPositionResponse,
-    prepare_grounded_synthesis)
+    _synthesis_response_schema, prepare_grounded_synthesis)
 from scholarlens.core.research_evidence import AssemblyRequirements, CapacityLimits, EvidenceCandidate, ResearchScope
 from scholarlens.core.research_retrieval import ResearchRetrievalRequest
 from test_grounded_qa import _Search, _qa_system
@@ -130,6 +130,55 @@ def test_empty_position_must_be_explicit():
     with pytest.raises(ValidationError):
         SynthesisPositionResponse(aspect_id="methodology", paper_ref="P1",
             status="findings", findings=(), coverage_note="none")
+
+
+def test_synthesis_scoped_schema_prompt_payload_and_empty_alias_scope(tmp_path):
+    env = _synthesis_harness(tmp_path)
+    prep = env["preparation"]
+    from scholarlens.core.grounded_synthesis import SynthesisResponseValidationError, validate_synthesis_response
+    schema = json.loads(prep.inference_request.response_schema_json)
+    assert schema["$defs"]["SynthesisPositionResponse"]["properties"]["paper_ref"]["enum"] == ["P1", "P2"]
+    aliases = sorted(item.alias for item in prep.manifest.aliases)
+    assert schema["$defs"]["SynthesisFindingResponse"]["properties"]["evidence_aliases"]["items"]["enum"] == aliases
+    prompt = prep.inference_request.messages[0].content[0].text
+    assert "Canonical paper IDs identify application scope" in prompt
+    assert "exact prompt-local value in Required positions" in prompt
+    payload = json.loads(prep.payload.body)
+    assert payload["response_format"]["json_schema"]["strict"] is True
+    assert payload["response_format"]["json_schema"]["schema"]["$defs"]["SynthesisPositionResponse"][
+        "properties"]["paper_ref"]["enum"] == ["P1", "P2"]
+    assert _synthesis_response_schema(prep.manifest, ())[
+        "$defs"]["SynthesisFindingResponse"]["properties"]["evidence_aliases"]["items"].get("enum") is None
+    assert prep.payload.payload_identity == prep.accounting.payload_identity
+    assert env["workflow"]._validate_preparation(prep, 100_000) is None
+    source = next(item for item in prep.manifest.sources
+        if item.evidence.ownership.paper_id == prep.request_input.paper_ids[0])
+    alias = next(item.alias for item in prep.manifest.aliases if item.evidence_id == source.evidence.evidence_id)
+    valid_positions = [{"aspect_id": aspect, "paper_ref": f"P{index}",
+        "status": "findings" if index == 1 and aspect == prep.request_input.aspect_ids[0]
+            else "no_extracted_findings",
+        "findings": ([{"finding_ref": "f1", "text": "Synthetic statement.",
+            "evidence_aliases": [alias], "scientific_conditions": [], "relevant_limitations": []}]
+            if index == 1 and aspect == prep.request_input.aspect_ids[0] else []),
+        "coverage_note": "Synthetic structural test."}
+        for aspect in prep.request_input.aspect_ids for index in (1, 2)]
+    valid = json.dumps({"positions": valid_positions, "relationships": []})
+    candidate = validate_synthesis_response(valid, prep.request_input, prep.manifest, namespace="scope-test")
+    assert candidate.findings[0].semantic_status == "unverified"
+    invalid_paper = json.loads(valid)
+    invalid_paper["positions"][0]["paper_ref"] = "P0"
+    with pytest.raises(SynthesisResponseValidationError):
+        validate_synthesis_response(json.dumps(invalid_paper), prep.request_input, prep.manifest,
+            namespace="scope-test")
+    wrong_owner = json.loads(valid)
+    other_paper_id = prep.request_input.paper_ids[1]
+    evidence_owner = {item.evidence.evidence_id: item.evidence.ownership.paper_id for item in prep.manifest.sources}
+    other_alias = next(item.alias for item in prep.manifest.aliases
+        if evidence_owner[item.evidence_id] == other_paper_id)
+    wrong_owner["positions"][0]["findings"][0]["evidence_aliases"] = [other_alias]
+    with pytest.raises(SynthesisResponseValidationError):
+        validate_synthesis_response(json.dumps(wrong_owner), prep.request_input, prep.manifest,
+            namespace="scope-test")
 
 
 def test_coverage_inventory_rejects_altered_order_gaps_and_count_status():

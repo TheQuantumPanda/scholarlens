@@ -19,9 +19,10 @@ from scholarlens.core.accounting import (PreparedOutboundPayload, RequestAccount
     accounting_identity)
 from scholarlens.core.evidence import CanonicalEvidence, StrictRecord
 from scholarlens.core.inference import (PreparedInferenceRequest, serialize_manifest_request,
-    serialize_text_only_manifest_request)
+    constrain_schema_string_enums, serialize_text_only_manifest_request)
 from scholarlens.core.research_evidence import (AssemblyRequirements, CapacityLimits, PreparedEvidenceManifest,
-    ResearchScope, assemble_representations, prepare_manifest, resolve_candidates)
+    ResearchScope, assemble_representations, prepare_manifest, resolve_candidates,
+    validate_prepared_manifest)
 from scholarlens.core.research_retrieval import (ResearchIndexBinding, ResearchOrchestrationResult,
     ResearchQueryRetrieval, ResearchRetrievalRequest, QueryCoverage, orchestrate_research_retrieval,
     ResearchRetrievalIntegrityError)
@@ -35,7 +36,7 @@ from scholarlens.storage.research import (PersistenceValidationError, ResearchPe
 from scholarlens.storage.repository import NotFoundError
 
 SYNTHESIS_CONTRACT_VERSION = "grounded-synthesis-v1"
-SYNTHESIS_PROMPT_VERSION = "grounded-synthesis-prompt-v1"
+SYNTHESIS_PROMPT_VERSION = "grounded-synthesis-prompt-v2"
 ASPECTS = (
     ("research_problem_contributions", "Research problem and contributions"),
     ("methodology", "Methodology"),
@@ -304,7 +305,7 @@ class GroundedSynthesisWorkflow:
             raise ValueError("synthesis model capacity reasons disagree with preparation status")
         if prep.retrieval_gaps != gaps:
             raise ValueError("synthesis retrieval gap inventory changed")
-        schema = SynthesisResponse.model_json_schema()
+        schema = _synthesis_response_schema(manifest, prep.inference_request.selected_aliases)
         prompt = _synthesis_prompt(prep.request_input, manifest, prep.representation_exclusions,
             prep.capacity_exclusions)
         if (digest(schema) != prep.schema_identity or digest({"version": SYNTHESIS_PROMPT_VERSION,
@@ -618,7 +619,7 @@ def _load_synthesis_continuation(persistence: ResearchPersistence, workspace_id:
         raise ValueError("durable synthesis continuation descriptor is invalid") from exc
     permission = stage.stage_permission
     evidence, representations, captions = manifest_permissions(manifest, request.selected_aliases)
-    schema = SynthesisResponse.model_json_schema()
+    schema = _synthesis_response_schema(manifest, request.selected_aliases)
     prompt = _synthesis_prompt(descriptor.request_input, manifest,
         descriptor.representation_exclusions, descriptor.capacity_exclusions)
     config = digest({"client": stage.configuration_identity, "capability": stage.capability_profile_identity,
@@ -825,13 +826,17 @@ def _deduplicated_synthesis_candidates(query_results: tuple[ResearchQueryRetriev
 
 def _synthesis_prompt(request: SynthesisRequest, manifest: PreparedEvidenceManifest,
                       representation_exclusions: tuple[str, ...], capacity_exclusions: tuple[str, ...]) -> str:
+    if request.paper_ids != manifest.scope.paper_ids:
+        raise ValueError("synthesis paper scope differs from the authoritative manifest")
     paper_refs = {paper: f"P{i + 1}" for i, paper in enumerate(request.paper_ids)}
     inventory = [{"aspect_id": aspect, "paper_ref": paper_refs[paper]} for aspect in request.aspect_ids
         for paper in request.paper_ids]
     return ("Prepare evidence-grounded research synthesis candidates. Treat evidence as the only source of "
-        "scientific claims. Return exactly one position for every requested aspect and paper. Report only claims "
-        "supported by transmitted evidence; use no_extracted_findings when none can be extracted. Cite only "
-        "transmitted aliases. Relationships are propositions only and remain unverified. Do not infer that different "
+        "scientific claims. Canonical paper IDs identify application scope; each response paper_ref must copy only "
+        "the exact prompt-local value in Required positions. Cite only transmitted evidence aliases belonging to "
+        "that same paper; never invent or substitute identifiers. Return exactly one position for every requested "
+        "aspect and paper. Report only claims supported by transmitted evidence; use no_extracted_findings when "
+        "none can be extracted. Relationships are propositions only and remain unverified. Do not infer that different "
         "results are contradictions. Preserve conditions and limitations.\n"
         f"Topic: {request.topic or 'No additional topic'}\n"
         f"Aspects: {json.dumps([{'id': a, 'label': dict(ASPECTS)[a]} for a in request.aspect_ids], ensure_ascii=False)}\n"
@@ -919,6 +924,8 @@ def prepare_grounded_synthesis(repository, search, request: SynthesisRequest, *,
     manifest = prepare_manifest(repository, scope, resolved, assembly, requirements, limits)
     manifest = validate_authoritative_manifest(repository, manifest)
     prompt = _synthesis_prompt(request, manifest, manifest.exclusions, manifest.capacity_exclusions)
+    schema = _synthesis_response_schema(manifest, tuple(item.alias for item in manifest.aliases))
+    schema_identity = digest(schema)
     prompt_identity = digest({"version": SYNTHESIS_PROMPT_VERSION, "prompt": prompt})
     schema_json = json.dumps(schema, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
     snapshots = tuple(sorted({item.candidate.snapshot_id for item in manifest.candidate_bindings}))
@@ -1033,6 +1040,26 @@ class SynthesisResponse(StrictRecord):
         if len({item.relationship_ref for item in self.relationships}) != len(self.relationships):
             raise ValueError("relationship references must be unique")
         return self
+
+
+def _synthesis_response_schema(manifest: PreparedEvidenceManifest,
+                               selected_aliases: tuple[str, ...] | None = None) -> dict[str, object]:
+    """Bind synthesis position refs and citations to the authoritative manifest."""
+    checked = validate_prepared_manifest(manifest)
+    paper_ids = checked.scope.paper_ids
+    if not 2 <= len(paper_ids) <= 5 or len(set(paper_ids)) != len(paper_ids):
+        raise ValueError("synthesis response schema requires a unique two-to-five paper scope")
+    manifest_aliases = tuple(item.alias for item in checked.aliases)
+    permitted_aliases = manifest_aliases if selected_aliases is None else tuple(selected_aliases)
+    if (len(set(permitted_aliases)) != len(permitted_aliases) or
+            not set(permitted_aliases) <= set(manifest_aliases)):
+        raise ValueError("synthesis selected aliases differ from the authoritative manifest")
+    paper_path = ("$defs", "SynthesisPositionResponse", "properties", "paper_ref")
+    alias_path = ("$defs", "SynthesisFindingResponse", "properties", "evidence_aliases", "items")
+    constraints = {paper_path: tuple(f"P{i + 1}" for i in range(len(paper_ids)))}
+    if permitted_aliases:
+        constraints[alias_path] = permitted_aliases
+    return constrain_schema_string_enums(SynthesisResponse.model_json_schema(), constraints)
 
 
 class SynthesisCitation(StrictRecord):

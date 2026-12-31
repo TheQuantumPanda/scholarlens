@@ -1,4 +1,4 @@
-"""Restore the V1 Q1/Q2 size-fixture check without changing its reference labels."""
+"""Keep cross-paper selection within the current scoped-schema payload budget."""
 
 import asyncio
 import itertools
@@ -7,7 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from scholarlens.core.cross_paper import (
-    build_cross_paper_messages, estimate_cross_paper_tokens,
+    build_cross_paper_messages, cross_paper_response_schema, estimate_cross_paper_tokens,
     retrieve_cross_paper_evidence,
 )
 from scholarlens.core.models import RetrievalResult
@@ -35,19 +35,17 @@ class RetrieverFake:
         return [row for row in self.rows if row.paper_id == paper_id]
 
 
-def test_v1_size_fixture_selection_and_explained_prompt_delta():
+def test_v1_size_fixture_selection_and_scoped_schema_budget():
     fixture = json.loads(FIXTURE.read_text(encoding="utf-8"))
-    # These are the original V1 test expectations, kept separately from V2 observations.
-    historical = [(2011, 1848, [0, 1, 1], 2132), (1897, 1897, [1, 1, 1], 1882)]
-    # The Phase 3C.2a cross-paper instruction adds 371 UTF-8 bytes. The
-    # unchanged V1 envelope estimator rounds that to 100–101 extra tokens;
-    # historical labels and selected-paper counts remain untouched.
-    prompt_deltas = [(100, 100, 101), (101, 101, 100)]
-    # Same 16-byte model identifier framing as V1, without binding core to that model.
     model = "fixture-model-id"
-    for query, (old_tokens, selected_tokens, counts, minimum_triple), (old_delta, selected_delta, triple_delta) in zip(
-        fixture["queries"], historical, prompt_deltas, strict=True,
-    ):
+    # Exact current-contract measurements for this frozen size fixture. The
+    # prompt-local paper/evidence enums are included in all scoped totals.
+    expected = (
+        (2220, 1960, (0, 1, 1), 2342),
+        (2107, 1959, (2, 1, 0), 2092),
+    )
+    for query, (previous_tokens, selected_tokens, selected_counts, minimum_triple) in zip(
+            fixture["queries"], expected, strict=True):
         rows = []
         for candidate in query["candidates"]:
             data = dict(candidate)
@@ -65,14 +63,18 @@ def test_v1_size_fixture_selection_and_explained_prompt_delta():
             next(row for row in rows if row.chunk_id == chunk_id)
             for chunk_id in query["previous_chunks"]
         ))
-        estimate = lambda p: estimate_cross_paper_tokens(build_cross_paper_messages(p), model)
-        # V2 omits V1's model-specific /no_think directive; exact historical
-        # numeric parity is therefore impossible without changing that prompt.
-        assert estimate(previous_pool) == old_tokens - 3 + old_delta
-        assert estimate(pool) == selected_tokens - 3 + selected_delta
+        estimate = lambda p: estimate_cross_paper_tokens(build_cross_paper_messages(p), model,
+            response_schema=cross_paper_response_schema(p))
+        unscoped_estimate = lambda p: estimate_cross_paper_tokens(build_cross_paper_messages(p), model)
+        assert estimate(previous_pool) == previous_tokens
+        assert estimate(pool) == selected_tokens
         assert [sum(row.paper_id == paper for row in pool.evidence)
-                for paper in fixture["paper_ids"]] == counts
+                for paper in fixture["paper_ids"]] == list(selected_counts)
+        assert estimate(pool) >= unscoped_estimate(pool)
+        assert len(pool.evidence) <= 6
+        assert len({row.paper_id for row in pool.evidence}) >= 2
+        assert all(row in rows for row in pool.evidence)
         triples = [estimate(replace(pool, evidence=tuple(combo)))
                    for combo in itertools.product(*(paper.results for paper in pool.papers))]
-        assert min(triples) == minimum_triple - 3 + triple_delta
+        assert min(triples) == minimum_triple
         assert estimate(pool) <= 2000

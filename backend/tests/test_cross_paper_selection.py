@@ -8,7 +8,7 @@ import pytest
 
 from scholarlens.core.cross_paper import (
     CrossPaperConfig, CrossPaperPool, PaperCandidates, build_cross_paper_messages,
-    estimate_cross_paper_tokens, retrieve_cross_paper_evidence,
+    cross_paper_response_schema, estimate_cross_paper_tokens, retrieve_cross_paper_evidence,
 )
 from scholarlens.core.generation import GenerationError, assign_evidence_ids
 from test_cross_paper_workflow import FakeEmbedder, FakeRetriever, hit
@@ -92,17 +92,20 @@ def test_large_chunk_skipped_intact_and_pair_fallback_prevents_starvation():
                "b": [hit("b", distance=0.2)], "c": [hit("c", distance=0.3)]}
     papers = tuple(PaperCandidates(p, tuple(records[p])) for p in "abc")
     singleton = CrossPaperPool("Compare methods", papers, tuple(records["a"]))
-    limit = estimate_cross_paper_tokens(build_cross_paper_messages(singleton), "test")
+    limit = estimate_cross_paper_tokens(build_cross_paper_messages(singleton), "test",
+        response_schema=cross_paper_response_schema(singleton))
     pool, _, _ = select(records, tuple("abc"), CrossPaperConfig(6, limit))
     assert {r.paper_id for r in pool.evidence} == {"b", "c"}
-    assert estimate_cross_paper_tokens(build_cross_paper_messages(pool), "test") <= limit
+    assert estimate_cross_paper_tokens(build_cross_paper_messages(pool), "test",
+        response_schema=cross_paper_response_schema(pool)) <= limit
 
 
 def test_final_ids_and_budget_use_unmodified_source_passages():
     records = three_each()
     wide, _, _ = select(records)
     target = replace(wide, evidence=(wide.evidence[0], wide.evidence[3]))
-    limit = estimate_cross_paper_tokens(build_cross_paper_messages(target), "test")
+    limit = estimate_cross_paper_tokens(build_cross_paper_messages(target), "test",
+        response_schema=cross_paper_response_schema(target))
     pool, _, _ = select(records, budget=CrossPaperConfig(6, limit))
     assert pool.evidence == target.evidence
     assert all(result in records[result.paper_id] for result in pool.evidence)

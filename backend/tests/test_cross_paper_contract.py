@@ -6,7 +6,10 @@ from dataclasses import replace
 from unittest.mock import patch
 from scholarlens.core.analysis import AnalysisConfig, estimate_grouped_request_tokens
 from scholarlens.core.budget import estimate_request_tokens
-from scholarlens.core.cross_paper import (CrossPaperConfig, CrossPaperPool, CrossPaperResponse, PaperCandidates, INSUFFICIENT_COMPARISON, build_cross_paper_messages, estimate_cross_paper_tokens, render_cross_paper_response, validate_cross_paper_response, build_claim_verifications)
+from scholarlens.core.cross_paper import (CrossPaperConfig, CrossPaperPool, CrossPaperResponse, PaperCandidates,
+    INSUFFICIENT_COMPARISON, build_cross_paper_messages, cross_paper_response_schema,
+    estimate_cross_paper_tokens, render_cross_paper_response, validate_cross_paper_response,
+    build_claim_verifications)
 from scholarlens.core.generation import GenerationError
 from scholarlens.compat_payload import build_chat_payload
 from scholarlens.core.models import RetrievalResult
@@ -42,6 +45,25 @@ class ContractTests(unittest.TestCase):
         answer = self.render()
         self.assertEqual(answer, 'Methods\n\nPaper Owned B.pdf \\(b\\): Training accuracy increased. [E2]\n\n'
                          'Paper Owned A.pdf \\(a\\): Designed to use NLP. [E1]')
+
+    def test_request_scoped_schema_constrains_paper_and_evidence_aliases(self):
+        schema = cross_paper_response_schema(self.pool)
+        paper_enum = schema["$defs"]["PaperSide"]["properties"]["paper_id"]["enum"]
+        evidence_enum = schema["$defs"]["EvidenceRef"]["properties"]["evidence_id"]["enum"]
+        self.assertEqual(paper_enum, ["P1", "P2"])
+        self.assertEqual(evidence_enum, sorted({f"E{i}" for i in range(1, len(self.pool.evidence) + 1)}))
+        self.assertIn("Canonical paper IDs remain application-side", build_cross_paper_messages(self.pool)[0]["content"])
+        self.assertNotIn("P0", paper_enum)
+        self.assertGreater(estimate_cross_paper_tokens(build_cross_paper_messages(self.pool), "test",
+            response_schema=schema), estimate_cross_paper_tokens(build_cross_paper_messages(self.pool), "test"))
+        empty = replace(self.pool, evidence=())
+        empty_schema = cross_paper_response_schema(empty)
+        self.assertEqual(empty_schema["$defs"]["PaperSide"]["properties"]["paper_id"]["enum"], ["P1", "P2"])
+        self.assertNotIn("enum", empty_schema["$defs"]["EvidenceRef"]["properties"]["evidence_id"])
+
+    def test_local_validation_still_rejects_p0_and_wrong_paper_evidence(self):
+        self.response["aspects"][0]["sides"][0]["paper_id"] = "P0"
+        self.invalid()
 
     def test_unknown_id(self):
         self.first()['evidence'][0]['evidence_id'] = 'E999'

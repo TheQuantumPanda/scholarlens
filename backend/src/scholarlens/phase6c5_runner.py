@@ -229,8 +229,10 @@ class ExperimentConfiguration:
     provider_capability_profile_identity: str | None = None
     accounting_profile_identity: str | None = None
     software_contract_versions: tuple[tuple[str, str], ...] = (
-        ("qa", "grounded-qa-v2"), ("analysis", "structured-analysis-v1"),
-        ("synthesis", "grounded-synthesis-v1"), ("text_only", "canonical-text-only-v1"))
+        ("qa", "grounded-qa-v2-scoped-response-v1"), ("analysis", "structured-analysis-v1"),
+        ("synthesis", "grounded-synthesis-v1-scoped-response-v1"),
+        ("cross_paper_qa", "cross-paper-qa-prompt-v2"),
+        ("text_only", "canonical-text-only-v1"))
     repetition_count: int = 1
     sequential: bool = True
     automatic_retries: bool = False

@@ -14,7 +14,8 @@ from scholarlens.core.accounting import (PreparedOutboundPayload, RequestAccount
     account_payload, accounting_identity)
 from scholarlens.core.evidence import CanonicalEvidence, StrictRecord
 from scholarlens.core.inference import (PreparedInferenceRequest, ResearchInferenceResponse,
-    PromptText, serialize_manifest_request, serialize_text_only_manifest_request)
+    PromptText, constrain_schema_string_enums, serialize_manifest_request,
+    serialize_text_only_manifest_request)
 from scholarlens.core.research_evidence import PreparedEvidenceManifest, validate_prepared_manifest
 from scholarlens.core.research_retrieval import (ResearchIndexBinding, ResearchOrchestrationResult, ResearchRetrievalRequest,
     ResearchSearchBoundary, prepare_research_operation)
@@ -30,8 +31,8 @@ from scholarlens.storage.repository import LocalRepository
 QA_CONTRACT_VERSION = "grounded-qa-v1"
 QA_V2_CONTRACT_VERSION = "grounded-qa-v2"
 QA_WORKFLOW_VERSION = "grounded-multimodal-qa-v1"
-QA_PROMPT_VERSION = "grounded-qa-prompt-v1"
-QA_V2_PROMPT_VERSION = "grounded-qa-prompt-v2"
+QA_PROMPT_VERSION = "grounded-qa-prompt-v2"
+QA_V2_PROMPT_VERSION = "grounded-qa-prompt-v3"
 QA_STAGE = "grounded_qa"
 
 
@@ -50,6 +51,35 @@ def _canonical_digest(value: object) -> str:
         return item
     return hashlib.sha256(json.dumps(normalize(value), sort_keys=True, separators=(",", ":"),
         ensure_ascii=False, allow_nan=False, default=str).encode("utf-8")).hexdigest()
+
+
+def _grounded_answer_response_schema(manifest: PreparedEvidenceManifest, response_version: str,
+                                     selected_aliases: tuple[str, ...] | None = None) -> dict[str, object]:
+    """Bind response paper refs and evidence aliases to one validated request manifest."""
+    checked = validate_prepared_manifest(manifest)
+    paper_ids = checked.scope.paper_ids
+    if not 1 <= len(paper_ids) <= 5 or len(set(paper_ids)) != len(paper_ids):
+        raise ValueError("grounded Q&A response schema requires a unique one-to-five paper scope")
+    manifest_aliases = tuple(item.alias for item in checked.aliases)
+    permitted_aliases = manifest_aliases if selected_aliases is None else tuple(selected_aliases)
+    if (len(set(permitted_aliases)) != len(permitted_aliases) or
+            not set(permitted_aliases) <= set(manifest_aliases)):
+        raise ValueError("grounded Q&A selected aliases differ from the authoritative manifest")
+    model = (GroundedAnswerResponse if response_version == QA_CONTRACT_VERSION else
+        GroundedAnswerResponseV2 if response_version == QA_V2_CONTRACT_VERSION else None)
+    if model is None:
+        raise ValueError("grounded Q&A response version is unsupported")
+    schema = model.model_json_schema()
+    finding_model_name = ("GroundedAnswerFindingResponse" if response_version == QA_CONTRACT_VERSION
+        else "GroundedAnswerFindingV2Response")
+    constraints = {
+        ("$defs", finding_model_name, "properties", "paper_ref"): tuple(
+            f"P{index + 1}" for index, _paper_id in enumerate(paper_ids)),
+    }
+    alias_path = ("$defs", finding_model_name, "properties", "evidence_aliases", "items")
+    if permitted_aliases:
+        constraints[alias_path] = permitted_aliases
+    return constrain_schema_string_enums(schema, constraints)
 
 
 class GroundedAnswerFindingResponse(StrictRecord):
@@ -476,14 +506,18 @@ class GroundedQAWorkflow:
                 reservation_limit=reservation_limit, authorization_expires_at=authorization_expires_at,
                 index_bindings=retrieval_request.index_bindings)
         manifest = validate_authoritative_manifest(self.repository, prepared.manifest)
+        if manifest.scope.paper_ids != retrieval_request.scope.paper_ids:
+            raise ValueError("grounded Q&A manifest paper scope differs from the requested scope")
         config_identity = _canonical_digest({"configuration": registration.configuration_identity,
             "capability": registration.capability_profile.identity,
             "accounting": registration.accounting_policy.identity,
             "settings": registration.inference_settings})
+        selected_aliases = tuple(item.alias for item in manifest.aliases)
+        schema = _grounded_answer_response_schema(manifest, response_version, selected_aliases)
+        schema_identity = _canonical_digest(schema)
         prompt = _question_prompt(question, retrieval_request.task_kind,
             retrieval_request.scope.paper_ids, manifest,
             prepared.representation_exclusions, prepared.capacity_exclusions, response_version)
-        selected_aliases = tuple(item.alias for item in manifest.aliases)
         if not selected_aliases:
             no_alias_status = "capacity_limited" if prepared.capacity_exclusions else "representation_limited"
             return self._plan(retrieval_request, question, status=no_alias_status,
@@ -716,8 +750,8 @@ class GroundedQAWorkflow:
         validate_authoritative_request(manifest, plan.request)
         prompt = _question_prompt(plan.question, plan.task_kind, plan.paper_ids, manifest,
             plan.representation_exclusions, plan.capacity_exclusions, plan.response_version)
-        schema = (GroundedAnswerResponse.model_json_schema() if plan.response_version == QA_CONTRACT_VERSION
-            else GroundedAnswerResponseV2.model_json_schema())
+        schema = _grounded_answer_response_schema(plan.manifest, plan.response_version,
+            plan.request.selected_aliases)
         workflow_identity_body = {"version": QA_WORKFLOW_VERSION, "task_kind": plan.task_kind}
         if plan.execution_binding is not None:
             workflow_identity_body["execution_binding"] = plan.execution_binding
@@ -989,8 +1023,8 @@ def _load_qa_continuation(persistence: ResearchPersistence, workspace_id: str,
         raise ValueError("durable Q&A continuation descriptor is invalid") from exc
     permission = stage.stage_permission
     evidence, representations, captions = manifest_permissions(manifest, request.selected_aliases)
-    schema = (GroundedAnswerResponse.model_json_schema() if descriptor.response_version == QA_CONTRACT_VERSION
-        else GroundedAnswerResponseV2.model_json_schema())
+    schema = _grounded_answer_response_schema(manifest, descriptor.response_version,
+        request.selected_aliases)
     try:
         request_schema = json.loads(request.response_schema_json or "null")
     except (TypeError, json.JSONDecodeError):
@@ -1107,6 +1141,8 @@ def open_saved_answer(persistence: ResearchPersistence, workspace_id: str, resul
 def _question_prompt(question: str, task_kind: str, paper_ids: tuple[str, ...], manifest,
                      exclusions: tuple[str, ...], capacity_exclusions: tuple[str, ...],
                      response_version: str = QA_CONTRACT_VERSION) -> str:
+    if tuple(paper_ids) != manifest.scope.paper_ids:
+        raise ValueError("Q&A prompt paper scope differs from the authoritative manifest")
     refs = {paper_id: f"P{index + 1}" for index, paper_id in enumerate(paper_ids)}
     evidence_by_id = {item.evidence.evidence_id: item.evidence for item in manifest.sources}
     supplied_aliases = {paper_id: [] for paper_id in paper_ids}
@@ -1123,6 +1159,7 @@ def _question_prompt(question: str, task_kind: str, paper_ids: tuple[str, ...], 
         "For a general question, relevant findings from a subset of selected papers may answer it completely; do not add irrelevant paper coverage.",
         "For an explicit cross-paper question, claim complete coverage only when each selected paper contributes a relevant cited finding; otherwise use partial or abstain.",
         "Local coverage checks validate citations and paper attribution only; semantic completeness remains unverified.",
+        "Canonical paper IDs identify application scope; they are not response paper_ref values. Use only the exact prompt-local values in PAPER REFERENCES. Each finding's evidence aliases must be listed for its referenced canonical paper. Never invent or substitute identifiers.",
         f"TASK MODE: {task_kind}",
         f"PAPER REFERENCES: {json.dumps(refs, ensure_ascii=False, sort_keys=True)}",
         f"PAPERS WITH SUPPLIED EVIDENCE ALIASES: {json.dumps(supplied_aliases, ensure_ascii=False, sort_keys=True)}",

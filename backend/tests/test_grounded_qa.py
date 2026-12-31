@@ -8,7 +8,7 @@ import pytest
 from scholarlens.adapters.groq import groq_configuration_identity, groq_research_registration
 from scholarlens.core.accounting import AccountingPolicy, ModelCapabilityProfile
 from scholarlens.core.grounded_qa import (GroundedQAConsentGrant, GroundedQAWorkflow,
-    validate_grounded_answer)
+    _grounded_answer_response_schema, validate_grounded_answer, validate_grounded_answer_v2)
 from scholarlens.core.inference import EvidenceImage, EvidenceTable
 from scholarlens.core.research_evidence import AssemblyRequirements, CapacityLimits, ResearchScope
 from scholarlens.core.research_retrieval import ResearchRetrievalRequest
@@ -222,6 +222,55 @@ def test_grounded_qa_v2_generation_persistence_and_reopening(tmp_path, paper_cou
         f"findings_by_id.{item.finding_id}" for item in result.answer.findings)
 
 
+def test_grounded_qa_scoped_schema_prompt_payload_and_local_validation(tmp_path):
+    one = _qa_system(tmp_path / "one", paper_count=1, response_version="grounded-qa-v2")[5]
+    two = _qa_system(tmp_path / "two", task_kind="cross_paper", paper_count=2,
+        response_version="grounded-qa-v2")[5]
+    def schema(plan):
+        return json.loads(plan.request.response_schema_json)
+    one_schema, two_schema = schema(one), schema(two)
+    paper_path = ("$defs", "GroundedAnswerFindingV2Response", "properties", "paper_ref")
+    alias_path = ("$defs", "GroundedAnswerFindingV2Response", "properties", "evidence_aliases", "items")
+    def at(value, path):
+        for part in path: value = value[part]
+        return value
+    assert at(one_schema, paper_path)["enum"] == ["P1"]
+    assert at(two_schema, paper_path)["enum"] == ["P1", "P2"]
+    assert at(one_schema, alias_path)["enum"] == sorted(item.alias for item in one.manifest.aliases)
+    assert "P0" not in at(one_schema, paper_path)["enum"]
+    assert "Canonical paper IDs identify application scope" in one.request.messages[0].content[0].text
+    assert "Never invent or substitute identifiers." in one.request.messages[0].content[0].text
+    outbound = json.loads(one.payload.body)
+    wire = outbound["response_format"]["json_schema"]
+    assert wire["strict"] is True
+    assert at(wire["schema"], paper_path)["enum"] == ["P1"]
+    assert one.payload.payload_identity == one.accounting.payload_identity
+    assert one.request.request_identity != two.request.request_identity
+    assert _grounded_answer_response_schema(one.manifest, "grounded-qa-v2", ())[
+        "$defs"]["GroundedAnswerFindingV2Response"]["properties"]["evidence_aliases"]["items"].get("enum") is None
+
+    alias = one.request.selected_aliases[0]
+    invalid = {"completeness": "complete", "findings": [{"finding_ref": "f1", "paper_ref": "P0",
+        "text": "synthetic claim", "evidence_aliases": [alias], "scientific_conditions": [],
+        "relevant_limitations": []}], "relationships": []}
+    with pytest.raises(ValueError, match="provenance validation"):
+        validate_grounded_answer_v2(json.dumps(invalid), one.manifest, one.request, one.question,
+            one.task_kind, one.representation_exclusions, durable_namespace="scope-test")
+
+    evidence_owner = {item.evidence.evidence_id: item.evidence.ownership.paper_id
+        for item in two.manifest.sources}
+    p2_alias = next(item.alias for item in two.manifest.aliases
+        if evidence_owner[item.evidence_id] == two.paper_ids[1])
+    wrong_owner = {**invalid, "findings": [{**invalid["findings"][0], "paper_ref": "P1",
+        "evidence_aliases": [p2_alias]}]}
+    with pytest.raises(ValueError):
+        validate_grounded_answer_v2(json.dumps(wrong_owner), two.manifest, two.request, two.question,
+            two.task_kind, two.representation_exclusions, durable_namespace="scope-test")
+    invented = {**invalid, "findings": [{**invalid["findings"][0], "paper_ref": "P1",
+        "evidence_aliases": ["invented"]}]}
+    with pytest.raises(ValueError):
+        validate_grounded_answer_v2(json.dumps(invented), one.manifest, one.request, one.question,
+            one.task_kind, one.representation_exclusions, durable_namespace="scope-test")
 @pytest.mark.parametrize("change", ["duplicate_finding", "duplicate_relationship", "dangling",
     "duplicate_premise", "same_paper", "out_of_scope_paper", "unsupported_kind"])
 def test_grounded_qa_v2_contract_rejects_invalid_relationship_graph(tmp_path, change):
